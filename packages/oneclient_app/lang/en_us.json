@@ -2086,6 +2086,7 @@
   "oneclient.microsoft_java.not_switched.body": "Optimized Microsoft %s JDK is ready but the cluster still points at its old runtime: %s. Please report to discord.gg/polyfrost",
   "oneclient.microsoft_java.not_switched.title": "Cluster not switched",
   "oneclient.microsoft_java.offer.body": "Based on our research, we now recommend Microsoft's OpenJDK as they have specific optimizations for Minecraft. Would you like to use Microsoft OpenJDK as your default Java installation? %s",
+  "oneclient.microsoft_java.offer.closing.before_launch": "This cluster's current Java is too old for it, so Minecraft will start once the download finishes.",
   "oneclient.microsoft_java.offer.closing.download": "Minecraft will launch with Microsoft OpenJDK next time.",
   "oneclient.microsoft_java.offer.closing.installed": "You already have it installed, so this cluster will switch over immediately.",
   "oneclient.microsoft_java.offer.never": "Don't ask again",

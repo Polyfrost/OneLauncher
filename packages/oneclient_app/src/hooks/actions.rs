@@ -46,6 +46,7 @@ use crate::hooks::{GraphicsBackendQuery, PackageUpdatesQuery};
 use crate::i18n::{t, tf};
 use crate::install::IncompatibleMode;
 use crate::launcher::off_ui;
+use crate::microsoft_java::{OfferOutcome, offer_for_pinned_cluster};
 use crate::notifications::{
     BundleChoices, ClusterUpdateSummary, NotificationAction, NotificationSpec, OptionalModRef,
     OptionalModsGroup, OptionalModsOutcome, PackageUpdateGroup, PendingPrompt,
@@ -2675,7 +2676,10 @@ async fn launch(actions: &Actions, cluster_id: ClusterId, extra_jvm_arg: Option<
         super::invalidate_auth_queries(None).await;
     }
 
-    crate::microsoft_java::offer_for_pinned_cluster(actions, cluster_id).await;
+    if offer_for_pinned_cluster(actions, cluster_id).await == OfferOutcome::Abort {
+        events.game_stage(cluster_id, oneclient_events::LaunchStage::Exited);
+        return;
+    }
 
     let _cloud_hold = actions.sync_before_launch(&state, cluster_id).await;
     actions.share_update_before_launch(&state, cluster_id).await;

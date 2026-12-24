@@ -6,7 +6,7 @@ use oneclient_common::Patch;
 use oneclient_core::settings::store::save_current_settings_and_apply;
 use oneclient_core::{LauncherState, ProfileUpdate};
 use oneclient_db::models::ClusterId;
-use oneclient_events::{Choice, Prompt, Signal};
+use oneclient_events::{Choice, LaunchStage, Prompt, Signal};
 use oneclient_java::{JavaRuntime, JavaVendor};
 use tokio::sync::mpsc::UnboundedSender;
 
@@ -25,6 +25,43 @@ static ASKED: Mutex<BTreeSet<ClusterId>> = Mutex::new(BTreeSet::new());
 enum MicrosoftJavaAnswer {
     Install,
     Never,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Switch {
+    Installed,
+    BeforeLaunch,
+    NextLaunch,
+}
+
+impl Switch {
+    /// A pin newer than required still starts the game so only one that is too
+    /// old is worth holding the launch for
+    fn plan(pinned_major: u32, required_major: u32, installed: bool) -> Self {
+        if installed {
+            Self::Installed
+        } else if pinned_major < required_major {
+            Self::BeforeLaunch
+        } else {
+            Self::NextLaunch
+        }
+    }
+
+    fn closing(self) -> &'static str {
+        match self {
+            Self::Installed => t("oneclient.microsoft_java.offer.closing.installed"),
+            Self::BeforeLaunch => t("oneclient.microsoft_java.offer.closing.before_launch"),
+            Self::NextLaunch => t("oneclient.microsoft_java.offer.closing.download"),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OfferOutcome {
+    Launch,
+    /// The player asked for the switch but the cluster is still on a Java too
+    /// old for the game and they have already been told why
+    Abort,
 }
 
 pub fn spawn_auto_install() {
@@ -91,12 +128,12 @@ async fn auto_install(refresh: UnboundedSender<()>) {
         major,
         "fetching a Microsoft runtime for the cluster on Automatic"
     );
-    install_and_unpin(cluster_id, major, refresh);
+    install_and_unpin(cluster_id, major, false, refresh).await;
 }
 
-pub async fn offer_for_pinned_cluster(actions: &Actions, cluster_id: ClusterId) {
+pub async fn offer_for_pinned_cluster(actions: &Actions, cluster_id: ClusterId) -> OfferOutcome {
     let Ok(state) = launcher::state() else {
-        return;
+        return OfferOutcome::Launch;
     };
 
     let offer = off_ui({
@@ -143,44 +180,56 @@ pub async fn offer_for_pinned_cluster(actions: &Actions, cluster_id: ClusterId) 
                 return None;
             }
 
-            Some((major, installed))
+            Some((major, Switch::plan(pinned.major, major, installed)))
         }
     })
     .await;
-    let Some((major, installed)) = offer else {
-        return;
+    let Some((major, switch)) = offer else {
+        return OfferOutcome::Launch;
     };
 
     if !claim_ask(cluster_id) {
-        return;
+        return OfferOutcome::Launch;
     }
 
-    match actions.events().ask(offer_prompt(installed)).await {
+    match actions.events().ask(offer_prompt(switch)).await {
         Ok(Some(chosen)) => match chosen.value {
-            MicrosoftJavaAnswer::Install => {
-                if installed {
+            MicrosoftJavaAnswer::Install => match switch {
+                Switch::Installed => {
                     unpin_to_automatic(&state, cluster_id, major, true, ui_refresh_channel()).await;
-                } else {
-                    install_and_unpin(cluster_id, major, ui_refresh_channel());
                 }
-            }
+                Switch::BeforeLaunch => {
+                    let events = &state.services.events;
+                    events.game_stage(cluster_id, LaunchStage::Downloading);
+                    let refresh = ui_refresh_channel();
+                    if !off_ui(install_and_unpin(cluster_id, major, true, refresh)).await {
+                        release_ask(cluster_id);
+                        return OfferOutcome::Abort;
+                    }
+                    events.game_stage(cluster_id, LaunchStage::Checking);
+                }
+                Switch::NextLaunch => {
+                    tokio::spawn(install_and_unpin(
+                        cluster_id,
+                        major,
+                        false,
+                        ui_refresh_channel(),
+                    ));
+                }
+            },
             MicrosoftJavaAnswer::Never => actions.skip_microsoft_java(),
         },
         Ok(None) => tracing::info!(cluster_id, "Microsoft Java offer dismissed"),
         Err(err) => tracing::warn!(cluster_id, "Microsoft Java offer failed: {err:#}"),
     }
+
+    OfferOutcome::Launch
 }
 
-fn offer_prompt(installed: bool) -> Prompt<MicrosoftJavaAnswer> {
-    let closing = if installed {
-        t("oneclient.microsoft_java.offer.closing.installed")
-    } else {
-        t("oneclient.microsoft_java.offer.closing.download")
-    };
-
+fn offer_prompt(switch: Switch) -> Prompt<MicrosoftJavaAnswer> {
     Prompt::new(
         t("oneclient.microsoft_java.offer.title"),
-        tf("oneclient.microsoft_java.offer.body", &[&closing]),
+        tf("oneclient.microsoft_java.offer.body", &[&switch.closing()]),
     )
     .option(
         Choice::new(
@@ -199,32 +248,38 @@ fn offer_prompt(installed: bool) -> Prompt<MicrosoftJavaAnswer> {
     .dismiss(t("oneclient.common.cancel"))
 }
 
-fn install_and_unpin(cluster_id: ClusterId, major: u32, refresh: UnboundedSender<()>) {
-    tokio::spawn(async move {
-        let Ok(state) = launcher::state() else { return };
-        let events = state.services.events.clone();
+/// Whether the cluster ended up on Automatic with the runtime installed
+async fn install_and_unpin(
+    cluster_id: ClusterId,
+    major: u32,
+    immediate: bool,
+    refresh: UnboundedSender<()>,
+) -> bool {
+    let Ok(state) = launcher::state() else {
+        return false;
+    };
+    let events = state.services.events.clone();
 
-        let runtime = match state
-            .java
-            .install_runtime_from(&JavaVendor::Microsoft, major)
-            .await
-        {
-            Ok(runtime) => runtime,
-            Err(err) => {
-                events
-                    .notify(t("oneclient.microsoft_java.install_failed"))
-                    .body(err.to_string())
-                    .error()
-                    .send();
-                return;
-            }
-        };
+    let runtime = match state
+        .java
+        .install_runtime_from(&JavaVendor::Microsoft, major)
+        .await
+    {
+        Ok(runtime) => runtime,
+        Err(err) => {
+            events
+                .notify(t("oneclient.microsoft_java.install_failed"))
+                .body(err.to_string())
+                .error()
+                .send();
+            return false;
+        }
+    };
 
-        events.signal(Signal::JavaChanged);
-        tracing::info!(cluster_id, version = %runtime.version, "installed a Microsoft runtime");
+    events.signal(Signal::JavaChanged);
+    tracing::info!(cluster_id, version = %runtime.version, "installed a Microsoft runtime");
 
-        unpin_to_automatic(&state, cluster_id, major, false, refresh).await;
-    });
+    unpin_to_automatic(&state, cluster_id, major, immediate, refresh).await
 }
 
 async fn unpin_to_automatic(
@@ -233,7 +288,7 @@ async fn unpin_to_automatic(
     major: u32,
     immediate: bool,
     refresh: UnboundedSender<()>,
-) {
+) -> bool {
     let events = state.services.events.clone();
 
     mark_migrated(state).await;
@@ -258,16 +313,20 @@ async fn unpin_to_automatic(
                 .notify(t("oneclient.microsoft_java.switched.title"))
                 .body(body)
                 .send();
+            true
         }
         // Only when installation was successfull and the cluster is not pointing to the new version
-        Err(err) => events
-            .notify(t("oneclient.microsoft_java.not_switched.title"))
-            .body(tf(
-                "oneclient.microsoft_java.not_switched.body",
-                &[&major, &err],
-            ))
-            .error()
-            .send(),
+        Err(err) => {
+            events
+                .notify(t("oneclient.microsoft_java.not_switched.title"))
+                .body(tf(
+                    "oneclient.microsoft_java.not_switched.body",
+                    &[&major, &err],
+                ))
+                .error()
+                .send();
+            false
+        }
     }
 }
 
@@ -309,6 +368,12 @@ fn claim_ask(cluster_id: ClusterId) -> bool {
         .lock()
         .map(|mut asked| asked.insert(cluster_id))
         .unwrap_or(false)
+}
+
+fn release_ask(cluster_id: ClusterId) {
+    if let Ok(mut asked) = ASKED.lock() {
+        asked.remove(&cluster_id);
+    }
 }
 
 /// If there is not Microsoft build for given host, the offer is abandoned
@@ -379,4 +444,27 @@ async fn pinned_runtime(state: &Arc<LauncherState>, cluster_id: ClusterId) -> Op
 
     let path = profile.java_path?;
     state.java.runtime_for_profile(Some(&path)).await.ok()?
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_pin_too_old_for_the_game_switches_before_the_launch() {
+        assert_eq!(Switch::plan(8, 25, false), Switch::BeforeLaunch);
+        assert_eq!(Switch::plan(17, 21, false), Switch::BeforeLaunch);
+    }
+
+    #[test]
+    fn a_pin_the_game_can_run_on_does_not_hold_the_launch() {
+        assert_eq!(Switch::plan(25, 25, false), Switch::NextLaunch);
+        assert_eq!(Switch::plan(25, 21, false), Switch::NextLaunch);
+    }
+
+    #[test]
+    fn an_installed_runtime_never_waits_for_a_download() {
+        assert_eq!(Switch::plan(8, 25, true), Switch::Installed);
+        assert_eq!(Switch::plan(25, 25, true), Switch::Installed);
+    }
 }

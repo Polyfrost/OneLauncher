@@ -512,12 +512,23 @@ async fn check_bundle_updates_inner(
         ctx,
     )
     .await?;
+    let awaiting_install = bundles_awaiting_first_install(
+        archives,
+        &bundle_packages,
+        &all_linked_by_hash,
+        &overrides_map,
+        &accepted_bundles(cluster_id, ctx).await?,
+        &addition_eligible_bundles,
+        &opt_outs.remembered,
+    );
 
     for archive in archives {
         if !addition_eligible_bundles.contains(&archive.manifest.name) {
             continue;
         }
-        let suppressed_types = opt_outs.remember(archive, ctx).await?;
+        let suppressed_types = opt_outs
+            .remember(archive, awaiting_install.get(&archive.manifest.name), ctx)
+            .await?;
 
         for file in &archive.manifest.files {
             let suppressed = suppressed_types.contains(&file.content_type());
@@ -1211,52 +1222,8 @@ pub async fn get_bundles_with_update_status(
     }
 
     let overrides = bundle_dao::list_overrides(&ctx.db, cluster_id).await?;
-    let overrides_map: HashMap<(String, String), OverrideType> = overrides
-        .iter()
-        .filter_map(|o| {
-            OverrideType::parse(&o.override_type)
-                .map(|t| ((o.bundle_name.clone(), o.package_id.clone()), t))
-        })
-        .collect();
-
-    // Same liveness the updater uses so an untracked older install is not hidden from the list while it still takes on new files
-    let live_bundles = addition_eligible_bundles(
-        ctx,
-        cluster_id,
-        &archives,
-        &bundle_packages,
-        &all_linked,
-        &overrides,
-        &overrides_map,
-    )
-    .await?;
     let accepted = accepted_bundles(cluster_id, ctx).await?;
-    // Kept apart from `live_bundles` so awaiting a first install alone gives no opt-out ownership
-    let awaiting_install = bundles_awaiting_first_install(
-        &archives,
-        &bundle_packages,
-        &all_linked_by_hash,
-        &overrides_map,
-        &accepted,
-        &live_bundles,
-    );
-
-    let (installed_managed_keys, installed_external_hashes) =
-        installed_bundle_keys(ctx, &all_linked).await?;
-    let mut installed_keys = installed_managed_keys;
-    installed_keys.extend(installed_external_keys(
-        &installed_external_hashes,
-        &bundle_packages,
-    ));
-    let opt_outs = TypeOptOuts::load(
-        cluster_id,
-        &archives,
-        &live_bundles,
-        &overrides,
-        &installed_keys,
-        ctx,
-    )
-    .await?;
+    let types = BundleTypes::load(cluster_id, &archives, ctx).await?;
     let mut results = Vec::new();
 
     for archive in archives {
@@ -1276,10 +1243,9 @@ pub async fn get_bundles_with_update_status(
                         new_version_id,
                     }
                 }
-            } else if matches!(
-                overrides_map.get(&(archive.manifest.name.clone(), file.kind.package_id())),
-                Some(OverrideType::Removed)
-            ) {
+            } else if find_override(&overrides, &archive.manifest.name, &file.kind.package_id())
+                == Some(OverrideType::Removed)
+            {
                 FileUpdateStatus::RemovedByUser
             } else {
                 FileUpdateStatus::NotInstalled
@@ -1287,20 +1253,18 @@ pub async fn get_bundles_with_update_status(
             files.push((file.clone(), status));
         }
 
-        let awaiting_types = awaiting_install.get(&archive.manifest.name);
-        let opted_in_types =
-            if live_bundles.contains(&archive.manifest.name) || awaiting_types.is_some() {
-                let suppressed = opt_outs.suppressed(&archive, awaiting_types);
-                archive
-                    .manifest
-                    .files
-                    .iter()
-                    .map(|f| f.content_type())
-                    .filter(|ct| !suppressed.contains(ct))
-                    .collect()
-            } else {
-                HashSet::new()
-            };
+        let opted_in_types = if types.active.contains(&archive.manifest.name) {
+            let opted_out = types.opted_out(&archive.manifest.name);
+            archive
+                .manifest
+                .files
+                .iter()
+                .map(|f| f.content_type())
+                .filter(|ct| !opted_out.is_some_and(|types| types.contains(ct)))
+                .collect()
+        } else {
+            HashSet::new()
+        };
 
         results.push(BundleWithUpdateStatus {
             opted_in_types,
@@ -1373,6 +1337,85 @@ fn keys_shipped_by_several_bundles<'a>(
         .into_iter()
         .filter_map(|(key, count)| (count > 1).then_some(key))
         .collect()
+}
+
+pub(crate) struct BundleTypes {
+    active: HashSet<String>,
+    opted_out: HashMap<String, HashSet<ContentType>>,
+}
+
+impl BundleTypes {
+    pub(crate) async fn load(
+        cluster_id: i64,
+        archives: &[BundleArchive],
+        ctx: &ContentCtx,
+    ) -> ContentResult<Self> {
+        let bundle_packages = bundle_dao::list_bundle_tracked(&ctx.db, cluster_id).await?;
+        let all_linked = PackageStore::list_linked_artifacts(cluster_id, ctx).await?;
+        let all_linked_by_hash: HashMap<String, &LinkedArtifactInfo> =
+            all_linked.iter().map(|a| (a.hash.clone(), a)).collect();
+        let overrides = bundle_dao::list_overrides(&ctx.db, cluster_id).await?;
+        let overrides_map: HashMap<(String, String), OverrideType> = overrides
+            .iter()
+            .filter_map(|o| {
+                OverrideType::parse(&o.override_type)
+                    .map(|t| ((o.bundle_name.clone(), o.package_id.clone()), t))
+            })
+            .collect();
+
+        // Same liveness the updater uses so an untracked older install is not hidden from the list while it still takes on new files
+        let live = addition_eligible_bundles(
+            ctx,
+            cluster_id,
+            archives,
+            &bundle_packages,
+            &all_linked,
+            &overrides,
+            &overrides_map,
+        )
+        .await?;
+        let (mut installed_keys, installed_external_hashes) =
+            installed_bundle_keys(ctx, &all_linked).await?;
+        installed_keys.extend(installed_external_keys(
+            &installed_external_hashes,
+            &bundle_packages,
+        ));
+        let opt_outs = TypeOptOuts::load(
+            cluster_id,
+            archives,
+            &live,
+            &overrides,
+            &installed_keys,
+            ctx,
+        )
+        .await?;
+        // Kept apart from `live` so awaiting a first install alone gives no opt-out ownership
+        let awaiting_install = bundles_awaiting_first_install(
+            archives,
+            &bundle_packages,
+            &all_linked_by_hash,
+            &overrides_map,
+            &accepted_bundles(cluster_id, ctx).await?,
+            &live,
+            &opt_outs.remembered,
+        );
+
+        let opted_out = archives
+            .iter()
+            .map(|archive| {
+                let name = &archive.manifest.name;
+                let suppressed = opt_outs.suppressed(archive, awaiting_install.get(name));
+                (name.clone(), suppressed)
+            })
+            .collect();
+        let mut active = live;
+        active.extend(awaiting_install.into_keys());
+        Ok(Self { active, opted_out })
+    }
+
+    pub(crate) fn opted_out(&self, bundle_name: &str) -> Option<&HashSet<ContentType>> {
+        self.opted_out.get(bundle_name)
+    }
 }
 
 struct TypeOptOuts<'a> {
@@ -1492,10 +1535,11 @@ impl<'a> TypeOptOuts<'a> {
     async fn remember(
         &self,
         archive: &BundleArchive,
+        awaiting_install: Option<&HashSet<ContentType>>,
         ctx: &ContentCtx,
     ) -> ContentResult<HashSet<ContentType>> {
         let bundle_name = &archive.manifest.name;
-        let (seen, suppressed) = self.signals(archive, None);
+        let (seen, suppressed) = self.signals(archive, awaiting_install);
         let remembered = self.remembered.get(bundle_name);
 
         for ct in &seen {
@@ -1561,6 +1605,7 @@ fn bundles_awaiting_first_install(
     overrides_map: &HashMap<(String, String), OverrideType>,
     accepted: &HashSet<String>,
     live: &HashSet<String>,
+    remembered: &HashMap<String, HashSet<ContentType>>,
 ) -> HashMap<String, HashSet<ContentType>> {
     let mut installed: HashMap<&str, HashSet<ContentType>> = HashMap::new();
     for row in bundle_packages {
@@ -1581,12 +1626,14 @@ fn bundles_awaiting_first_install(
         })
         .filter_map(|archive| {
             let tracked = installed.get(archive.manifest.name.as_str());
+            let opted_out = tracked.and_then(|_| remembered.get(&archive.manifest.name));
             let types: HashSet<ContentType> = archive
                 .manifest
                 .files
                 .iter()
                 .map(|file| file.content_type())
                 .filter(|ct| !tracked.is_some_and(|types| types.contains(ct)))
+                .filter(|ct| !opted_out.is_some_and(|types| types.contains(ct)))
                 .collect();
             archive
                 .manifest

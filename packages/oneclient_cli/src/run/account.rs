@@ -1,6 +1,7 @@
 use std::sync::Arc;
 
 use clap::Subcommand;
+use oneclient_auth::{AuthError, AuthResult, MicrosoftLoginSession, MinecraftAccount};
 use oneclient_core::LauncherState;
 use serde::{Deserialize, Serialize};
 
@@ -96,7 +97,7 @@ pub(super) async fn run(
                 })
                 .await?;
             let account = match finish_login(state, out, session).await {
-                Err(LauncherError::AuthError(AuthError::ChildAccountSignIn(session))) => {
+                Err(AuthError::ChildAccountSignIn(session)) => {
                     out.line(
                         "This is a child account. Microsoft only accepts those through the official Minecraft sign-in, so please sign in one more time.",
                     );
@@ -142,9 +143,9 @@ pub(super) async fn run(
 
 async fn finish_login(
     state: &LauncherState,
-    out: &Out,
+    out: &Output,
     session: MicrosoftLoginSession,
-) -> LauncherResult<MinecraftAccount> {
+) -> AuthResult<MinecraftAccount> {
     out.line(format!(
         "To sign in, open {} and enter the code {}",
         accent(&session.device.verification_uri),
@@ -160,7 +161,7 @@ async fn finish_login(
     tokio::pin!(login);
     loop {
         tokio::select! {
-            result = &mut login => return Ok(result?),
+            result = &mut login => return result,
             () = tokio::time::sleep(std::time::Duration::from_millis(500)) => {
                 if out.is_closed() {
                     state.auth.cancel_microsoft_login(&state_token).await;

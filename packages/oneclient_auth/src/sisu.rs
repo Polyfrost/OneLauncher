@@ -36,6 +36,7 @@ impl Device {
             &key,
             "https://device.auth.xboxlive.com",
             "/device/authenticate",
+            Some("1"),
             &json!({
                 "Properties": {
                     "AuthMethod": "ProofOfPossession",
@@ -69,6 +70,7 @@ impl Device {
             &self.key,
             "https://sisu.xboxlive.com",
             "/authorize",
+            None,
             &json!({
                 "AccessToken": format!("t={msa_access_token}"),
                 "AppId": MINECRAFT_LAUNCHER_CLIENT_ID,
@@ -114,6 +116,7 @@ async fn signed_post(
     key: &SigningKey,
     host: &str,
     path: &str,
+    contract_version: Option<&str>,
     body: &Value,
     step: MinecraftAuthStep,
 ) -> Result<Response, MinecraftAuthError> {
@@ -121,11 +124,13 @@ async fn signed_post(
     let signature = sign_request(key, path, &body, Utc::now());
 
     auth_retry(|| {
-        client
-            .post(format!("{host}{path}"))
+        let mut request = client.post(format!("{host}{path}"));
+        if let Some(version) = contract_version {
+            request = request.header("x-xbl-contract-version", version);
+        }
+        request
             .header("Accept", "application/json")
             .header("Content-Type", "application/json; charset=utf-8")
-            .header("x-xbl-contract-version", "1")
             .header("Signature", &signature)
             .body(body.clone())
             .send()

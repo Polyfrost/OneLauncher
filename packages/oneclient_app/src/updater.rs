@@ -29,6 +29,11 @@ fn update_prompt(version: &str) -> Prompt<UpdateAnswer> {
 const PROGRESS_STEP: u64 = 256 * 1024;
 
 pub fn spawn_update_check(auto_install: bool, events: EventBus) {
+    if option_env!("ONECLIENT_NIGHTLY").is_some() {
+        tracing::info!("nightly build, skipping the update check");
+        return;
+    }
+
     tokio::spawn(async move {
         if let Err(err) = run_check(auto_install, events).await {
             tracing::warn!("update check failed: {err:#}");

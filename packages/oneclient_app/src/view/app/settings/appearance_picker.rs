@@ -225,24 +225,27 @@ fn style_columns(width: f32, gap: f32) -> usize {
     (((width + gap) / (STYLE_CARD_MIN_W + gap)).floor() as usize).max(1)
 }
 
-// A row appearing halfway through a transition pushes the toggle out from
-// under the pointer. Keep the same wrapping at both ends and let a complete
-// row grow to fill the pane until its previews reach their maximum width.
+// A row appearing partway through a presentation change pushes the toggle out
+// from under the pointer. Keep the same wrapping in both presentations and let a
+// complete row grow with the pane until its previews reach their maximum width.
+// The cap is a layout constraint, so the cards follow the pane without rendering
+// the page again on every frame of the motion.
 fn settings_grid(
     widths: crate::layout::SettingsPaneWidths,
     gap: f32,
     count: usize,
-) -> (usize, f32) {
+) -> (usize, Option<f32>) {
     let popup = style_columns(widths.popup, gap);
     let page = style_columns(widths.page, gap);
     let shared = popup.min(page);
     if count > shared {
-        return (shared, 0.);
+        return (shared, None);
     }
     let columns = count.max(1);
-    let width = widths.popup + (widths.page - widths.popup) * widths.amount;
-    let max_width = (STYLE_CARD_MAX_W + gap) * columns as f32 - gap;
-    (columns, (width - max_width).max(0.))
+    (
+        columns,
+        Some((STYLE_CARD_MAX_W + gap) * columns as f32 - gap),
+    )
 }
 
 pub(crate) fn style_picker(
@@ -283,8 +286,8 @@ pub(crate) fn style_picker(
     let mut tiles = cards.collect::<Vec<_>>().into_iter();
 
     let gap = if dense { 10. } else { 12. };
-    let (columns, trailing) = settings_width.map_or_else(
-        || (style_count.clamp(1, 3), 0.),
+    let (columns, row_limit) = settings_width.map_or_else(
+        || (style_count.clamp(1, 3), None),
         |widths| settings_grid(widths, gap, style_count),
     );
     let rows = std::iter::from_fn(move || {
@@ -299,7 +302,7 @@ pub(crate) fn style_picker(
                 .width(Size::fill())
                 .content(Content::Flex)
                 .spacing(gap)
-                .padding(Gaps::new(0., trailing, 0., 0.))
+                .map(row_limit, |row, limit| row.max_width(Size::px(limit)))
                 .children(row)
                 .children((0..filler).map(|_| rect().width(Size::flex(1.)).into_element()))
                 .into_element(),
@@ -800,26 +803,20 @@ mod tests {
     use super::*;
 
     #[test]
-    fn workspace_grid_never_adds_a_row_at_the_handoff() {
-        for amount in [0., 0.49, 0.5, 0.51, 1.] {
-            let grid = |popup, page, count| {
-                settings_grid(
-                    crate::layout::SettingsPaneWidths {
-                        popup,
-                        page,
-                        amount,
-                    },
-                    12.,
-                    count,
-                )
-            };
-            assert_eq!(grid(901., 858., 3), (2, 0.));
-            assert_eq!(grid(858., 901., 3), (2, 0.));
-            assert_eq!(grid(1071., 1184., 3), (3, 0.));
-            assert_eq!(grid(1184., 1240., 3), (3, 0.));
-            assert_eq!(grid(1484., 1484., 3), (3, 200.));
-            assert_eq!(grid(1071., 1184., 5), (3, 0.));
-        }
+    fn workspace_grid_wraps_the_same_way_in_both_presentations() {
+        let grid = |popup, page, count| {
+            settings_grid(
+                crate::layout::SettingsPaneWidths { popup, page },
+                12.,
+                count,
+            )
+        };
+        assert_eq!(grid(901., 858., 3), (2, None));
+        assert_eq!(grid(858., 901., 3), (2, None));
+        // A complete row stops growing at three full-size previews
+        assert_eq!(grid(1071., 1184., 3), (3, Some(1284.)));
+        assert_eq!(grid(1484., 1484., 3), (3, Some(1284.)));
+        assert_eq!(grid(1071., 1184., 5), (3, None));
     }
 
     #[test]

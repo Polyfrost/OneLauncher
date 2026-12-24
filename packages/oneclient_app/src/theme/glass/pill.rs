@@ -433,7 +433,7 @@ impl Component for PillIndicator {
                 let origin = axis_coords(track.vertical, event.area.min_x(), event.area.min_y());
                 track.measure(|measurements| measurements.origin.replace(origin) != Some(origin));
             });
-        if ready && (active.is_some() || held.is_some()) {
+        if ready && self.opacity > 0. && (active.is_some() || held.is_some()) {
             let center = (left + right) * 0.5;
             // Unequal labels resize naturally along the row; only elastic strain changes height.
             let (base_start, base_end) = edges_at(slots, center);

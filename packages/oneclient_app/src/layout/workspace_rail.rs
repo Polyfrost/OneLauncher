@@ -9,7 +9,7 @@ use crate::routes::Route;
 use crate::theme::{colors, glass, rounded, text_size};
 use crate::ui::border_all_color;
 
-use super::workspace_dialog::WorkspaceLayout;
+use super::workspace_dialog::{WorkspaceLayout, solid_surface};
 
 const TAB_INSET: f32 = 10.;
 // Reserve enough space for the rail scrollbar before lending half the remaining gap to the page.
@@ -75,12 +75,8 @@ pub(super) fn navigation(layout: WorkspaceLayout, rail: &RailScroll) -> ScrollAr
     if colors::active_theme().liquid_glass {
         area
     } else {
-        area.bottom_fade(if layout.fullscreen {
-            colors::page()
-        } else {
-            colors::page_elevated()
-        })
-        .bottom_fade_height(FADE_HEIGHT)
+        area.bottom_fade(solid_surface(layout.presentation))
+            .bottom_fade_height(FADE_HEIGHT)
     }
 }
 

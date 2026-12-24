@@ -450,8 +450,11 @@ fn navbar_center(is_small: bool, over_art: bool, room: f32, amount: f32) -> impl
         ),
     ];
     // The origin remains visible through the glass, but the menu owns the page.
+    // Keep the lens mounted at every amount: removing it at the page shifts the
+    // links' slots, which remounts them and re-measures the track on the way back.
     let active = links.iter().position(|(active, _, _)| *active);
-    let indicator = (theme.liquid_glass && amount < 1.)
+    let indicator = theme
+        .liquid_glass
         .then(|| track.indicator_following_layout(active, 1. - amount));
     let routes = links.each_ref().map(|(_, route, _)| route.clone());
     let window = Platform::get().current_window().id;

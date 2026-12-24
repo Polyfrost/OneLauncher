@@ -392,12 +392,12 @@ impl Component for AppHomeBackground {
         let theme = colors::active_theme();
         let settings = use_settings_snapshot().settings;
         let workspace = super::workspace_dialog::WorkspaceDialog::for_route(&use_route::<Route>());
+        // Follow the displayed page, not the saved preference: the art behind a
+        // popup that is still growing would otherwise snap to its resting offset.
+        let super::DisplayedWorkspace(displayed) = consume_context();
+        let page_covers = use_memo(move || *displayed.read() >= 1.);
         let parallax_enabled = settings.dynamic_background_enabled
-            && home_parallax_visible(
-                on_home,
-                settings.fullscreen_workspaces && workspace.is_some(),
-                &theme,
-            );
+            && home_parallax_visible(on_home, *page_covers.read() && workspace.is_some(), &theme);
         let clusters_query = use_clusters();
         let active_id = use_active_cluster_id();
         let launcher = use_launcher();

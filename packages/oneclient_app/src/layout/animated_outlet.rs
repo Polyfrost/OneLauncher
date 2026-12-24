@@ -4,8 +4,8 @@ use freya::router::*;
 
 use super::app_shell::{appshell_overlay, back_button, hides_overlay, navigate_back};
 use super::workspace_dialog::{
-    RoutedPage, WorkspaceDialog, WorkspaceProgress, WorkspaceSurface, dismiss, render_full_page,
-    use_workspace_presentation_motion,
+    RoutedPage, WorkspaceDialog, WorkspaceProgress, WorkspaceSurface, dismiss, page_structure,
+    render_full_page, use_workspace_presentation_motion,
 };
 use crate::Route;
 use crate::hooks::{use_fullscreen_workspaces, use_overlay_claims, use_search_targets};
@@ -252,13 +252,15 @@ impl Component for AnimatedAppOutlet {
         let animations = crate::motion::use_animations_enabled();
         let presentation = use_workspace_presentation_motion(&route, preferred, animations);
         let fullscreen = render_full_page(preferred, presentation);
+        // Modal input, Escape and the popup structure change only at rest
+        let page_mode = page_structure(preferred, presentation);
         let amount = presentation.unwrap_or(if fullscreen { 1. } else { 0. });
         let super::DisplayedWorkspace(mut displayed) = consume_context();
         displayed.set_if_modified(amount);
         use_provide_context(|| WorkspaceProgress(displayed));
-        let modal_workspace = workspace.is_some() && !fullscreen;
+        let modal_workspace = workspace.is_some() && !page_mode;
         let at_home = matches!(&route, Route::Home {});
-        let escape = escape_action(&route, fullscreen);
+        let escape = escape_action(&route, page_mode);
         let search_targets = use_search_targets();
 
         let back_trail = use_hook(|| BackTrail::get().mount(&route));
@@ -520,6 +522,7 @@ impl Component for AnimatedAppOutlet {
                     route,
                     origin: page,
                     fullscreen,
+                    page_mode,
                     presentation,
                     content_dy,
                     content_opacity,

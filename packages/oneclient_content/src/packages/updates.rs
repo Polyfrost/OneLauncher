@@ -411,6 +411,23 @@ pub async fn skip_browser_package_update(
     Ok(())
 }
 
+/// Whether every pending update is a mod so the notifications can name them
+/// instead of the vaguer "packages"; anything unknown or not a mod keeps the
+/// generic wording
+pub async fn updates_are_all_mods(updates: &[BrowserPackageUpdate], ctx: &ContentCtx) -> bool {
+    for update in updates {
+        match artifact_dao::get_artifact_by_hash(&ctx.db, &update.hash).await {
+            Ok(Some(row)) => {
+                if ContentType::from_repr(row.content_type as u8) != Some(ContentType::Mod) {
+                    return false;
+                }
+            }
+            _ => return false,
+        }
+    }
+    !updates.is_empty()
+}
+
 /// Download first unlink second so a failed download leaves the cluster as it was
 #[tracing::instrument(level = "debug", skip(update, child, ctx), fields(cluster_id = update.cluster_id, project_id = %update.project_id))]
 pub async fn apply_browser_package_update(

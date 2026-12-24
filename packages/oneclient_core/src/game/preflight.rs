@@ -195,6 +195,9 @@ pub struct BundleLaunchApply {
     pub timed_out: bool,
     pub gave_up: bool,
     pub failures: Vec<String>,
+    /// Display names of what the apply actually changed, so the
+    /// notification can name the mods instead of a bare count
+    pub applied_names: Vec<String>,
 }
 
 /// Only the instance most likely to be launched next, so opening the launcher
@@ -247,6 +250,24 @@ pub async fn apply_bundle_updates_for_launch(
                 outcome.changed |= !result.updates_applied.is_empty()
                     || !result.additions_applied.is_empty()
                     || !result.removals_applied.is_empty();
+                outcome.applied_names.extend(
+                    result
+                        .updates_applied
+                        .iter()
+                        .map(|update| update.new_file.display_name()),
+                );
+                outcome.applied_names.extend(
+                    result
+                        .additions_applied
+                        .iter()
+                        .map(|addition| addition.new_file.display_name()),
+                );
+                outcome.applied_names.extend(
+                    result
+                        .removals_applied
+                        .iter()
+                        .filter_map(|removal| removal.display_name.clone()),
+                );
 
                 if !result.stopped_early {
                     result.failures().cloned().collect()

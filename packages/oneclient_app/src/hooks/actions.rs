@@ -2177,7 +2177,7 @@ impl Actions {
         if failures.is_empty() {
             if manual && changed {
                 self.notify(t("oneclient.actions.update_check.bundles_updated.title"))
-                    .body(t("oneclient.actions.update_check.bundles_updated.body"))
+                    .body(bundle_updated_body(&outcome.applied_names))
                     .send();
             }
             return Some(UpdateCheck {
@@ -2283,25 +2283,51 @@ impl Actions {
         let state = state.clone();
         let updates = updates.to_vec();
         let total = updates.len();
-        let (applied, session_id) = off_ui(async move {
-            oneclient_core::install::apply_package_updates(
+        let (applied, session_id, all_mods) = off_ui(async move {
+            // Name the updates what they are when they are all mods; the
+            // generic "packages" wording stays for mixed or unknown content
+            let all_mods = oneclient_content::packages::updates_are_all_mods(
+                &updates,
+                &state.services.content(),
+            )
+            .await;
+            let title = if all_mods {
+                t("oneclient.actions.package_updates.updating_mods")
+            } else {
+                t("oneclient.actions.package_updates.updating")
+            };
+            let (applied, session_id) = oneclient_core::install::apply_package_updates(
                 &state,
                 &updates,
-                t("oneclient.actions.package_updates.updating"),
+                &title,
             )
-            .await
+            .await;
+            (applied, session_id, all_mods)
         })
         .await;
         let spec = (applied > 0).then(|| NotificationSpec {
-            title: t("oneclient.actions.package_updates.updated.title").to_string(),
+            title: t(if all_mods {
+                "oneclient.actions.package_updates.updated_mods.title"
+            } else {
+                "oneclient.actions.package_updates.updated.title"
+            })
+            .to_string(),
             body: if applied == 1 {
                 tf(
-                    "oneclient.actions.package_updates.updated.body.one",
+                    if all_mods {
+                        "oneclient.actions.package_updates.updated_mods.body.one"
+                    } else {
+                        "oneclient.actions.package_updates.updated.body.one"
+                    },
                     &[&applied],
                 )
             } else {
                 tf(
-                    "oneclient.actions.package_updates.updated.body.other",
+                    if all_mods {
+                        "oneclient.actions.package_updates.updated_mods.body.other"
+                    } else {
+                        "oneclient.actions.package_updates.updated.body.other"
+                    },
                     &[&applied],
                 )
             },
@@ -2836,5 +2862,68 @@ impl NotificationBuilder {
 
     pub fn send(self) {
         self.actions.push_notification(self.spec);
+    }
+}
+
+/// Summarize a list of names: the first few, then "X and Y more"
+fn path_summary(paths: &[String]) -> String {
+    const SHOWN: usize = 6;
+    let listed = paths
+        .iter()
+        .take(SHOWN)
+        .map(String::as_str)
+        .collect::<Vec<_>>()
+        .join(", ");
+    if paths.len() > SHOWN {
+        tf(
+            "oneclient.actions.listed.more",
+            &[&listed, &(paths.len() - SHOWN)],
+        )
+    } else {
+        listed
+    }
+}
+
+/// The body of the "Mods updated" notification: the mods that changed
+fn bundle_updated_body(applied: &[String]) -> String {
+    if applied.is_empty() {
+        return t("oneclient.actions.update_check.bundles_updated.body").to_string();
+    }
+
+    let mut seen = std::collections::HashSet::new();
+    let names: Vec<String> = applied
+        .iter()
+        .filter(|name| seen.insert((*name).clone()))
+        .cloned()
+        .collect();
+    tf(
+        "oneclient.actions.update_check.bundles_updated.named",
+        &[&path_summary(&names)],
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_updated_notification_names_the_changed_mods() {
+        assert_eq!(
+            bundle_updated_body(&[]),
+            t("oneclient.actions.update_check.bundles_updated.body")
+        );
+
+        let named = bundle_updated_body(&[
+            "Sodium".into(),
+            "Sodium".into(),
+            "Lithium".into(),
+            "Phosphor".into(),
+            "Ferrite Core".into(),
+            "Iris".into(),
+            "Entity Culling".into(),
+        ]);
+        assert!(named.starts_with("Updated: "), "got {named}");
+        assert!(named.contains("Sodium"), "got {named}");
+        assert!(named.contains("more"), "got {named}");
     }
 }

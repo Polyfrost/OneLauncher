@@ -104,6 +104,17 @@ impl LauncherError {
         )
     }
 
+    /// The second sign-in to run when Microsoft turned a child account away
+    #[must_use]
+    pub fn child_account_sign_in(&self) -> Option<&oneclient_auth::MicrosoftLoginSession> {
+        match self {
+            LauncherError::AuthError(oneclient_auth::AuthError::ChildAccountSignIn(session)) => {
+                Some(session)
+            }
+            _ => None,
+        }
+    }
+
     /// A dialog the user backed out of rather than anything that went wrong
     #[must_use]
     pub fn is_cancelled(&self) -> bool {

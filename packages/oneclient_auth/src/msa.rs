@@ -14,12 +14,16 @@ use tokio::net::TcpListener;
 use url::Url;
 use uuid::Uuid;
 
-use super::data::{AccountKind, BrowserLogin, DeviceCodeLogin, LoginPageCopy, MinecraftAccount};
+use super::data::{
+    AccountKind, BrowserLogin, DeviceCodeLogin, LoginPageCopy, MicrosoftLoginSession,
+    MinecraftAccount,
+};
 use super::error::{MinecraftAuthError, MinecraftAuthStep, friendly_xbox_error};
-use oneclient_common::constants::{MICROSOFT_CLIENT_ID, MINECRAFT_SCOPES};
+use crate::sisu;
+use oneclient_common::constants::{
+    MICROSOFT_CLIENT_ID, MINECRAFT_LAUNCHER_CLIENT_ID, MINECRAFT_LAUNCHER_SCOPES, MINECRAFT_SCOPES,
+};
 use oneclient_common::escape_markup;
-
-const DEVICE_CODE_URL: &str = "https://login.microsoftonline.com/consumers/oauth2/v2.0/devicecode";
 
 const AUTHORIZE_URL: &str = "https://login.microsoftonline.com/consumers/oauth2/v2.0/authorize";
 
@@ -27,9 +31,81 @@ const TOKEN_URL: &str = "https://login.microsoftonline.com/consumers/oauth2/v2.0
 
 const AUTH_STEPS: u64 = 5;
 
+struct OAuthApp {
+    client_id: &'static str,
+    scopes: &'static str,
+    device_code_url: &'static str,
+    device_code_response_type: Option<&'static str>,
+    token_url: &'static str,
+    /// Marks this app's refresh tokens in `auth.json`, since only the app that
+    /// issued one can renew it. PolyPlus drops fields it does not know when it
+    /// rewrites the file, so the mark has to live in the token itself.
+    refresh_token_prefix: &'static str,
+}
+
+static ONECLIENT_APP: OAuthApp = OAuthApp {
+    client_id: MICROSOFT_CLIENT_ID,
+    scopes: MINECRAFT_SCOPES,
+    device_code_url: "https://login.microsoftonline.com/consumers/oauth2/v2.0/devicecode",
+    device_code_response_type: None,
+    token_url: TOKEN_URL,
+    refresh_token_prefix: "",
+};
+
+static MINECRAFT_LAUNCHER_APP: OAuthApp = OAuthApp {
+    client_id: MINECRAFT_LAUNCHER_CLIENT_ID,
+    scopes: MINECRAFT_LAUNCHER_SCOPES,
+    device_code_url: "https://login.live.com/oauth20_connect.srf",
+    device_code_response_type: Some("device_code"),
+    token_url: "https://login.live.com/oauth20_token.srf",
+    refresh_token_prefix: "minecraft-launcher:",
+};
+
+fn issuing_app(stored_refresh_token: &str) -> (&'static OAuthApp, &str) {
+    stored_refresh_token
+        .strip_prefix(MINECRAFT_LAUNCHER_APP.refresh_token_prefix)
+        .map_or((&ONECLIENT_APP, stored_refresh_token), |token| {
+            (&MINECRAFT_LAUNCHER_APP, token)
+        })
+}
+
 #[tracing::instrument(level = "debug", skip_all)]
 pub async fn begin_device_login(client: &Client) -> Result<DeviceCodeLogin, MinecraftAuthError> {
-    request_device_code(client).await
+    request_device_code(client, &ONECLIENT_APP).await
+}
+
+#[tracing::instrument(level = "debug", skip_all)]
+pub async fn begin_child_login(
+    client: &Client,
+) -> Result<MicrosoftLoginSession, MinecraftAuthError> {
+    let device = request_device_code(client, &MINECRAFT_LAUNCHER_APP).await?;
+
+    let auth_url = Url::parse_with_params(&device.verification_uri, [("otc", &device.user_code)])
+        .map_or_else(|_| device.verification_uri.clone(), String::from);
+
+    Ok(MicrosoftLoginSession {
+        browser: BrowserLogin {
+            auth_url,
+            state: random_token(),
+            redirect_uri: String::new(),
+        },
+        device,
+        child_account: true,
+    })
+}
+
+#[tracing::instrument(level = "debug", skip_all)]
+pub async fn finish_child_login(
+    client: &Client,
+    device: &DeviceCodeLogin,
+    on_progress: impl Fn(&str, u64, u64),
+) -> Result<MinecraftAccount, MinecraftAuthError> {
+    tracing::info!("waiting for the second Microsoft sign-in of a child account");
+    on_progress("Waiting for sign-in", 0, AUTH_STEPS);
+
+    let app = &MINECRAFT_LAUNCHER_APP;
+    let msa = poll_device_token(client, app, device).await?;
+    account_from_msa_token(client, app, msa, on_progress).await
 }
 
 #[tracing::instrument(level = "debug", skip_all)]
@@ -47,7 +123,7 @@ pub async fn finish_dual_login(
         .await
         .map_err(|_| MinecraftAuthError::DeviceAuthorizationExpired)??;
 
-    account_from_msa_token(client, msa, on_progress).await
+    account_from_msa_token(client, &ONECLIENT_APP, msa, on_progress).await
 }
 
 #[tracing::instrument(level = "debug", skip_all)]
@@ -57,7 +133,7 @@ async fn race_msa_token(
     device: &DeviceCodeLogin,
 ) -> Result<MsaToken, MinecraftAuthError> {
     let browser = browser_msa_token(client, pending);
-    let device = poll_device_token(client, device);
+    let device = poll_device_token(client, &ONECLIENT_APP, device);
     tokio::pin!(browser, device);
 
     let mut browser_done = false;
@@ -352,22 +428,27 @@ pub async fn refresh_microsoft_account(
     creds: &MinecraftAccount,
 ) -> Result<MinecraftAccount, MinecraftAuthError> {
     tracing::debug!("refreshing Microsoft account token");
-    let msa = refresh_msa_token(client, &creds.refresh_token).await?;
-    let mut account = account_from_msa_token(client, msa, |_, _, _| {}).await?;
+    let (app, refresh_token) = issuing_app(&creds.refresh_token);
+    let msa = refresh_msa_token(client, app, refresh_token).await?;
+    let mut account = account_from_msa_token(client, app, msa, |_, _, _| {}).await?;
     account.id = creds.id;
     Ok(account)
 }
 
 #[tracing::instrument(level = "debug", skip_all)]
-async fn request_device_code(client: &Client) -> Result<DeviceCodeLogin, MinecraftAuthError> {
+async fn request_device_code(
+    client: &Client,
+    app: &OAuthApp,
+) -> Result<DeviceCodeLogin, MinecraftAuthError> {
     let body = [
-        ("client_id", MICROSOFT_CLIENT_ID),
-        ("scope", MINECRAFT_SCOPES),
+        ("client_id", Some(app.client_id)),
+        ("scope", Some(app.scopes)),
+        ("response_type", app.device_code_response_type),
     ];
 
     let res = auth_retry(|| {
         client
-            .post(DEVICE_CODE_URL)
+            .post(app.device_code_url)
             .header("Accept", "application/json")
             .form(&body)
             .send()
@@ -384,6 +465,7 @@ async fn request_device_code(client: &Client) -> Result<DeviceCodeLogin, Minecra
 #[tracing::instrument(level = "debug", skip_all)]
 async fn poll_device_token(
     client: &Client,
+    app: &OAuthApp,
     flow: &DeviceCodeLogin,
 ) -> Result<MsaToken, MinecraftAuthError> {
     let deadline = Utc::now() + chrono::TimeDelta::seconds(flow.expires_in as i64);
@@ -396,13 +478,13 @@ async fn poll_device_token(
 
         let body = [
             ("grant_type", "urn:ietf:params:oauth:grant-type:device_code"),
-            ("client_id", MICROSOFT_CLIENT_ID),
+            ("client_id", app.client_id),
             ("device_code", flow.device_code.as_str()),
         ];
 
         let res = auth_retry(|| {
             client
-                .post(TOKEN_URL)
+                .post(app.token_url)
                 .header("Accept", "application/json")
                 .form(&body)
                 .send()
@@ -466,18 +548,19 @@ async fn poll_device_token(
 #[tracing::instrument(level = "debug", skip_all)]
 async fn refresh_msa_token(
     client: &Client,
+    app: &OAuthApp,
     refresh_token: &str,
 ) -> Result<MsaToken, MinecraftAuthError> {
     let body = [
-        ("client_id", MICROSOFT_CLIENT_ID),
+        ("client_id", app.client_id),
         ("refresh_token", refresh_token),
         ("grant_type", "refresh_token"),
-        ("scope", MINECRAFT_SCOPES),
+        ("scope", app.scopes),
     ];
 
     let res = auth_retry(|| {
         client
-            .post(TOKEN_URL)
+            .post(app.token_url)
             .header("Accept", "application/json")
             .form(&body)
             .send()
@@ -531,14 +614,21 @@ impl MsaToken {
 #[tracing::instrument(level = "debug", skip_all)]
 async fn account_from_msa_token(
     client: &Client,
+    app: &OAuthApp,
     msa: MsaToken,
     on_progress: impl Fn(&str, u64, u64),
 ) -> Result<MinecraftAccount, MinecraftAuthError> {
-    let rps_ticket = format!("d={}", msa.access_token);
     on_progress("Authenticating with Xbox Live", 1, AUTH_STEPS);
-    let xbl = xbl_authenticate(client, &rps_ticket).await?;
-    on_progress("Authorizing access (XSTS)", 2, AUTH_STEPS);
-    let xsts = xsts_authorize(client, &xbl.token).await?;
+    let xsts = if app.client_id == MINECRAFT_LAUNCHER_CLIENT_ID {
+        let device = sisu::Device::register(client).await?;
+        on_progress("Authorizing access (XSTS)", 2, AUTH_STEPS);
+        device.authorize(client, &msa.access_token).await?
+    } else {
+        let rps_ticket = format!("d={}", msa.access_token);
+        let xbl = xbl_authenticate(client, &rps_ticket).await?;
+        on_progress("Authorizing access (XSTS)", 2, AUTH_STEPS);
+        xsts_authorize(client, &xbl.token).await?
+    };
 
     let xsts_token = xsts.token.ok_or(MinecraftAuthError::HashError)?;
 
@@ -560,7 +650,7 @@ async fn account_from_msa_token(
         id: profile.id.unwrap_or_default(),
         username: profile.name,
         access_token: minecraft_token.access_token,
-        refresh_token: msa.refresh_token,
+        refresh_token: format!("{}{}", app.refresh_token_prefix, msa.refresh_token),
         // The Minecraft token outlives the Microsoft one (24h vs 1h) keying off
         // it means the refresh token is only rotated when the game token lapses
         #[allow(clippy::cast_possible_wrap)]
@@ -741,35 +831,35 @@ struct XblUserToken {
     token: String,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Default, Deserialize)]
 #[serde(rename_all = "PascalCase")]
-struct XboxTokenResponse {
+pub(crate) struct XboxTokenResponse {
     #[serde(default)]
     #[serde(rename = "XErr")]
-    x_err: u64,
+    pub(crate) x_err: u64,
     #[serde(default)]
     #[serde(rename = "Message")]
     message: String,
     #[serde(rename = "Redirect", default)]
     redirect: Option<String>,
     #[serde(default)]
-    token: Option<String>,
+    pub(crate) token: Option<String>,
     #[serde(default)]
-    display_claims: Option<DisplayClaims>,
+    pub(crate) display_claims: Option<DisplayClaims>,
 }
 
 #[derive(Debug, Deserialize)]
-struct DisplayClaims {
+pub(crate) struct DisplayClaims {
     #[serde(default)]
     xui: Vec<XuiClaim>,
 }
 
 #[derive(Debug, Deserialize)]
-struct XuiClaim {
+pub(crate) struct XuiClaim {
     uhs: String,
 }
 
-fn check_xbox_error(
+pub(crate) fn check_xbox_error(
     step: MinecraftAuthStep,
     token: &XboxTokenResponse,
 ) -> Result<(), MinecraftAuthError> {
@@ -808,7 +898,7 @@ async fn parse_json_response<T: for<'de> Deserialize<'de>>(
     parse_json_text(status, text, step)
 }
 
-fn parse_json_text<T: for<'de> Deserialize<'de>>(
+pub(crate) fn parse_json_text<T: for<'de> Deserialize<'de>>(
     status: reqwest::StatusCode,
     text: String,
     step: MinecraftAuthStep,
@@ -834,7 +924,9 @@ fn parse_json_text<T: for<'de> Deserialize<'de>>(
     })
 }
 
-async fn auth_retry<F>(request_fn: impl Fn() -> F) -> Result<reqwest::Response, reqwest::Error>
+pub(crate) async fn auth_retry<F>(
+    request_fn: impl Fn() -> F,
+) -> Result<reqwest::Response, reqwest::Error>
 where
     F: Future<Output = Result<reqwest::Response, reqwest::Error>>,
 {
@@ -854,4 +946,22 @@ where
     }
 
     resp
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_stored_refresh_token_is_renewed_by_the_app_that_issued_it() {
+        let (app, token) = issuing_app("M.C5_plain");
+        assert_eq!((app.client_id, token), (MICROSOFT_CLIENT_ID, "M.C5_plain"));
+
+        let stored = format!("{}M.C5_child", MINECRAFT_LAUNCHER_APP.refresh_token_prefix);
+        let (app, token) = issuing_app(&stored);
+        assert_eq!(
+            (app.client_id, token),
+            (MINECRAFT_LAUNCHER_CLIENT_ID, "M.C5_child")
+        );
+    }
 }

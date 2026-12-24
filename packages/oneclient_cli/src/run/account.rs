@@ -95,28 +95,14 @@ pub(super) async fn run(
                         "Something went wrong. Close this tab and try again from OneClient.".into(),
                 })
                 .await?;
-            out.line(format!(
-                "To sign in, open {} and enter the code {}",
-                accent(&session.device.verification_uri),
-                bold(&session.device.user_code)
-            ));
-            out.line(dim(format!(
-                "On this computer you can also sign in at {}",
-                session.auth_url()
-            )));
-            let state_token = session.dedupe_key().to_string();
-
-            let login = state.auth.finish_microsoft_login(session);
-            tokio::pin!(login);
-            let account = loop {
-                tokio::select! {
-                    result = &mut login => break result?,
-                    () = tokio::time::sleep(std::time::Duration::from_millis(500)) => {
-                        if out.is_closed() {
-                            state.auth.cancel_microsoft_login(&state_token).await;
-                        }
-                    }
+            let account = match finish_login(state, out, session).await {
+                Err(LauncherError::AuthError(AuthError::ChildAccountSignIn(session))) => {
+                    out.line(
+                        "This is a child account. Microsoft only accepts those through the official Minecraft sign-in, so please sign in one more time.",
+                    );
+                    finish_login(state, out, *session).await?
                 }
+                res => res?,
             };
             out.line(format!(
                 "{} Signed in as {}",
@@ -150,6 +136,36 @@ pub(super) async fn run(
             state.auth.remove_account(account.id).await?;
             out.line(format!("Removed {}", bold(&account.username)));
             Ok(())
+        }
+    }
+}
+
+async fn finish_login(
+    state: &LauncherState,
+    out: &Out,
+    session: MicrosoftLoginSession,
+) -> LauncherResult<MinecraftAccount> {
+    out.line(format!(
+        "To sign in, open {} and enter the code {}",
+        accent(&session.device.verification_uri),
+        bold(&session.device.user_code)
+    ));
+    out.line(dim(format!(
+        "On this computer you can also sign in at {}",
+        session.auth_url()
+    )));
+    let state_token = session.dedupe_key().to_string();
+
+    let login = state.auth.finish_microsoft_login(session);
+    tokio::pin!(login);
+    loop {
+        tokio::select! {
+            result = &mut login => return Ok(result?),
+            () = tokio::time::sleep(std::time::Duration::from_millis(500)) => {
+                if out.is_closed() {
+                    state.auth.cancel_microsoft_login(&state_token).await;
+                }
+            }
         }
     }
 }

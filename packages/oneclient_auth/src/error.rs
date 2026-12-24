@@ -2,6 +2,10 @@ use serde::Serialize;
 
 use oneclient_net::RequestError;
 
+use crate::data::MicrosoftLoginSession;
+
+pub(crate) const CHILD_ACCOUNT_XERR: u64 = 2_148_916_238;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub enum MinecraftAuthStep {
     DeviceCodeRequest,
@@ -10,6 +14,8 @@ pub enum MinecraftAuthStep {
     RefreshToken,
     XblAuthenticate,
     XstsAuthorize,
+    DeviceToken,
+    SisuAuthorize,
     MinecraftToken,
     MinecraftEntitlements,
     MinecraftProfile,
@@ -100,7 +106,7 @@ pub fn friendly_xbox_error(code: u64) -> Option<&'static str> {
         2_148_916_236 | 2_148_916_237 => {
             "This account requires adult verification (South Korea) before it can sign in."
         }
-        2_148_916_238 => {
+        CHILD_ACCOUNT_XERR => {
             "This is a child account. An adult must add it to a Microsoft Family group before it can sign in."
         }
         _ => return None,
@@ -127,6 +133,11 @@ pub enum AuthError {
     /// produced
     #[error("sign-in was cancelled")]
     LoginCancelled,
+
+    /// Xbox only takes this account through the official launcher's app, so the
+    /// user has to finish this second session.
+    #[error("this is a child account, so Microsoft needs you to sign in one more time")]
+    ChildAccountSignIn(Box<MicrosoftLoginSession>),
 
     #[error("offline mode requires at least one Microsoft account to be signed in")]
     OfflineRequiresMicrosoft,

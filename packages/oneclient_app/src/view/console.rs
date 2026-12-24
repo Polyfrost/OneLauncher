@@ -189,7 +189,7 @@ impl Component for LogConsole {
             .padding(Gaps::new_all(12.))
             .background(colors::page())
             .on_global_key_down(move |e: Event<KeyboardEventData>| {
-                if app_shortcut(&e.key, e.code, e.modifiers, Modifiers::ctrl_or_meta())
+                if app_shortcut(&e.key, e.code, e.modifiers)
                     == Some(AppShortcut::FocusSearch)
                     && search_targets.focus(&OverlayClaims::default())
                 {

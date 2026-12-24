@@ -13,7 +13,7 @@ use crate::bundles::error::BundleError;
 use crate::bundles::manager::BundlesManager;
 use crate::bundles::overrides;
 use crate::bundles::types::{BundleArchive, BundleFile, BundleFileKind, BundleManifest};
-use crate::bundles::updates::{FIRST_BUNDLE_INSTALL_BUDGET, prefetch_until};
+use crate::bundles::updates::{FIRST_BUNDLE_INSTALL_BUDGET, follow_version_move, prefetch_until};
 use crate::ctx::ContentCtx;
 use crate::error::ContentError;
 use crate::error::ContentResult;
@@ -138,15 +138,17 @@ pub async fn pending_bundle_choices(
         return Ok(Vec::new());
     };
     let loader = GameLoader::from_repr(cluster.mc_loader as u8).unwrap_or(GameLoader::Fabric);
+    let archives = bundles
+        .archives_for(ctx, &cluster.mc_version, loader)
+        .await?;
+    follow_version_move(&cluster, &archives, ctx).await?;
     let decided: std::collections::HashSet<String> =
         bundle_dao::list_bundle_choices(&ctx.db, cluster_id)
             .await?
             .into_iter()
             .map(|(name, _)| name)
             .collect();
-    Ok(bundles
-        .archives_for(ctx, &cluster.mc_version, loader)
-        .await?
+    Ok(archives
         .into_iter()
         .filter(|archive| {
             !archive.manifest.enabled

@@ -86,19 +86,22 @@ pub async fn list_delisted_names_for_version_loader(
     .await
 }
 
+/// `mc_version` and `mc_loader` are the caller's rather than the cluster's row,
+/// which a migration can change between loading the catalog and this query
 pub async fn list_moved_from(
     pool: &SqlitePool,
     cluster_id: i64,
+    mc_version: &str,
+    mc_loader: i64,
     mod_type: i64,
 ) -> Result<Vec<(String, Option<String>)>, sqlx::Error> {
     sqlx::query_as(
         "WITH elsewhere AS ( \
              SELECT b.name, b.category, b.mc_version, b.mc_loader \
-             FROM bundles b JOIN clusters c ON c.id = ?1 \
+             FROM bundles b \
              WHERE b.name IS NOT NULL AND NOT EXISTS ( \
                  SELECT 1 FROM bundles here \
-                 WHERE here.name = b.name AND here.mc_version = c.mc_version \
-                 AND here.mc_loader = c.mc_loader \
+                 WHERE here.name = b.name AND here.mc_version = ?3 AND here.mc_loader = ?4 \
              ) \
          ) \
          SELECT name, MAX(category) FROM elsewhere \
@@ -112,6 +115,8 @@ pub async fn list_moved_from(
     )
     .bind(cluster_id)
     .bind(mod_type)
+    .bind(mc_version)
+    .bind(mc_loader)
     .fetch_all(pool)
     .await
 }

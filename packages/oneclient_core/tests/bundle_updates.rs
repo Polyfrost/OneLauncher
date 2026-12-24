@@ -5177,6 +5177,59 @@ async fn mods_turned_off_or_deleted_stay_that_way_after_a_version_move() {
 }
 
 #[tokio::test]
+async fn mods_wait_for_their_bundle_to_reach_the_new_version() {
+    let state = oneclient_core::dev::ephemeral_state().await.unwrap();
+    let db = &state.services.db;
+    let ctx = state.services.content();
+    seed_delisted_bundle(&state).await;
+    let cluster_id = cluster_with_tracked_mod(&state).await;
+    artifact_dao::update_cluster_artifact(db, cluster_id, HASH, "sodium.jar", 0)
+        .await
+        .unwrap();
+    bundle_dao::save_override(db, cluster_id, BUNDLE, PROJECT_ID, OverrideType::Disabled)
+        .await
+        .unwrap();
+    bundle_dao::save_bundle_choices(db, cluster_id, &[(BUNDLE.to_string(), true)])
+        .await
+        .unwrap();
+    let off = |bundle: &str| {
+        [(
+            bundle.to_string(),
+            PROJECT_ID.to_string(),
+            "disabled".to_string(),
+        )]
+    };
+
+    seed_bundle_with_pack(
+        &state,
+        renamed_manifest("Other Bundle 26.4.1", "other", vec![]),
+    )
+    .await;
+    move_to_26_4_1(&state, cluster_id).await;
+    apply_and_install(&state, cluster_id).await;
+    assert!(linked(&state, cluster_id, HASH).await);
+    assert_eq!(sorted_overrides(&state, cluster_id).await, off(BUNDLE));
+
+    let mut opt_in = renamed_manifest(RENAMED, "test", vec![]);
+    opt_in.enabled = false;
+    seed_bundle_with_pack(&state, opt_in).await;
+    let pending = oneclient_content::bundles::pending_bundle_choices(
+        cluster_id,
+        state.bundles.as_ref(),
+        &ctx,
+    )
+    .await
+    .unwrap();
+    assert!(
+        pending.is_empty(),
+        "an accepted bundle must not ask again after a version move"
+    );
+    apply_and_install(&state, cluster_id).await;
+    assert!(!linked(&state, cluster_id, HASH).await);
+    assert_eq!(sorted_overrides(&state, cluster_id).await, off(RENAMED));
+}
+
+#[tokio::test]
 async fn a_pack_shared_from_another_version_is_not_a_version_move() {
     let state = oneclient_core::dev::ephemeral_state().await.unwrap();
     let db = &state.services.db;

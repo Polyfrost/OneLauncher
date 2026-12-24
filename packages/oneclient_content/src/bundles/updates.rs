@@ -23,10 +23,10 @@ use futures_util::{FutureExt, StreamExt};
 
 use crate::bundles::install::{
     BUNDLE_INSTALL_CONCURRENCY, accepted_bundles, bundle_cluster, decline_unasked_skyblock,
-    disable_was_deliberate, external_ids_by_sha1, find_override, find_user_suppression,
-    heal_bundle_activity, heal_restores, hidden_flags, install_package_from_bundle,
-    outdated_user_copies, overrides_outside_declined, prefetch_bundle_file,
-    remove_artifact_from_cluster, set_artifact_enabled_to, takes_bundle,
+    detach_artifact, disable_was_deliberate, external_ids_by_sha1, find_override,
+    find_user_suppression, heal_bundle_activity, heal_restores, hidden_flags,
+    install_package_from_bundle, outdated_user_copies, overrides_outside_declined,
+    prefetch_bundle_file, remove_artifact_from_cluster, set_artifact_enabled_to, takes_bundle,
 };
 use crate::bundles::manager::BundlesManager;
 use crate::bundles::overrides;
@@ -180,26 +180,34 @@ pub async fn check_bundle_updates(
     let archives = bundles
         .archives_for(ctx, &cluster.mc_version, loader)
         .await?;
-    follow_version_move(cluster_id, &archives, ctx).await?;
+    follow_version_move(&cluster, &archives, ctx).await?;
     let overrides = bundle_dao::list_overrides(&ctx.db, cluster_id).await?;
     let outdated = outdated_user_copies(cluster_id, &archives, &archives, false, ctx).await?;
     check_bundle_updates_inner(cluster_id, &archives, ctx, &overrides, &outdated).await
 }
 
-#[tracing::instrument(level = "debug", skip(archives, ctx))]
-async fn follow_version_move(
-    cluster_id: i64,
+/// A bundle with no counterpart among `archives` keeps its files and choices,
+/// as it may not be published for the new version yet
+#[tracing::instrument(level = "debug", skip_all, fields(cluster_id = cluster.id))]
+pub(crate) async fn follow_version_move(
+    cluster: &ClusterRow,
     archives: &[BundleArchive],
     ctx: &ContentCtx,
 ) -> ContentResult<()> {
     if archives.is_empty() {
         return Ok(());
     }
-    let old: HashMap<String, Option<String>> =
-        bundle_catalog_dao::list_moved_from(&ctx.db, cluster_id, ContentType::Mod as i64)
-            .await?
-            .into_iter()
-            .collect();
+    let cluster_id = cluster.id;
+    let old: HashMap<String, Option<String>> = bundle_catalog_dao::list_moved_from(
+        &ctx.db,
+        cluster_id,
+        &cluster.mc_version,
+        cluster.mc_loader,
+        ContentType::Mod as i64,
+    )
+    .await?
+    .into_iter()
+    .collect();
     if old.is_empty() {
         return Ok(());
     }
@@ -255,7 +263,14 @@ async fn follow_version_move(
         })
         .collect();
 
-    bundle_dao::move_to_bundles(&ctx.db, cluster_id, &renamed, &packages).await?;
+    bundle_dao::move_to_bundles(
+        &ctx.db,
+        cluster_id,
+        &packages,
+        &renamed,
+        ContentType::Mod as i64,
+    )
+    .await?;
     if !packages.is_empty() {
         tracing::info!(
             cluster_id,
@@ -331,16 +346,6 @@ async fn check_bundle_updates_inner(
         .into_iter()
         .filter(|name| unavailable_tracked.contains(name))
         .collect()
-    };
-
-    let moved_from: HashSet<String> = if unavailable_tracked.is_empty() || archives.is_empty() {
-        HashSet::new()
-    } else {
-        bundle_catalog_dao::list_moved_from(&ctx.db, cluster_id, ContentType::Mod as i64)
-            .await?
-            .into_iter()
-            .map(|(name, _)| name)
-            .collect()
     };
 
     let overrides_map: HashMap<(String, String), OverrideType> = overrides
@@ -518,23 +523,8 @@ async fn check_bundle_updates_inner(
                 });
             }
         } else {
-            let left_behind = moved_from.contains(bundle_name)
-                && all_linked_by_hash
-                    .get(&bundle_pkg.hash)
-                    .is_some_and(|info| info.content_type == ContentType::Mod)
-                && !shipped_keys_by_bundle
-                    .values()
-                    .any(|keys| keys.contains(&installed_key));
-            if unavailable_tracked.contains(bundle_name)
-                && !delisted_bundles.contains(bundle_name)
-                && !left_behind
+            if unavailable_tracked.contains(bundle_name) && !delisted_bundles.contains(bundle_name)
             {
-                tracing::debug!(
-                    cluster_id,
-                    bundle = %bundle_name,
-                    package_id = %pkg_id,
-                    "keeping a file whose bundle is not in the catalog"
-                );
                 continue;
             }
 
@@ -817,7 +807,7 @@ pub async fn apply_bundle_updates_with(
     let archives = &bundles
         .archives_for(ctx, &cluster.mc_version, loader)
         .await?;
-    follow_version_move(cluster_id, archives, ctx).await?;
+    follow_version_move(&cluster, archives, ctx).await?;
     // Must run first
     // the check below never consults `enabled` so unrecorded disables would
     // read as healthy and be left untouched
@@ -945,7 +935,8 @@ pub async fn apply_bundle_updates_with(
         {
             continue;
         }
-        match remove_artifact_from_cluster(cluster_id, &removal.hash, false, ctx).await {
+        // Keeps the user's choice, as a later bundle can ship the mod again
+        match detach_artifact(cluster_id, &removal.hash, ctx).await {
             Ok(()) => result.removals_applied.push(removal),
             Err(err) => {
                 tracing::warn!(

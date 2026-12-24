@@ -21,7 +21,7 @@ use super::install::{
     overrides_outside_declined, removable_content_type, resolve_bundle_version, takes_bundle,
     wants_file,
 };
-use super::updates::prefetch_until;
+use super::updates::{lookup_bundle_versions, prefetch_until};
 use super::{BundleArchive, BundleFile, BundleFileKind, MissingBundles, overrides};
 
 async fn fetch(
@@ -132,27 +132,37 @@ pub(super) async fn install(
                 files.iter().map(|file| file.size.max(1)).sum(),
             );
         }
+        let wanted: Vec<BundleFile> = files.iter().map(|file| (*file).clone()).collect();
+        let versions = &lookup_bundle_versions(&wanted, ctx);
         let mut downloads = Vec::with_capacity(files.len());
         let (mut late, mut failed) = (false, false);
         for file in files {
             let child = file_child(file, progress);
-            if deadline.is_some() {
-                // Goes on in the background when the deadline cuts the wait
-                match prefetch_until(file, Some(&meta), child.as_ref(), deadline, ctx).await {
-                    Some(Ok(())) => {}
-                    None => {
-                        late = true;
-                        continue;
-                    }
-                    Some(Err(err)) => {
-                        tracing::warn!(cluster_id, bundle = %bundle, file = %file.display_name(), error = %err, "bundle download failed");
-                        failed = true;
-                        if let Some(child) = child {
-                            child.finish();
-                        }
-                        continue;
-                    }
+            // Goes on in the background when the deadline cuts the wait
+            match prefetch_until(
+                file,
+                Some(versions),
+                Some(&meta),
+                child.as_ref(),
+                deadline,
+                ctx,
+            )
+            .await
+            {
+                None => {
+                    late = true;
+                    continue;
                 }
+                Some(Err(err)) if deadline.is_some() => {
+                    tracing::warn!(cluster_id, bundle = %bundle, file = %file.display_name(), error = %err, "bundle download failed");
+                    failed = true;
+                    if let Some(child) = child {
+                        child.finish();
+                    }
+                    continue;
+                }
+                // Without a deadline the fetch below tries again and reports the error
+                Some(_) => {}
             }
             let downloaded = fetch(file, &meta, child.as_ref(), ctx).await;
             if let Some(child) = child {

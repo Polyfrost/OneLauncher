@@ -878,3 +878,36 @@ async fn re_enabling_with_defaults_restores_a_previous_selection() {
             .is_none()
     );
 }
+
+#[tokio::test]
+async fn a_mod_set_aside_for_the_players_copy_comes_back_after_a_version_change() {
+    let _fixtures = FIXTURES.lock().await;
+    let state = oneclient_core::dev::ephemeral_state().await.unwrap();
+    let cluster = instance(&state, "Moved", GameLoader::Fabric, ClusterKind::Modded).await;
+    let db = &state.services.db;
+    bundle(&state, Vec::new()).await;
+    features::enable(&state, cluster.id, BundleSelection::Defaults)
+        .await
+        .unwrap();
+    for package in ["shipped-again", "gone"] {
+        cluster_feature::displace_package(db, cluster.id, "Old version", package)
+            .await
+            .unwrap();
+    }
+
+    cluster_bundle::move_to_bundles(
+        db,
+        cluster.id,
+        &[("Old version".into(), "shipped-again".into(), BUNDLE.into())],
+        &HashMap::from([("Old version".into(), BUNDLE.into())]),
+        ContentType::Mod as i64,
+    )
+    .await
+    .unwrap();
+    features::disable(&state, cluster.id).await.unwrap();
+
+    let left = cluster_bundle::list_overrides(db, cluster.id)
+        .await
+        .unwrap();
+    assert!(left.is_empty(), "{} left disabled", left.len());
+}

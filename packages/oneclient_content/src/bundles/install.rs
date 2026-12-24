@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
 use chrono::DateTime;
@@ -15,7 +16,10 @@ use crate::bundles::overrides;
 use crate::bundles::types::{
     BundleArchive, BundleFile, BundleFileKind, BundleManifest, MissingBundles,
 };
-use crate::bundles::updates::{BUNDLE_APPLY_BUDGET, FIRST_BUNDLE_INSTALL_BUDGET, prefetch_until};
+use crate::bundles::updates::{
+    BUNDLE_APPLY_BUDGET, FIRST_BUNDLE_INSTALL_BUDGET, follow_version_move, lookup_bundle_versions,
+    prefetch_until,
+};
 use crate::ctx::ContentCtx;
 use crate::error::ContentError;
 use crate::error::ContentResult;
@@ -28,6 +32,7 @@ use crate::packages::store::{
 use crate::packages::types::{ExternalFile, LinkedArtifactInfo, VersionDetail};
 use oneclient_common::domain::{ContentType, GameLoader, ProviderId};
 use oneclient_events::{GroupedProgressChild, GroupedProgressSession, TaskCategory, TaskPhase};
+use oneclient_net::RequestError;
 
 /// A provider release id, as opposed to a version label some bundle URLs carry
 pub fn is_base62(s: &str) -> bool {
@@ -145,15 +150,17 @@ pub async fn pending_bundle_choices(
         return Ok(Vec::new());
     };
     let loader = GameLoader::from_repr(cluster.mc_loader as u8).unwrap_or(GameLoader::Fabric);
+    let archives = bundles
+        .archives_for(ctx, &cluster.mc_version, loader)
+        .await?;
+    follow_version_move(&cluster, &archives, ctx).await?;
     let decided: std::collections::HashSet<String> =
         bundle_dao::list_bundle_choices(&ctx.db, cluster_id)
             .await?
             .into_iter()
             .map(|(name, _)| name)
             .collect();
-    Ok(bundles
-        .archives_for(ctx, &cluster.mc_version, loader)
-        .await?
+    Ok(archives
         .into_iter()
         .filter(|archive| {
             !archive.manifest.enabled
@@ -418,6 +425,9 @@ pub(super) async fn resolve_bundle_version(
     sha1: &str,
     ctx: &ContentCtx,
 ) -> ContentResult<VersionDetail> {
+    if let Some(version) = local_bundle_version(provider, project_id, version_id, sha1, ctx).await {
+        return Ok(version);
+    }
     if is_base62(version_id) {
         return crate::packages::get_version_cached(ctx, provider, project_id, version_id).await;
     }
@@ -428,13 +438,9 @@ pub(super) async fn resolve_bundle_version(
         && let Ok(version) =
             crate::packages::get_version_cached(ctx, provider, project_id, &release.version_id)
                 .await
-        && (version
+        && version
             .primary_file()
             .is_some_and(|file| !file.url.is_empty())
-            || matches!(
-                cached_copy(&release.hash, ctx).await,
-                Ok(CachedCopy::Intact(_))
-            ))
     {
         return Ok(version);
     }
@@ -444,15 +450,152 @@ pub(super) async fn resolve_bundle_version(
     crate::packages::get_version_cached(ctx, provider, project_id, version_id).await
 }
 
+async fn local_bundle_version(
+    provider: ProviderId,
+    project_id: &str,
+    version_id: &str,
+    sha1: &str,
+    ctx: &ContentCtx,
+) -> Option<VersionDetail> {
+    if is_base62(version_id) {
+        return crate::packages::metadata_cache::cached_version_detail(
+            ctx, provider, project_id, version_id,
+        )
+        .await;
+    }
+    let release = artifact_dao::get_release_by_hash(&ctx.db, &polyio::normalize_hash(sha1))
+        .await
+        .ok()
+        .flatten()
+        .filter(|release| {
+            release.provider == provider as i64 && release.project_id == project_id
+        })?;
+    let version = crate::packages::metadata_cache::cached_version_detail(
+        ctx,
+        provider,
+        project_id,
+        &release.version_id,
+    )
+    .await?;
+    matches!(
+        cached_copy(&release.hash, ctx).await,
+        Ok(CachedCopy::Intact(_))
+    )
+    .then_some(version)
+}
+
+pub(crate) type BundleVersions = HashMap<String, Result<VersionDetail, String>>;
+
+fn worth_single_lookups(err: &ContentError) -> bool {
+    match err {
+        ContentError::Request(RequestError::DeserializeError { .. }) => true,
+        ContentError::Request(RequestError::HttpStatus { status, .. }) => {
+            (400..500).contains(status) && *status != 429
+        }
+        _ => false,
+    }
+}
+
+pub(crate) fn batch_key(provider: ProviderId, version_id: &str) -> String {
+    format!("{}:{version_id}", provider as i64)
+}
+
+pub(crate) async fn cached_bundle_version(
+    file: &BundleFile,
+    ctx: &ContentCtx,
+) -> Option<VersionDetail> {
+    let BundleFileKind::Managed {
+        provider,
+        project_id,
+        version_id,
+        sha1,
+    } = &file.kind
+    else {
+        return None;
+    };
+    local_bundle_version(*provider, project_id, version_id, sha1, ctx).await
+}
+
+#[tracing::instrument(level = "debug", skip_all, fields(files = files.len()))]
+pub(crate) async fn resolve_bundle_versions(
+    files: &[BundleFile],
+    ctx: &ContentCtx,
+) -> BundleVersions {
+    let mut out = BundleVersions::new();
+    let mut wanted: HashMap<ProviderId, Vec<String>> = HashMap::new();
+    for file in files {
+        let BundleFileKind::Managed {
+            provider,
+            version_id,
+            ..
+        } = &file.kind
+        else {
+            continue;
+        };
+        if !is_base62(version_id) || out.contains_key(&batch_key(*provider, version_id)) {
+            continue;
+        }
+        if let Some(version) = cached_bundle_version(file, ctx).await {
+            out.insert(batch_key(*provider, version_id), Ok(version));
+        } else {
+            wanted
+                .entry(*provider)
+                .or_default()
+                .push(version_id.clone());
+        }
+    }
+
+    for (provider, ids) in wanted {
+        let Ok(client) = ctx.providers.get(provider) else {
+            continue;
+        };
+        for chunk in ids.chunks(100) {
+            match client.get_versions(chunk, ctx).await {
+                Ok(found) => {
+                    for version in found {
+                        out.insert(batch_key(provider, &version.version_id), Ok(version));
+                    }
+                }
+                Err(err) => {
+                    tracing::warn!(%provider, files = chunk.len(), error = %format!("{err:#}"), "could not look up bundle versions in one request");
+                    if !worth_single_lookups(&err) {
+                        for id in chunk {
+                            out.insert(batch_key(provider, id), Err(format!("{err:#}")));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+async fn bundle_file_version(
+    provider: ProviderId,
+    project_id: &str,
+    version_id: &str,
+    sha1: &str,
+    batch: Option<&BundleVersions>,
+    ctx: &ContentCtx,
+) -> Result<VersionDetail, String> {
+    if let Some(version) = batch.and_then(|batch| batch.get(&batch_key(provider, version_id))) {
+        return version.clone();
+    }
+    resolve_bundle_version(provider, project_id, version_id, sha1, ctx)
+        .await
+        .map_err(|err| format!("{err:#}"))
+}
+
 /// Puts the file in the package cache without linking it to any cluster
 /// `install_package_from_bundle` then finds it there and needs no network
 #[tracing::instrument(level = "debug", skip_all, fields(package_id = %file.kind.package_id()))]
 pub(crate) async fn prefetch_bundle_file(
     file: &BundleFile,
+    batch: Option<&BundleVersions>,
     meta: Option<&DownloadMeta>,
     child: Option<&GroupedProgressChild>,
     ctx: &ContentCtx,
-) -> ContentResult<()> {
+) -> Result<(), String> {
     match &file.kind {
         BundleFileKind::Managed {
             provider,
@@ -468,14 +611,17 @@ pub(crate) async fn prefetch_bundle_file(
             )
             .await;
             let version =
-                resolve_bundle_version(*provider, project_id, version_id, sha1, ctx).await?;
+                bundle_file_version(*provider, project_id, version_id, sha1, batch, ctx).await?;
             PackageStore::download_and_cache(
                 *provider, &project, &version, false, meta, child, ctx,
             )
-            .await?;
+            .await
+            .map_err(|err| format!("{err:#}"))?;
         }
         BundleFileKind::External { file: ext, .. } => {
-            crate::packages::store::download_external(ext, false, meta, child, ctx).await?;
+            crate::packages::store::download_external(ext, false, meta, child, ctx)
+                .await
+                .map_err(|err| format!("{err:#}"))?;
         }
     }
     Ok(())
@@ -777,7 +923,7 @@ pub(crate) fn external_ids_by_sha1(
         .collect()
 }
 
-async fn adopt_external_ids(
+pub(crate) async fn adopt_external_ids(
     cluster_id: i64,
     archives: &[BundleArchive],
     ctx: &ContentCtx,
@@ -876,12 +1022,13 @@ pub(crate) async fn outdated_user_copies(
     );
 
     let mut kept = std::collections::HashSet::new();
+    let mut shipped_by: Vec<(&BundleFile, Vec<&LinkedArtifactInfo>)> = Vec::new();
     for file in wanted {
         let BundleFileKind::Managed {
             provider,
             project_id,
             version_id,
-            sha1,
+            ..
         } = &file.kind
         else {
             continue;
@@ -903,13 +1050,34 @@ pub(crate) async fn outdated_user_copies(
             kept.extend(copies.iter().map(|copy| copy.hash.clone()));
             continue;
         }
+        shipped_by.push((file, copies));
+    }
 
-        let shipped = match resolve_bundle_version(*provider, project_id, version_id, sha1, ctx)
-            .await
+    let to_resolve: Vec<BundleFile> = shipped_by.iter().map(|(file, _)| (*file).clone()).collect();
+    let batch = resolve_bundle_versions(&to_resolve, ctx).await;
+    for (file, copies) in shipped_by {
+        let BundleFileKind::Managed {
+            provider,
+            project_id,
+            version_id,
+            sha1,
+        } = &file.kind
+        else {
+            continue;
+        };
+        let shipped = match bundle_file_version(
+            *provider,
+            project_id,
+            version_id,
+            sha1,
+            Some(&batch),
+            ctx,
+        )
+        .await
         {
             Ok(shipped) => shipped,
             Err(err) => {
-                tracing::warn!(cluster_id, project_id, error = %format!("{err:#}"), "could not read the shipped version, leaving the user's copy on");
+                tracing::warn!(cluster_id, project_id, error = %err, "could not read the shipped version, leaving the user's copy on");
                 kept.extend(copies.iter().map(|copy| copy.hash.clone()));
                 continue;
             }
@@ -1275,10 +1443,11 @@ pub(crate) async fn install_bundle_files(
         );
     }
 
+    let versions = &lookup_bundle_versions(&to_install, ctx);
     let Some(deadline) = deadline else {
         return futures_util::stream::iter(to_install.into_iter().map(|file| async move {
             let child = file_child(&file, progress);
-            prefetch_until(&file, meta, child.as_ref(), None, ctx).await;
+            prefetch_until(&file, Some(versions), meta, child.as_ref(), None, ctx).await;
             let result = link_file(
                 &file,
                 cluster_id,
@@ -1299,7 +1468,15 @@ pub(crate) async fn install_bundle_files(
 
     let fetched = futures_util::future::join_all(to_install.into_iter().map(|file| async move {
         let child = file_child(&file, progress);
-        let fetched = prefetch_until(&file, meta, child.as_ref(), Some(deadline), ctx).await;
+        let fetched = prefetch_until(
+            &file,
+            Some(versions),
+            meta,
+            child.as_ref(),
+            Some(deadline),
+            ctx,
+        )
+        .await;
         (file, child, fetched)
     }))
     .await;

@@ -23,6 +23,8 @@ const STATISTICS_MAX_WIDTH: f32 = 1060.;
 #[derive(Clone, Copy)]
 pub(super) struct WorkspaceLayout {
     pub fullscreen: bool,
+    /// How far this layout is from the popup (0) towards the full page (1)
+    pub presentation: f32,
     pub width: f32,
     pub height: f32,
     pub top: f32,
@@ -51,6 +53,7 @@ impl WorkspaceLayout {
         if fullscreen {
             return Self {
                 fullscreen,
+                presentation: 1.,
                 width,
                 height: (height - NAVBAR_HEIGHT_PX - PAGE_BACK_HEIGHT).max(0.),
                 top: NAVBAR_HEIGHT_PX + PAGE_BACK_HEIGHT,
@@ -72,6 +75,7 @@ impl WorkspaceLayout {
         let rail_t = ((height - 700.) / 300.).clamp(0., 1.);
         Self {
             fullscreen,
+            presentation: 0.,
             width: dialog_width,
             height: dialog_height,
             top: (height - dialog_height) / 2.,
@@ -151,26 +155,18 @@ impl WorkspaceFrame {
         let popup_amount = 1. - self.fullscreen_amount;
         let radius = FRAME_RADIUS * popup_amount;
         let theme = colors::active_theme();
-        let page = if theme.liquid_glass {
-            colors::page().with_a(if theme.colors.light { 188 } else { 180 })
-        } else {
-            colors::page()
-        };
-        let popup = if theme.liquid_glass {
-            colors::page_elevated().with_a(if theme.colors.light { 198 } else { 188 })
-        } else {
-            colors::page_elevated()
-        };
-        let fill = colors::interpolate(popup, page, self.fullscreen_amount);
         let surface = rect()
             .width(Size::px(self.width))
             .height(Size::px(self.height))
             .corner_radius(rounded(radius))
             .overflow(Overflow::Clip);
         let surface = if theme.liquid_glass {
+            let page = colors::page().with_a(if theme.colors.light { 188 } else { 180 });
+            let popup = colors::page_elevated().with_a(if theme.colors.light { 198 } else { 188 });
+            let fill = colors::interpolate(popup, page, self.fullscreen_amount);
             glass::workspace_panel(surface, &theme, rounded_px(radius), fill)
         } else {
-            surface.background(fill)
+            surface.background(solid_surface(self.fullscreen_amount))
         };
         surface.maybe(popup_amount > 0., |surface| {
             let border = colors::component_border();
@@ -193,14 +189,25 @@ impl WorkspaceFrame {
     }
 }
 
+/// The opaque surface color partway between the popup and the page. Fades drawn
+/// over the surface use it too, so they never change color halfway.
+pub(super) fn solid_surface(amount: f32) -> Color {
+    colors::interpolate(colors::page_elevated(), colors::page(), amount)
+}
+
 fn smoothstep(value: f32) -> f32 {
     value * value * (3. - 2. * value)
 }
 
-// Only the header changes structure. The rail and settings stay visible as
-// the panel resizes, including while the search field moves to the other side.
-pub(super) fn header_opacity(amount: f32) -> f32 {
-    smoothstep((amount - 0.5).abs() * 2.)
+// Everything the two presentations share moves continuously. Chrome that only
+// one of them has, such as Close or the page's Back, fades over the half nearest
+// to it, so nothing that stays on screen ever fades out and back in.
+pub(super) fn popup_chrome_opacity(amount: f32) -> f32 {
+    smoothstep((1. - 2. * amount).clamp(0., 1.))
+}
+
+pub(super) fn page_chrome_opacity(amount: f32) -> f32 {
+    popup_chrome_opacity(1. - amount)
 }
 
 #[derive(Clone, Copy)]
@@ -215,19 +222,27 @@ pub(super) fn render_full_page(preferred: bool, presentation: Option<f32>) -> bo
     presentation.map_or(preferred, |amount| amount >= 0.5)
 }
 
+/// Whether the workspace is a page rather than a modal popup. The popup's
+/// structure can draw every in-between state, so it stays until the motion ends.
+pub(super) fn page_structure(preferred: bool, presentation: Option<f32>) -> bool {
+    preferred && presentation.is_none()
+}
+
 pub(super) fn use_workspace_presentation_motion(
     route: &Route,
     fullscreen: bool,
     enabled: bool,
 ) -> Option<f32> {
     let target: f32 = if fullscreen { 1. } else { 0. };
-    let previous = use_hook(|| Rc::new(RefCell::new((route.clone(), target))));
+    // Switching pages inside the open workspace must not cut the motion short
+    let workspace = WorkspaceDialog::for_route(route);
+    let previous = use_hook(|| Rc::new(RefCell::new((workspace, target))));
     let previous_frame = previous.clone();
     let motion = use_animation_with_dependencies(
-        &(route.clone(), target, enabled),
-        move |conf, (route, target, enabled)| {
+        &(workspace, target, enabled),
+        move |conf, (workspace, target, enabled)| {
             let previous = previous_frame.borrow();
-            let interpolate = *enabled && &previous.0 == route && previous.1 != *target;
+            let interpolate = *enabled && previous.0 == *workspace && previous.1 != *target;
             conf.on_creation(OnCreation::Finish);
             conf.on_change(if interpolate {
                 OnChange::Rerun
@@ -243,7 +258,7 @@ pub(super) fn use_workspace_presentation_motion(
     // Keep time linear so a reversal retraces the same path at the same speed.
     // Ease geometry once, without compressing the layout swap into a single frame.
     let progress = motion.read().value().clamp(0., 1.);
-    *previous.borrow_mut() = (route.clone(), progress);
+    *previous.borrow_mut() = (workspace, progress);
     (enabled && progress != target).then(|| smoothstep(progress))
 }
 
@@ -349,6 +364,8 @@ pub(super) struct WorkspaceSurface {
     pub(super) origin: Route,
     pub(super) presentation: Option<f32>,
     pub(super) fullscreen: bool,
+    /// The resting page structure, see [`page_structure`]
+    pub(super) page_mode: bool,
     pub(super) back_title: String,
     pub(super) content_dy: f32,
     pub(super) content_opacity: f32,
@@ -468,11 +485,12 @@ impl Component for WorkspaceSurface {
         let back = close.clone();
         // An ordinary popup plays its entrance once. A page returning to popup
         // mode already has a visible surface and must never replay that entrance.
+        // After that the scrim simply follows the frame, lifting as it fills the window.
         let mut entered = use_state(|| false);
         if self.fullscreen || self.presentation.is_some() {
             entered.set_if_modified(true);
         }
-        let progress = (*entered.peek()).then(|| header_opacity(amount));
+        let progress = (*entered.peek()).then_some(1. - amount);
         let body = rect()
             .position(Position::new_absolute().top(frame.top - backing.top))
             .width(Size::px(frame.width))
@@ -485,12 +503,13 @@ impl Component for WorkspaceSurface {
                     .width(Size::fill())
                     .height(Size::px(PAGE_BACK_HEIGHT * amount))
                     .overflow(Overflow::Clip)
-                    .opacity(header_opacity(amount))
+                    .opacity(page_chrome_opacity(amount))
                     .horizontal()
                     .cross_align(Alignment::Center)
                     // The button's own padding puts its arrow on the page's left edge
                     .padding(Gaps::new(0., 0., 0., page_gutter(window.width) - 8.))
-                    .maybe_child(self.fullscreen.then(|| {
+                    // Invisible controls would still take Tab focus
+                    .maybe_child((page_chrome_opacity(amount) > 0.).then(|| {
                         super::app_shell::back_button(&self.back_title, move || dismiss(&back))
                     })),
             )
@@ -514,7 +533,7 @@ impl Component for WorkspaceSurface {
                     )),
             );
         OverlayPopup::new()
-            .page_mode(self.fullscreen)
+            .page_mode(self.page_mode)
             .under_navbar(frame.top.min(NAVBAR_HEIGHT_PX))
             .overlay_level(7)
             .position(backing.position())
@@ -606,18 +625,74 @@ mod tests {
     }
 
     #[test]
-    fn header_handoff_is_hidden_and_symmetric_on_reversal() {
-        assert_eq!(header_opacity(0.), 1.);
-        assert_eq!(header_opacity(0.5), 0.);
-        assert_eq!(header_opacity(1.), 1.);
-        let mut previous = 1.;
-        for tick in 0..=50 {
+    fn single_presentation_chrome_fades_once_and_never_overlaps() {
+        assert_eq!(
+            (popup_chrome_opacity(0.), page_chrome_opacity(0.)),
+            (1., 0.)
+        );
+        assert_eq!(
+            (popup_chrome_opacity(1.), page_chrome_opacity(1.)),
+            (0., 1.)
+        );
+        let (mut close, mut back) = (1., 0.);
+        for tick in 0..=100 {
             let amount = smoothstep(tick as f32 / 100.);
-            let opacity = header_opacity(amount);
-            assert!(opacity <= previous);
-            assert!((opacity - header_opacity(1. - amount)).abs() < 0.00001);
-            previous = opacity;
+            let (popup, page) = (popup_chrome_opacity(amount), page_chrome_opacity(amount));
+            // Monotonic in one direction means a reversal retraces the same fades
+            assert!(popup <= close && page >= back);
+            assert_eq!(popup * page, 0.);
+            assert!((popup - page_chrome_opacity(1. - amount)).abs() < 0.00001);
+            (close, back) = (popup, page);
         }
+    }
+
+    #[test]
+    fn switching_settings_tabs_does_not_cut_the_motion_short() {
+        use freya_testing::TestingRunner;
+        use std::time::Duration;
+
+        let shown = Rc::new(RefCell::new(None));
+        let sample = shown.clone();
+        let (mut runner, (mut route, mut fullscreen)) = TestingRunner::new(
+            move || {
+                let route = consume_context::<State<Route>>().read().clone();
+                let fullscreen = *consume_context::<State<bool>>().read();
+                *sample.borrow_mut() = use_workspace_presentation_motion(&route, fullscreen, true);
+                rect()
+            },
+            (100., 100.).into(),
+            |runner| {
+                (
+                    runner.provide_root_context(|| State::create(Route::SettingsAppearance {})),
+                    runner.provide_root_context(|| State::create(false)),
+                )
+            },
+            1.,
+        );
+        runner.poll_n(Duration::ZERO, 3);
+        assert_eq!(*shown.borrow(), None);
+
+        runner.run_in(|| fullscreen.set(true));
+        runner.poll(Duration::from_millis(5), Duration::from_millis(60));
+        let before = shown.borrow().expect("the menu should be moving");
+        runner.run_in(|| route.set(Route::SettingsJava {}));
+        runner.poll_n(Duration::ZERO, 2);
+        assert!(shown.borrow().is_some_and(|amount| amount >= before));
+
+        runner.run_in(|| route.set(Route::Home {}));
+        runner.run_in(|| fullscreen.set(false));
+        runner.poll_n(Duration::ZERO, 2);
+        assert_eq!(*shown.borrow(), None);
+    }
+
+    #[test]
+    fn the_popup_structure_stays_until_the_page_is_at_rest() {
+        for amount in [0., 0.25, 0.5, 0.75, 0.999] {
+            assert!(!page_structure(true, Some(amount)));
+            assert!(!page_structure(false, Some(amount)));
+        }
+        assert!(page_structure(true, None));
+        assert!(!page_structure(false, None));
     }
 
     #[test]

@@ -450,10 +450,14 @@ fn navbar_center(is_small: bool, over_art: bool, room: f32, amount: f32) -> impl
         ),
     ];
     // The origin remains visible through the glass, but the menu owns the page.
+    // Keep the lens mounted at every amount: removing it at the page shifts the
+    // links' slots, which remounts them and re-measures the track on the way back.
     let active = links.iter().position(|(active, _, _)| *active);
-    let indicator = (theme.liquid_glass && amount < 1.)
+    let indicator = theme
+        .liquid_glass
         .then(|| track.indicator_following_layout(active, 1. - amount));
     let routes = links.each_ref().map(|(_, route, _)| route.clone());
+    let window = Platform::get().current_window().id;
     let mut natural_width = use_state(|| 0f32);
     let room = if theme.liquid_glass {
         room - 2. * GLASS_NAV_INSET
@@ -480,6 +484,10 @@ fn navbar_center(is_small: bool, over_art: bool, room: f32, amount: f32) -> impl
         .spacing(NAV_PILL_GAP)
         .maybe(theme.liquid_glass, |el| {
             track.events(el, move |index| {
+                // The track listens globally, so a press meant to close a popup reaches it too
+                if !crate::components::mounted_dialogs(window).is_empty() {
+                    return;
+                }
                 routes[index].activate(Some(index) == active, stack, &route, full_page_menu);
             })
         })

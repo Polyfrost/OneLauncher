@@ -18,7 +18,8 @@ use crate::theme::{colors, glass, rounded, text_size};
 use crate::ui::divider;
 
 use super::workspace_dialog::{
-    CONTENT_TOP, PAGE_BACK_HEIGHT, WorkspaceLayout, WorkspaceProgress, close_button, header_opacity,
+    CONTENT_TOP, PAGE_BACK_HEIGHT, WorkspaceLayout, WorkspaceProgress, close_button,
+    popup_chrome_opacity,
 };
 use super::workspace_rail;
 use crate::use_dispatch;
@@ -28,14 +29,19 @@ const FULL_PAGE_SCROLL_INSET: f32 = 8.;
 const PAGE_TOP: f32 = 8.;
 const TITLE_GAP: f32 = 18.;
 
-// Both presentations share the same rail and rows. Give them the same bounds
-// on either side of the handoff instead of cropping two unrelated fixed sizes.
-fn settings_layout(width: f32, height: f32, fullscreen: bool, amount: f32) -> WorkspaceLayout {
+// Both presentations share the same rail and rows. Every dimension follows the
+// presentation amount, so nothing in the shell changes mode partway through.
+fn settings_layout(width: f32, height: f32, amount: f32) -> WorkspaceLayout {
     let popup = WorkspaceLayout::for_size(width, height, false);
     let page = WorkspaceLayout::for_size(width, height, true);
     let mix = |a: f32, b: f32| a + (b - a) * amount;
     WorkspaceLayout {
+        fullscreen: amount >= 0.5,
+        presentation: amount,
         width: mix(popup.width, page.width),
+        height: mix(popup.height, page.height),
+        top: mix(popup.top, page.top),
+        left: mix(popup.left, page.left),
         padding: mix(popup.padding, page.padding),
         rail_width: mix(popup.rail_width, page.rail_width),
         row_height: mix(popup.row_height, page.row_height),
@@ -45,15 +51,15 @@ fn settings_layout(width: f32, height: f32, fullscreen: bool, amount: f32) -> Wo
             popup.header_height,
             PAGE_BACK_HEIGHT + 2. * PAGE_TOP + SEARCH_HEIGHT - 1.,
         ),
-        ..if fullscreen { page } else { popup }
     }
 }
 
+/// The settings pane's content width in each presentation. Content that lays
+/// out the same way in both stays still while the window morphs between them.
 #[derive(Clone, Copy)]
 pub(crate) struct SettingsPaneWidths {
     pub popup: f32,
     pub page: f32,
-    pub amount: f32,
 }
 
 pub(crate) fn settings_content_widths() -> SettingsPaneWidths {
@@ -63,7 +69,6 @@ pub(crate) fn settings_content_widths() -> SettingsPaneWidths {
         popup: pane(false),
         // pane_width already subtracts both outer gutters.
         page: pane(true) - FULL_PAGE_SCROLL_INSET - crate::components::SCROLLBAR_GUTTER,
-        amount: *consume_context::<WorkspaceProgress>().0.read(),
     }
 }
 
@@ -207,13 +212,8 @@ impl Component for SettingsShell {
         let active = route_tab(&route).unwrap_or(SettingsTab::Appearance);
         let amount = *consume_context::<WorkspaceProgress>().0.read();
         let window = *Platform::get().current_window().root_size.read();
-        let layout = settings_layout(
-            window.width,
-            window.height,
-            WorkspaceLayout::current().fullscreen,
-            amount,
-        );
-        let header_alpha = header_opacity(amount);
+        let layout = settings_layout(window.width, window.height, amount);
+        let header_alpha = popup_chrome_opacity(amount);
         let rail_top = layout.header_height + 1. - PAGE_BACK_HEIGHT * amount;
         let page_inset = FULL_PAGE_SCROLL_INSET + crate::components::SCROLLBAR_GUTTER;
         // Reserve the gutter continuously, including the first layout pass
@@ -268,7 +268,7 @@ impl Component for SettingsShell {
         if !colors::active_theme().liquid_glass && amount < 1. {
             pane = pane
                 .bottom_fade(colors::with_alpha(
-                    colors::page_elevated(),
+                    super::workspace_dialog::solid_surface(amount),
                     (255. * (1. - amount)) as u8,
                 ))
                 .bottom_fade_height(crate::view::app::settings::SCROLL_FADE_HEIGHT);
@@ -322,7 +322,7 @@ impl Component for SettingsShell {
                     .width(Size::px(layout.rail_width))
                     .child(search_box(search)),
             )
-            .maybe_child((!layout.fullscreen).then(|| {
+            .maybe_child((header_alpha > 0.).then(|| {
                 rect()
                     .position(Position::new_absolute().right(layout.padding).top(1.))
                     .opacity(header_alpha)
@@ -338,7 +338,7 @@ impl Component for SettingsShell {
             .child(
                 divider()
                     .position(Position::new_absolute().top(rail_top - 1.))
-                    .opacity(if layout.fullscreen { 0. } else { header_alpha }),
+                    .opacity(header_alpha),
             )
             .child(
                 rect()
@@ -561,6 +561,29 @@ fn has_unread_changelog() -> bool {
     }
 }
 
+/// The height a presentation leaves for the rail's rows, before its fixed parts take their share
+fn rail_room(amount: f32, (width, height): (f32, f32)) -> f32 {
+    let layout = settings_layout(width, height, amount);
+    layout.height - layout.header_height + PAGE_BACK_HEIGHT * amount
+        - layout.padding
+        - layout.row_height
+}
+
+/// `viewport_height` hides a heading until its first row fits, which would pop a whole section in
+/// partway through a presentation change. Blend the two resting heights instead.
+fn rail_viewport(fixed: f32, sections: &[usize], amount: f32, window: (f32, f32)) -> f32 {
+    let resting = |end| {
+        let layout = settings_layout(window.0, window.1, end);
+        workspace_rail::viewport_height(
+            rail_room(end, window) - fixed,
+            sections,
+            layout.row_height,
+            layout.row_gap,
+        )
+    };
+    resting(0.) * (1. - amount) + resting(1.) * amount
+}
+
 fn sidebar(
     route: &Route,
     active: SettingsTab,
@@ -581,12 +604,14 @@ fn sidebar(
         .iter()
         .position(|tab| *tab == active)
         .filter(|_| !searching);
-    let mut available = use_state(|| 0f32);
+    // What the divider and insets around the rows take. It is the same in both presentations, so
+    // unlike the measured height it is never a frame behind the motion.
+    let mut fixed = use_state(|| None::<f32>);
     let sections: Vec<_> = groups.iter().map(|group| group.tabs.len()).collect();
-    let measured = *available.read();
-    let shown = (measured > 0.).then(|| {
-        workspace_rail::viewport_height(measured, &sections, layout.row_height, layout.row_gap)
-    });
+    let window = *Platform::get().current_window().root_size.read();
+    let window = (window.width, window.height);
+    let amount = layout.presentation;
+    let shown = (*fixed.read()).map(|fixed| rail_viewport(fixed, &sections, amount, window));
     let viewport = shown.map_or_else(Size::fill, Size::px);
 
     // Scroll the rail to the active row, which can start under the fade or below it
@@ -662,9 +687,9 @@ fn sidebar(
                 .width(Size::fill())
                 .height(Size::flex(1.))
                 .on_sized(move |event: Event<SizedEventData>| {
-                    let height = event.area.height();
-                    if (*available.peek() - height).abs() > 0.5 {
-                        available.set(height);
+                    let taken = rail_room(amount, window) - event.area.height();
+                    if fixed.peek().is_none_or(|old| (old - taken).abs() > 1.) {
+                        fixed.set(Some(taken));
                     }
                 })
                 .child(
@@ -786,10 +811,39 @@ mod tests {
     use super::*;
 
     #[test]
-    fn changing_presentation_keeps_the_rail_and_pane_aligned() {
+    fn the_rail_never_pops_a_section_in_while_the_window_morphs() {
+        let sections = [6, 2, 2];
+        // Every height, since a section only pops in the few pixels around its cutoff
+        for h in 600..=1100 {
+            let window = (1100., h as f32);
+            let shown = |amount: f32| rail_viewport(23., &sections, amount, window);
+            let mut previous = shown(0.);
+            for tick in 1..=100 {
+                let current = shown(tick as f32 / 100.);
+                assert!((current - previous).abs() <= 4., "jumps at {tick} for {h}");
+                previous = current;
+            }
+        }
+    }
+
+    #[test]
+    fn changing_presentation_moves_every_dimension_without_a_handoff() {
+        fn dimensions(layout: WorkspaceLayout) -> [f32; 9] {
+            [
+                layout.width,
+                layout.height,
+                layout.top,
+                layout.padding,
+                layout.header_height,
+                layout.rail_width,
+                layout.row_height,
+                layout.pane_width(),
+                layout.pane_height(),
+            ]
+        }
         for (w, h) in [(800., 600.), (1100., 700.), (1536., 816.), (2048., 1104.)] {
-            let popup = settings_layout(w, h, false, 0.);
-            let page = settings_layout(w, h, true, 1.);
+            let popup = settings_layout(w, h, 0.);
+            let page = settings_layout(w, h, 1.);
             assert_eq!(
                 popup.header_height,
                 WorkspaceLayout::for_size(w, h, false).header_height
@@ -798,12 +852,22 @@ mod tests {
                 page.header_height + 1. - PAGE_BACK_HEIGHT,
                 PAGE_TOP + SEARCH_HEIGHT + PAGE_TOP
             );
-            let left = settings_layout(w, h, false, 0.5);
-            let right = settings_layout(w, h, true, 0.5);
-            assert_eq!(left.header_height, right.header_height);
-            assert_eq!(left.rail_width, right.rail_width);
-            assert_eq!(left.pane_width(), right.pane_width());
-            assert_eq!(left.width, (popup.width + page.width) * 0.5);
+            assert!((page.width - WorkspaceLayout::for_size(w, h, true).width).abs() < 0.01);
+            let (start, end) = (dimensions(popup), dimensions(page));
+            let mut previous = start;
+            for tick in 1..=1000 {
+                let current = dimensions(settings_layout(w, h, tick as f32 / 1000.));
+                for field in 0..start.len() {
+                    let (low, high) = (start[field].min(end[field]), start[field].max(end[field]));
+                    assert!((low - 0.01..=high + 0.01).contains(&current[field]));
+                    // A thousandth of the motion never moves anything by more than a few pixels
+                    assert!(
+                        (current[field] - previous[field]).abs() <= 2.,
+                        "field {field} jumps at {tick} for {w}x{h}"
+                    );
+                }
+                previous = current;
+            }
         }
     }
 

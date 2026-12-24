@@ -70,7 +70,7 @@ pub use changelog::{
     use_changelog,
 };
 pub use cluster_content::{
-    cluster_content_items, use_cluster_content, use_folder_packs, use_is_migration_source,
+    ClusterContentQuery, cluster_content_items, use_cluster_content, use_folder_packs, use_is_migration_source,
     use_migratable_routes, use_mods_folder_sync, use_packs_folder_watch, use_shadowed_mods,
 };
 pub use clusters::{

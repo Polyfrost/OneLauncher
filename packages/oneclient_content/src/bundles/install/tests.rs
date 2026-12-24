@@ -249,8 +249,7 @@ fn tracked(
 #[test]
 fn a_disable_on_a_mod_still_held_from_a_declined_bundle_survives() {
     let declined = std::collections::HashSet::from(["SkyBlock"]);
-    let held =
-        std::collections::HashSet::from([("SkyBlock".to_string(), "skyhanni".to_string())]);
+    let held = std::collections::HashSet::from([("SkyBlock".to_string(), "skyhanni".to_string())]);
 
     assert!(survives_decline(
         &row("SkyBlock", "skyhanni", OverrideType::Disabled),
@@ -393,12 +392,7 @@ impl crate::packages::PackageProvider for ServedByHash {
     ) -> ContentResult<crate::packages::Page<crate::packages::VersionSummary>> {
         unreachable!()
     }
-    async fn get_version(
-        &self,
-        _: &str,
-        _: &str,
-        _: &ContentCtx,
-    ) -> ContentResult<VersionDetail> {
+    async fn get_version(&self, _: &str, _: &str, _: &ContentCtx) -> ContentResult<VersionDetail> {
         unreachable!()
     }
     async fn get_versions(
@@ -496,10 +490,285 @@ async fn a_damaged_cached_copy_resolves_to_a_downloadable_version() {
     .await
     .unwrap();
 
-    let version =
-        resolve_bundle_version(ProviderId::Modrinth, "project", "1.0.0+mc", &sha1, &ctx)
-            .await
-            .unwrap();
+    let version = resolve_bundle_version(ProviderId::Modrinth, "project", "1.0.0+mc", &sha1, &ctx)
+        .await
+        .unwrap();
 
     assert!(!version.primary_file().unwrap().url.is_empty());
+}
+
+struct BatchOnly {
+    batches: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    fail: Option<u16>,
+}
+
+fn batch_version(version_id: &str) -> VersionDetail {
+    VersionDetail {
+        version_id: version_id.to_string(),
+        project_id: "project".to_string(),
+        name: String::new(),
+        version_number: String::new(),
+        changelog: None,
+        game_versions: Vec::new(),
+        loaders: Vec::new(),
+        published: chrono::Utc::now(),
+        downloads: 0,
+        files: Vec::new(),
+        dependencies: Vec::new(),
+    }
+}
+
+#[async_trait::async_trait]
+impl crate::packages::PackageProvider for BatchOnly {
+    fn id(&self) -> ProviderId {
+        ProviderId::Modrinth
+    }
+    async fn search(
+        &self,
+        _: &crate::packages::SearchFilters,
+        _: &ContentCtx,
+    ) -> ContentResult<crate::packages::Page<crate::packages::ProjectSummary>> {
+        unreachable!()
+    }
+    async fn get_project(
+        &self,
+        _: &str,
+        _: &ContentCtx,
+    ) -> ContentResult<crate::packages::ProjectDetail> {
+        unreachable!()
+    }
+    async fn get_projects(
+        &self,
+        _: &[String],
+        _: &ContentCtx,
+    ) -> ContentResult<Vec<crate::packages::ProjectDetail>> {
+        unreachable!()
+    }
+    async fn list_versions(
+        &self,
+        _: &str,
+        _: Option<&str>,
+        _: Option<GameLoader>,
+        _: usize,
+        _: usize,
+        _: &ContentCtx,
+    ) -> ContentResult<crate::packages::Page<crate::packages::VersionSummary>> {
+        unreachable!()
+    }
+    async fn get_version(&self, _: &str, _: &str, _: &ContentCtx) -> ContentResult<VersionDetail> {
+        Err(ContentError::InvalidData {
+            reason: "no such version".to_string(),
+        })
+    }
+    async fn get_versions(
+        &self,
+        version_ids: &[String],
+        _: &ContentCtx,
+    ) -> ContentResult<Vec<VersionDetail>> {
+        self.batches
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        if let Some(status) = self.fail {
+            return Err(RequestError::HttpStatus {
+                status,
+                url: String::new(),
+                snippet: "batch failed".to_string(),
+            }
+            .into());
+        }
+        Ok(version_ids
+            .iter()
+            .filter(|id| *id != "gone")
+            .map(|id| batch_version(id))
+            .collect())
+    }
+    async fn lookup_versions(
+        &self,
+        _: &[crate::packages::FileIdentity],
+        _: &ContentCtx,
+    ) -> ContentResult<crate::packages::VersionLookup> {
+        panic!("looked up by hash")
+    }
+    async fn latest_for_game_version(
+        &self,
+        _: &[crate::packages::InstalledPackage],
+        _: &str,
+        _: GameLoader,
+        _: &ContentCtx,
+    ) -> ContentResult<std::collections::HashMap<String, VersionDetail>> {
+        unreachable!()
+    }
+}
+
+async fn batch_ctx(
+    dir: &std::path::Path,
+    fail: Option<u16>,
+) -> (ContentCtx, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+    let batches = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let mut providers = crate::packages::PackageProviderRegistry::new();
+    providers.register(std::sync::Arc::new(BatchOnly {
+        batches: batches.clone(),
+        fail,
+    }));
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+    let ctx = ContentCtx::new(
+        oneclient_db::connect(dir.join("test.db")).await.unwrap(),
+        oneclient_net::RequestClient::new(oneclient_net::NetConfig::default()).unwrap(),
+        oneclient_events::EventBus::new(tx),
+        providers,
+        Default::default(),
+    );
+    (ctx, batches)
+}
+
+fn managed(version_id: &str, contents: &[u8]) -> BundleFile {
+    BundleFile {
+        enabled: true,
+        hidden: false,
+        path: format!("mods/{version_id}.jar"),
+        size: 1,
+        file_type: crate::bundles::types::BundleFileType::Normal,
+        kind: BundleFileKind::Managed {
+            provider: ProviderId::Modrinth,
+            project_id: "project".to_string(),
+            version_id: version_id.to_string(),
+            sha1: polyio::sha1_bytes(contents),
+        },
+    }
+}
+
+async fn version_of(
+    file: &BundleFile,
+    versions: &BundleVersions,
+    ctx: &ContentCtx,
+) -> Result<VersionDetail, String> {
+    let BundleFileKind::Managed {
+        provider,
+        project_id,
+        version_id,
+        sha1,
+    } = &file.kind
+    else {
+        unreachable!()
+    };
+    bundle_file_version(*provider, project_id, version_id, sha1, Some(versions), ctx).await
+}
+
+#[tokio::test]
+async fn bundle_versions_come_from_one_request() {
+    let dir = polyio::tempdir().await.unwrap();
+    let (ctx, batches) = batch_ctx(dir.dir_path(), None).await;
+    let files = [
+        managed("aaa", b"a"),
+        managed("bbb", b"b"),
+        managed("gone", b"c"),
+    ];
+
+    let versions = resolve_bundle_versions(&files, &ctx).await;
+
+    assert_eq!(batches.load(std::sync::atomic::Ordering::SeqCst), 1);
+    assert_eq!(versions.len(), 2);
+    let found = version_of(&files[0], &versions, &ctx).await.unwrap();
+    assert_eq!(found.version_id, "aaa");
+    assert!(version_of(&files[1], &versions, &ctx).await.is_ok());
+}
+
+#[tokio::test]
+async fn identical_bytes_in_two_releases_keep_their_own_version() {
+    let dir = polyio::tempdir().await.unwrap();
+    let (ctx, _) = batch_ctx(dir.dir_path(), None).await;
+    let files = [managed("aaa", b"same"), managed("bbb", b"same")];
+
+    let versions = resolve_bundle_versions(&files, &ctx).await;
+
+    for file in &files {
+        let BundleFileKind::Managed { version_id, .. } = &file.kind else {
+            unreachable!()
+        };
+        let found = version_of(file, &versions, &ctx).await.unwrap();
+        assert_eq!(&found.version_id, version_id);
+    }
+}
+
+#[tokio::test]
+async fn a_file_the_batch_missed_is_looked_up_on_its_own() {
+    let dir = polyio::tempdir().await.unwrap();
+    let (ctx, _) = batch_ctx(dir.dir_path(), None).await;
+    let files = [managed("aaa", b"a"), managed("gone", b"c")];
+
+    let versions = resolve_bundle_versions(&files, &ctx).await;
+
+    assert!(!versions.contains_key(&batch_key(ProviderId::Modrinth, "gone")));
+    let err = version_of(&files[1], &versions, &ctx).await.unwrap_err();
+    assert!(err.contains("no such version"));
+}
+
+#[tokio::test]
+async fn an_unavailable_provider_fails_the_files_without_asking_again() {
+    let dir = polyio::tempdir().await.unwrap();
+    let (ctx, _) = batch_ctx(dir.dir_path(), Some(503)).await;
+    let files = [managed("aaa", b"a"), managed("bbb", b"b")];
+
+    let versions = resolve_bundle_versions(&files, &ctx).await;
+
+    for file in &files {
+        let err = version_of(file, &versions, &ctx).await.unwrap_err();
+        assert!(err.contains("batch failed"), "{err}");
+    }
+}
+
+#[tokio::test]
+async fn a_rejected_batch_leaves_files_to_their_own_lookup() {
+    let dir = polyio::tempdir().await.unwrap();
+    let (ctx, batches) = batch_ctx(dir.dir_path(), Some(400)).await;
+    let files = [managed("aaa", b"a"), managed("bbb", b"b")];
+
+    let versions = resolve_bundle_versions(&files, &ctx).await;
+
+    assert_eq!(batches.load(std::sync::atomic::Ordering::SeqCst), 1);
+    assert!(versions.is_empty());
+    for file in &files {
+        let err = version_of(file, &versions, &ctx).await.unwrap_err();
+        assert!(err.contains("no such version"));
+    }
+}
+
+#[tokio::test]
+async fn a_cached_bundle_file_needs_no_request() {
+    let dir = polyio::tempdir().await.unwrap();
+    let (ctx, batches) = batch_ctx(dir.dir_path(), Some(503)).await;
+    let file = managed("cached", b"cached jar");
+    let BundleFileKind::Managed { sha1, .. } = &file.kind else {
+        unreachable!()
+    };
+    let jar = dir.dir_path().join("cached.jar");
+    tokio::fs::write(&jar, b"cached jar").await.unwrap();
+    artifact_dao::insert_artifact(
+        &ctx.db,
+        sha1,
+        ContentType::Mod as i64,
+        &jar.to_string_lossy(),
+        "cached.jar",
+        Some(1),
+    )
+    .await
+    .unwrap();
+    artifact_dao::upsert_provider_release(
+        &ctx.db,
+        ProviderId::Modrinth as i64,
+        "project",
+        "cached",
+        sha1,
+        "",
+        "",
+        None,
+        "[]",
+        "[]",
+    )
+    .await
+    .unwrap();
+
+    let versions = resolve_bundle_versions(std::slice::from_ref(&file), &ctx).await;
+
+    assert_eq!(batches.load(std::sync::atomic::Ordering::SeqCst), 0);
+    assert_eq!(versions.len(), 1);
 }

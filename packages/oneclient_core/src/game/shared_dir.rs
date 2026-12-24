@@ -1619,7 +1619,7 @@ async fn sync_mods_folder(
     };
     let names_on_disk: HashSet<&str> = on_disk.iter().map(|(name, _)| name.as_str()).collect();
     let mut changed = false;
-    let mut user_added = false;
+    let mut unexplained = Vec::new();
     let mut added = Vec::new();
     let mut replaced: Vec<(String, String, String)> = Vec::new();
 
@@ -1633,7 +1633,7 @@ async fn sync_mods_folder(
         if materialized {
             continue;
         }
-        user_added = true;
+        unexplained.push(hash);
 
         replaced.extend(
             linked
@@ -1678,11 +1678,14 @@ async fn sync_mods_folder(
         added.push(name.as_str());
     }
 
-    changed |= import_added(services, cluster, &dir, &added, !folder.is_in_cluster()).await;
+    changed |= import_added(services, cluster, &dir, &added, false).await;
 
     let Some(linked) = linked_mods(cluster, &ctx).await else {
         return changed;
     };
+    let user_added = unexplained
+        .iter()
+        .any(|hash| linked.iter().any(|link| link.hash == **hash));
 
     for (name, old_hash, new_hash) in &replaced {
         if !linked.iter().any(|link| link.hash == *new_hash) {

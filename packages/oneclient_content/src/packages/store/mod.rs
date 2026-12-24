@@ -18,7 +18,7 @@ pub use link::{
     sharing_cluster_ids, sharing_with, sweep_staging_files, try_link_materialized,
     try_unlink_materialized,
 };
-pub use paths::{artifact_absolute_path, cache_file_path, relative_cache_path};
+pub use paths::{artifact_absolute_path, cache_file_path, inside_cache, relative_cache_path};
 
 use oneclient_db::dao::{
     artifact as artifact_dao, cluster as cluster_dao, cluster_bundle as bundle_dao,

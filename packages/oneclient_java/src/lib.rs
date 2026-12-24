@@ -24,6 +24,7 @@ pub use platform::{
 pub use service::{
     AvailableJava, INSTALLABLE_MAJORS, JAVA_CHOICE_DOWNLOAD, JAVA_CHOICE_FOLDER, JAVA_VENDOR_HINT,
     JavaService, LEGACY_MACOS_CHOICE_DOWNGRADE, LEGACY_MACOS_CHOICE_KEEP, LEGACY_MACOS_MAX_MAJOR,
+    is_other_os_path,
 };
 pub use store::{JavaStore, MemoryJavaStore, StoreError, StoreResult};
 pub use vendors::JavaVendor;

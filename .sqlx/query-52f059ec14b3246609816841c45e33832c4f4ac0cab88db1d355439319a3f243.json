@@ -1,6 +1,6 @@
 {
   "db_name": "SQLite",
-  "query": "\n\t\tINSERT INTO setting_profiles (\n\t\t\tname, java_path, resolution, force_fullscreen, mem_max, launch_args, game_args, launch_env,\n\t\t\thook_pre, hook_wrapper, hook_post, os_extra, browser_update_mode, copy_mod_files\n\t\t)\n\t\tVALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)\n\t\tON CONFLICT(name) DO UPDATE SET\n\t\t\tjava_path = excluded.java_path,\n\t\t\tresolution = excluded.resolution,\n\t\t\tforce_fullscreen = excluded.force_fullscreen,\n\t\t\tmem_max = excluded.mem_max,\n\t\t\tlaunch_args = excluded.launch_args,\n\t\t\tgame_args = excluded.game_args,\n\t\t\tlaunch_env = excluded.launch_env,\n\t\t\thook_pre = excluded.hook_pre,\n\t\t\thook_wrapper = excluded.hook_wrapper,\n\t\t\thook_post = excluded.hook_post,\n\t\t\tos_extra = excluded.os_extra,\n\t\t\tbrowser_update_mode = excluded.browser_update_mode,\n\t\t\tcopy_mod_files = excluded.copy_mod_files\n\t\tRETURNING name, java_path, resolution, force_fullscreen, mem_max, launch_args, game_args, launch_env,\n                  hook_pre, hook_wrapper, hook_post, os_extra, browser_update_mode, copy_mod_files\n\t\t",
+  "query": "\n\t\tSELECT p.name,\n\t\t       CASE WHEN o.os IS NULL THEN p.java_path ELSE o.java_path END AS java_path,\n\t\t       p.resolution, p.force_fullscreen, p.mem_max, p.launch_args, p.game_args,\n\t\t       CASE WHEN o.os IS NULL THEN p.launch_env ELSE o.launch_env END AS launch_env,\n\t\t       CASE WHEN o.os IS NULL THEN p.hook_pre ELSE o.hook_pre END AS hook_pre,\n\t\t       CASE WHEN o.os IS NULL THEN p.hook_wrapper ELSE o.hook_wrapper END AS hook_wrapper,\n\t\t       CASE WHEN o.os IS NULL THEN p.hook_post ELSE o.hook_post END AS hook_post,\n\t\t       p.os_extra, p.browser_update_mode, p.copy_mod_files\n\t\tFROM setting_profiles p\n\t\tLEFT JOIN setting_profile_os_commands o ON o.profile_name = p.name AND o.os = ?\n\t\tWHERE p.name = ?\n\t\t",
   "describe": {
     "columns": [
       {
@@ -18,12 +18,7 @@
         "name": "java_path",
         "ordinal": 1,
         "type_info": "Text",
-        "origin": {
-          "Table": {
-            "table": "setting_profiles",
-            "name": "java_path"
-          }
-        }
+        "origin": "Expression"
       },
       {
         "name": "resolution",
@@ -84,45 +79,25 @@
         "name": "launch_env",
         "ordinal": 7,
         "type_info": "Text",
-        "origin": {
-          "Table": {
-            "table": "setting_profiles",
-            "name": "launch_env"
-          }
-        }
+        "origin": "Expression"
       },
       {
         "name": "hook_pre",
         "ordinal": 8,
         "type_info": "Text",
-        "origin": {
-          "Table": {
-            "table": "setting_profiles",
-            "name": "hook_pre"
-          }
-        }
+        "origin": "Expression"
       },
       {
         "name": "hook_wrapper",
         "ordinal": 9,
         "type_info": "Text",
-        "origin": {
-          "Table": {
-            "table": "setting_profiles",
-            "name": "hook_wrapper"
-          }
-        }
+        "origin": "Expression"
       },
       {
         "name": "hook_post",
         "ordinal": 10,
         "type_info": "Text",
-        "origin": {
-          "Table": {
-            "table": "setting_profiles",
-            "name": "hook_post"
-          }
-        }
+        "origin": "Expression"
       },
       {
         "name": "os_extra",
@@ -159,11 +134,11 @@
       }
     ],
     "parameters": {
-      "Right": 14
+      "Right": 2
     },
     "nullable": [
       false,
-      false,
+      true,
       true,
       true,
       true,
@@ -178,5 +153,5 @@
       true
     ]
   },
-  "hash": "a3e39365050e1d5928ed25174333fbff86020ba73ef90d09633aa6d82cb6ead3"
+  "hash": "52f059ec14b3246609816841c45e33832c4f4ac0cab88db1d355439319a3f243"
 }

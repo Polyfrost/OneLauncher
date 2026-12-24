@@ -76,6 +76,10 @@ fn copying(plan: &RelocationPlan, copied: u64, total: u64) -> Element {
 }
 
 fn moved(outcome: &RelocationOutcome, actions: Actions) -> Element {
+    if outcome.switched {
+        return switched(outcome, actions);
+    }
+
     let mut body = tf(
         "oneclient.relocating.moved.body",
         &[&format_bytes(outcome.bytes), &outcome.to.display()],
@@ -105,11 +109,40 @@ fn moved(outcome: &RelocationOutcome, actions: Actions) -> Element {
         .child(note(body, colors::brand()))
         .child(
             label()
-                .text(t("oneclient.relocating.moved.old_copy"))
+                .text(if outcome.clearable {
+                    t("oneclient.relocating.moved.old_copy")
+                } else {
+                    t("oneclient.relocating.moved.old_shared")
+                })
                 .font_size(text_size(12.))
                 .max_lines(3)
                 .color(colors::fg_secondary()),
         )
+        .child(
+            buttons().child(back_button(actions)).child(
+                Button::new()
+                    .primary()
+                    .on_press(|_| crate::platform::quit())
+                    .text(t("oneclient.relocating.moved.quit")),
+            ),
+        )
+        .into_element()
+}
+
+fn switched(outcome: &RelocationOutcome, actions: Actions) -> Element {
+    screen()
+        .child(heading(
+            IconType::FolderCheck,
+            t("oneclient.relocating.switched.title"),
+            colors::brand(),
+        ))
+        .child(note(
+            tf(
+                "oneclient.relocating.switched.body",
+                &[&outcome.to.display()],
+            ),
+            colors::brand(),
+        ))
         .child(
             buttons().child(back_button(actions)).child(
                 Button::new()

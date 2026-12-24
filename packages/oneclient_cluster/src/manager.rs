@@ -10,6 +10,7 @@ use crate::profiles::ProfileUpdate;
 use crate::profiles::{create_profile_from_global, resolve_cluster_profile, update_named_profile};
 use oneclient_common::domain::ContentType;
 use oneclient_common::patch::Patch;
+use oneclient_common::paths;
 
 use oneclient_db::DbPool;
 use tokio::sync::Mutex;
@@ -909,7 +910,12 @@ async fn duplicate_rows(
         && let Some(mut row) = profile_dao::get_by_name(db, source_profile).await?
     {
         row.name = folder_name.to_string();
-        created.profile = Some(profile_dao::upsert(db, &row).await?.name);
+        created.profile = Some(
+            profile_dao::upsert(db, &row, paths::data_dir_is_shared())
+                .await?
+                .name,
+        );
+        profile_dao::copy_os_commands(db, source_profile, folder_name).await?;
     }
     let profile_name = created.profile.clone();
 
@@ -1287,6 +1293,7 @@ mod tests {
                 browser_update_mode: None,
                 copy_mod_files: None,
             },
+            false,
         )
         .await
         .unwrap();
@@ -1356,6 +1363,35 @@ mod tests {
         assert_eq!(copy.linked_modpack_hash.as_deref(), Some("pack"));
         assert!(copy.takes_bundles);
         assert!(copy.user_created);
+        let other = if std::env::consts::OS == "linux" {
+            "windows"
+        } else {
+            "linux"
+        };
+        sqlx::query(
+            "INSERT INTO setting_profile_os_commands (profile_name, os, hook_pre) VALUES ('Foo', ?, 'other.sh')",
+        )
+        .bind(other)
+        .execute(&db)
+        .await
+        .unwrap();
+        duplicate_rows(
+            &db,
+            &source,
+            "Foo (Copy 2)",
+            "Foo (2)",
+            &mut Created::default(),
+        )
+        .await
+        .unwrap();
+        let (hook,): (String,) = sqlx::query_as(
+            "SELECT hook_pre FROM setting_profile_os_commands WHERE profile_name = 'Foo (2)' AND os = ?",
+        )
+        .bind(other)
+        .fetch_one(&db)
+        .await
+        .unwrap();
+        assert_eq!(hook, "other.sh", "the other OS keeps its hooks in the copy");
         let profile = profile_dao::get_by_name(&db, "Foo (1)")
             .await
             .unwrap()

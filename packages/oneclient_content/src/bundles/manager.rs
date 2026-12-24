@@ -16,7 +16,7 @@ use crate::bundles::polymrpack::{self, PolyMrpackMeta};
 use crate::bundles::types::{BundleArchive, BundleFileKind};
 use crate::ctx::ContentCtx;
 use crate::error::{ContentError, ContentResult};
-use crate::packages::store::{DownloadMeta, DownloadReason};
+use crate::packages::store::{DownloadMeta, DownloadReason, relative_cache_path};
 use oneclient_common::domain::{GameLoader, ProviderId};
 use oneclient_common::paths;
 use oneclient_net::RequestError;
@@ -42,7 +42,7 @@ impl Bundle {
             .ok_or(BundleError::InvalidLoader(row.mc_loader))?;
 
         let launcher_dir = paths::data_dir()?;
-        let path = launcher_dir.join(&row.disk_path);
+        let path = resolve_disk_path(launcher_dir, &row.disk_path);
 
         Ok(Self {
             remote_path: row.remote_path,
@@ -373,10 +373,7 @@ impl BundlesManager {
             polyio::rename(download, disk_path).await?;
         }
 
-        let relative_disk_path = disk_path
-            .strip_prefix(paths::data_dir()?)
-            .map(|p| p.to_string_lossy().into_owned())
-            .unwrap_or_else(|_| disk_path.to_string_lossy().into_owned());
+        let relative_disk_path = relative_cache_path(disk_path)?;
 
         let synced_at = Utc::now().to_rfc3339();
 
@@ -546,6 +543,10 @@ fn map_request_error(err: RequestError) -> ContentError {
     }
 }
 
+fn resolve_disk_path(data_dir: &Path, stored: &str) -> PathBuf {
+    data_dir.join(stored.replace('\\', "/"))
+}
+
 #[cfg(test)]
 mod tests {
     use std::time::Duration;
@@ -576,6 +577,19 @@ mod tests {
         assert_ne!(first, second);
         assert!(first.ends_with("-hud.mrpack"));
         assert_eq!(archive_file_name(&entries[2], &entries), "qol.mrpack");
+    }
+
+    #[test]
+    fn old_windows_bundle_rows_still_resolve() {
+        let data_dir = Path::new("data");
+        let archive = data_dir.join("bundles").join("hud.mrpack");
+
+        assert_eq!(
+            resolve_disk_path(data_dir, r"bundles\hud.mrpack"),
+            archive,
+            "a row written on Windows has to open on the other OS sharing the folder"
+        );
+        assert_eq!(resolve_disk_path(data_dir, "bundles/hud.mrpack"), archive);
     }
 
     #[tokio::test]

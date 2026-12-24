@@ -15,7 +15,12 @@ const APPLICATION: &str = "OneClient";
 const APPLICATION: &str = "OneClient-dev";
 
 pub const SETTINGS_FILE: &str = "settings.json";
+pub const AUTH_FILE: &str = "auth.json";
 pub const DATABASE_FILE: &str = "user_data.db";
+
+/// Left in a folder another install filled when this one starts using it, so the
+/// install that created it can tell it is no longer its own to move or clear
+pub const SHARED_MARKER: &str = ".oneclient_shared";
 
 static DEFAULT_DIR: OnceLock<PathBuf> = OnceLock::new();
 static CONFIG_DIR_OVERRIDE: OnceLock<PathBuf> = OnceLock::new();
@@ -85,6 +90,16 @@ pub fn data_dir() -> PathsResult<&'static Path> {
 }
 
 #[must_use]
+pub fn is_shared(dir: &Path) -> bool {
+    dir.join(SHARED_MARKER).exists()
+}
+
+#[must_use]
+pub fn data_dir_is_shared() -> bool {
+    data_dir().is_ok_and(is_shared)
+}
+
+#[must_use]
 pub fn picker_start_dir() -> Option<PathBuf> {
     organization_dir()
         .ok()
@@ -105,7 +120,7 @@ pub fn damaged_settings_file() -> PathsResult<PathBuf> {
 }
 
 pub fn auth_file() -> PathsResult<PathBuf> {
-    Ok(config_dir()?.join("auth.json"))
+    Ok(config_dir()?.join(AUTH_FILE))
 }
 
 pub fn themes_dir() -> PathsResult<PathBuf> {

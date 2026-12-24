@@ -253,11 +253,15 @@ async fn natives_leftovers(state: &LauncherState) -> Vec<NativesLeftover> {
     leftovers
 }
 
-fn is_natives_runtime_file(name: &str) -> bool {
+fn is_natives_runtime_file(name: &str, shared: bool) -> bool {
     let lower = name.to_lowercase();
     let lower = lower.trim_end_matches(".x");
     lower.starts_with('.')
         || is_native_file(lower)
+        || (shared
+            && [".dll", ".so", ".dylib", ".jnilib"]
+                .iter()
+                .any(|suffix| lower.ends_with(suffix)))
         || lower.contains(".so.")
         || [".sha1", ".git"]
             .iter()
@@ -265,6 +269,7 @@ fn is_natives_runtime_file(name: &str) -> bool {
 }
 
 async fn foreign_files(dir: &Path) -> Vec<(PathBuf, u64)> {
+    let shared = paths::data_dir_is_shared();
     let mut foreign = Vec::new();
     let mut stack = vec![dir.to_path_buf()];
 
@@ -284,7 +289,7 @@ async fn foreign_files(dir: &Path) -> Vec<(PathBuf, u64)> {
                 if name != NATIVES_RECEIPTS {
                     stack.push(entry.path());
                 }
-            } else if !is_natives_runtime_file(&name) {
+            } else if !is_natives_runtime_file(&name, shared) {
                 let size = if file_type.is_symlink() {
                     0
                 } else {
@@ -722,7 +727,7 @@ mod tests {
             "lwjgl.dll.git",
             ".DS_Store",
         ] {
-            assert!(is_natives_runtime_file(name), "{name}");
+            assert!(is_natives_runtime_file(name, false), "{name}");
         }
         for name in [
             "FeatherWebHelper.exe",
@@ -730,8 +735,11 @@ mod tests {
             "icudtl.dat",
             "module-info.class",
         ] {
-            assert!(!is_natives_runtime_file(name), "{name}");
+            assert!(!is_natives_runtime_file(name, true), "{name}");
         }
+        let kept = ["lwjgl.dll", "liblwjgl.so", "liblwjgl.jnilib"];
+        assert!(kept.iter().all(|name| is_natives_runtime_file(name, true)));
+        assert!(!kept.iter().all(|name| is_natives_runtime_file(name, false)));
     }
 
     #[tokio::test]

@@ -3,6 +3,7 @@ use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::sync::{Arc, Mutex};
 
+use oneclient_common::paths;
 use oneclient_events::{Choice, EventBus, GroupedProgressSession, Prompt, Signal};
 use oneclient_net::RequestClient;
 
@@ -77,6 +78,9 @@ impl JavaService {
     pub async fn list_runtimes(&self) -> JavaResult<Vec<JavaRuntime>> {
         let mut runtimes = Vec::new();
         for runtime in self.store.list().await? {
+            if is_other_os_path(&runtime.absolute_path) {
+                continue;
+            }
             if runtime.probe_version == PROBE_VERSION && Path::new(&runtime.absolute_path).is_file()
             {
                 runtimes.push(runtime);
@@ -117,10 +121,26 @@ impl JavaService {
 
     #[tracing::instrument(level = "debug", skip(self))]
     async fn revalidate(&self, runtime: JavaRuntime) -> JavaResult<Option<JavaRuntime>> {
+        self.revalidate_in(runtime, paths::data_dir_is_shared())
+            .await
+    }
+
+    async fn revalidate_in(
+        &self,
+        runtime: JavaRuntime,
+        shared: bool,
+    ) -> JavaResult<Option<JavaRuntime>> {
+        if is_other_os_path(&runtime.absolute_path) {
+            return Ok(None);
+        }
+
         #[cfg(unix)]
         crate::install::restore_executable_bits(Path::new(&runtime.absolute_path));
 
         if !Path::new(&runtime.absolute_path).is_file() {
+            if shared {
+                return Ok(None);
+            }
             tracing::warn!(
                 path = %runtime.absolute_path,
                 "forgetting recorded Java runtime: the executable is gone"
@@ -140,6 +160,9 @@ impl JavaService {
                     .await?,
             )),
             Err(err) if err.is_invalid_installation() => {
+                if shared {
+                    return Ok(None);
+                }
                 tracing::warn!(
                     path = %runtime.absolute_path,
                     "forgetting recorded Java runtime: {err}"
@@ -840,6 +863,12 @@ fn runtime_arches(native_ok: bool) -> Vec<HostArch> {
     }
 }
 
+#[must_use]
+pub fn is_other_os_path(path: &str) -> bool {
+    path.to_ascii_lowercase().ends_with(".exe") != cfg!(windows)
+        || (!cfg!(target_os = "macos") && path.contains("/Contents/Home/"))
+}
+
 /// A located runtime displaces a recorded one by being a fixed build
 /// first, a native one second and a JDK third
 fn displaces(info: &JavaCheckInfo, runtime: &JavaRuntime) -> bool {
@@ -915,13 +944,20 @@ pub(crate) fn parse_major_version(version: &str) -> Result<u32, JavaError> {
 
 #[cfg(test)]
 mod tests {
+    use oneclient_common::constants::JAVA_BIN;
+
     use super::*;
 
     #[tokio::test]
     async fn a_stale_probe_with_a_missing_executable_is_forgotten() {
         let store = crate::store::MemoryJavaStore::new();
+        let missing = paths::java_dir()
+            .unwrap()
+            .join("zulu25-missing")
+            .join("bin")
+            .join(JAVA_BIN);
         let runtime = JavaRuntime {
-            absolute_path: "/oneclient/missing/bin/java".into(),
+            absolute_path: missing.to_string_lossy().into_owned(),
             major: 25,
             version: "25.0.5".into(),
             vendor: JavaVendor::Zulu,
@@ -936,17 +972,64 @@ mod tests {
         let net = RequestClient::new(oneclient_net::NetConfig::default()).unwrap();
         let service = JavaService::new(store.clone(), net, events);
 
+        let skipped = service.revalidate_in(runtime.clone(), true).await;
+        assert!(skipped.unwrap().is_none());
+        assert_eq!(store.list().await.unwrap().len(), 1, "shared folder");
+
         assert!(service.revalidate(runtime).await.unwrap().is_none());
         assert!(store.list().await.unwrap().is_empty());
     }
 
     #[tokio::test]
+    async fn a_runtime_recorded_by_the_other_os_is_skipped_but_kept() {
+        let foreign = if cfg!(windows) {
+            "/mnt/shared/OneClient/metadata/java/zulu21-linux_x64/bin/java"
+        } else {
+            r"D:\OneClient\metadata\java\zulu21-win_x64\bin\javaw.exe"
+        };
+        let store = crate::store::MemoryJavaStore::new();
+        for probe_version in [PROBE_VERSION, PROBE_VERSION - 1] {
+            store
+                .upsert(&JavaRuntime {
+                    absolute_path: foreign.into(),
+                    major: 21,
+                    version: "21.0.5".into(),
+                    vendor: JavaVendor::Zulu,
+                    os_arch: "amd64".into(),
+                    is_jdk: true,
+                    probe_version,
+                })
+                .await
+                .unwrap();
+
+            let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+            let events = EventBus::new(tx);
+            let net = RequestClient::new(oneclient_net::NetConfig::default()).unwrap();
+            let service = JavaService::new(store.clone(), net, events);
+
+            assert!(service.list_runtimes().await.unwrap().is_empty());
+            assert!(
+                service
+                    .runtime_for_profile(Some(foreign))
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+            assert_eq!(
+                store.list().await.unwrap().len(),
+                1,
+                "the other OS still launches with it"
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn a_current_probe_whose_folder_was_deleted_is_not_listed() {
         let dir = async_tempfile::TempDir::new().await.unwrap();
-        let kept = dir.dir_path().join("kept").join("bin").join("java");
+        let kept = dir.dir_path().join("kept").join("bin").join(JAVA_BIN);
         std::fs::create_dir_all(kept.parent().unwrap()).unwrap();
         std::fs::write(&kept, b"").unwrap();
-        let deleted = dir.dir_path().join("deleted").join("bin").join("java");
+        let deleted = dir.dir_path().join("deleted").join("bin").join(JAVA_BIN);
 
         let store = crate::store::MemoryJavaStore::new();
         for path in [&kept, &deleted] {

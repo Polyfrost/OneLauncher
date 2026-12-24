@@ -3,6 +3,7 @@
 //! The baseline is passed in so this crate needn't depend on launcher config
 
 use oneclient_common::patch::Patch;
+use oneclient_common::paths;
 use oneclient_db::DbPool;
 
 use crate::Cluster;
@@ -62,7 +63,8 @@ pub async fn upsert_named_profile(
     }
 
     let row = profile.into_row()?;
-    let saved = oneclient_db::dao::setting_profile::upsert(pool, &row).await?;
+    let saved =
+        oneclient_db::dao::setting_profile::upsert(pool, &row, paths::data_dir_is_shared()).await?;
     GameSettingsProfile::from_row(saved)
 }
 
@@ -78,6 +80,14 @@ pub async fn create_profile_from_global(
 
     profile.name = name.to_string();
     profile.mem_max = mem_max;
+
+    if let Some(path) = &profile.java_path
+        && oneclient_db::dao::java::get_by_path(pool, path)
+            .await?
+            .is_none()
+    {
+        profile.java_path = None;
+    }
 
     if let Some(fullscreen) = force_fullscreen {
         profile.force_fullscreen = Some(fullscreen);
@@ -225,6 +235,29 @@ mod tests {
             dir_target: Default::default(),
             takes_bundles: false,
         }
+    }
+
+    #[tokio::test]
+    async fn a_global_java_another_folder_recorded_is_not_copied() {
+        let dir = polyio::tempdir().await.unwrap();
+        let db = oneclient_db::connect(dir.dir_path().join("test.db"))
+            .await
+            .unwrap();
+        let mut global = GameSettingsProfile::default_global_profile();
+        global.java_path = Some("/jdk/bin/java".into());
+
+        let created = create_profile_from_global(&db, &global, "elsewhere", None, None)
+            .await
+            .unwrap();
+        assert_eq!(created.java_path, None);
+
+        oneclient_db::dao::java::insert(&db, "/jdk/bin/java", 21, "21", "Zulu", "x64", true, 1)
+            .await
+            .unwrap();
+        let created = create_profile_from_global(&db, &global, "here", None, None)
+            .await
+            .unwrap();
+        assert_eq!(created.java_path, global.java_path);
     }
 
     #[test]

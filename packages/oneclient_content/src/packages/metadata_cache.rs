@@ -112,7 +112,7 @@ pub async fn get_version_cached(
 }
 
 #[tracing::instrument(level = "debug", skip(ctx))]
-async fn cached_version_detail(
+pub(crate) async fn cached_version_detail(
     ctx: &ContentCtx,
     provider: ProviderId,
     project_id: &str,

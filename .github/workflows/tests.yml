@@ -1,0 +1,32 @@
+name: Tests
+
+on:
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: tests-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  bundles:
+    runs-on: ubuntu-latest
+    env:
+      CARGO_PROFILE_DEV_DEBUG: '0'
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Setup Rust
+        uses: ./.github/actions/setup-rust
+        with:
+          # Pull request caches would push the nightly and release caches out of the repo's quota
+          restore-cache: false
+
+      - name: Content and database tests
+        run: cargo test --locked --no-fail-fast -p oneclient_content -p oneclient_db
+
+      - name: Bundle update tests
+        if: ${{ !cancelled() }}
+        run: cargo test --locked --no-fail-fast -p oneclient_core --test bundle_updates

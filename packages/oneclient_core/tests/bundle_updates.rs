@@ -5096,6 +5096,77 @@ async fn an_opted_in_mod_follows_its_new_bundle_and_dropped_mods_leave() {
 }
 
 #[tokio::test]
+async fn a_mod_tracked_by_its_hash_follows_the_bundle_that_gave_it_an_id() {
+    const MOVED: &str = "Other Bundle 26.4.1";
+    let state = oneclient_core::dev::ephemeral_state().await.unwrap();
+    let db = &state.services.db;
+    seed_delisted_bundle(&state).await;
+    let cluster_id = cluster_with_tracked_mod(&state).await;
+    track_old_github_mod(&state, cluster_id).await;
+    bundle_dao::track_bundle_artifact(
+        db,
+        cluster_id,
+        GITHUB_OLD_HASH,
+        BUNDLE,
+        GITHUB_OLD_HASH,
+        GITHUB_OLD_HASH,
+    )
+    .await
+    .unwrap();
+    bundle_dao::save_override(
+        db,
+        cluster_id,
+        BUNDLE,
+        GITHUB_OLD_HASH,
+        OverrideType::Enabled,
+    )
+    .await
+    .unwrap();
+
+    let mut same = github_mod_file();
+    same.enabled = false;
+    if let BundleFileKind::External { file, .. } = &mut same.kind {
+        file.sha1 = GITHUB_OLD_HASH.to_string();
+    }
+    for renamed in [
+        renamed_manifest(RENAMED, "test", vec![managed_file(true)]),
+        renamed_manifest(MOVED, "other", vec![same]),
+    ] {
+        oneclient_core::dev::seed_bundle_archive(&state, renamed)
+            .await
+            .unwrap();
+    }
+    move_to_26_4_1(&state, cluster_id).await;
+
+    let check = check_bundle_updates(
+        cluster_id,
+        state.bundles.as_ref(),
+        &state.services.content(),
+    )
+    .await
+    .unwrap();
+
+    assert!(
+        check.removals_available.is_empty(),
+        "{:?}",
+        check.removals_available
+    );
+    assert_eq!(
+        sorted_overrides(&state, cluster_id).await,
+        [(
+            MOVED.to_string(),
+            GITHUB_MOD_ID.to_string(),
+            "enabled".to_string()
+        )]
+    );
+    let tracked = bundle_dao::get_bundle_tracked(db, cluster_id, GITHUB_OLD_HASH)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(tracked.bundle_name.as_deref(), Some(MOVED));
+}
+
+#[tokio::test]
 async fn mods_turned_off_or_deleted_stay_that_way_after_a_version_move() {
     let state = oneclient_core::dev::ephemeral_state().await.unwrap();
     let db = &state.services.db;

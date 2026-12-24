@@ -1,5 +1,6 @@
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use freya::prelude::spawn_global;
@@ -269,6 +270,7 @@ impl Actions {
 
         // No launch may take a destination's folder while the check runs
         self.set_importing(true);
+        CHECKING.fetch_add(1, Ordering::AcqRel);
         let actions = self.clone();
         spawn_global(async move {
             let mut held = HeldForCheck {
@@ -749,6 +751,14 @@ fn unpublished_view(
     (instance.key(), view)
 }
 
+/// Imports whose mods are being looked up before they start
+static CHECKING: AtomicUsize = AtomicUsize::new(0);
+
+/// Whether an import still has work to do without the player
+pub fn imports_unfinished() -> bool {
+    import_running() || CHECKING.load(Ordering::Acquire) > 0
+}
+
 struct HeldForCheck {
     actions: Actions,
     jobs: Option<Vec<ExternalImportJob>>,
@@ -756,6 +766,7 @@ struct HeldForCheck {
 
 impl Drop for HeldForCheck {
     fn drop(&mut self) {
+        CHECKING.fetch_sub(1, Ordering::AcqRel);
         let Some(jobs) = self.jobs.take() else {
             return;
         };

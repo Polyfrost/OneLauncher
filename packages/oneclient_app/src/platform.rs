@@ -11,6 +11,7 @@ use freya_core::integration::{KeyboardEventName, PlatformEvent};
 use freya_winit::plugins::PluginHandle;
 use oneclient_core::settings::LaunchBehaviour;
 
+use crate::hooks::imports_unfinished;
 use crate::state::{AppChannel, AppState};
 
 thread_local! {
@@ -124,6 +125,17 @@ pub fn close() {
 pub fn quit() {
     let platform = Platform::get();
     spawn_global(async move {
+        // Stopping now would leave half a world in the new instance
+        if imports_unfinished() {
+            hide_window();
+            while imports_unfinished() {
+                tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+            }
+            // Opened again in the meantime, so the player is using it
+            if main_window().is_some() {
+                return;
+            }
+        }
         oneclient_cli::ipc::release().await;
         let _ = tokio::time::timeout(
             std::time::Duration::from_secs(60),

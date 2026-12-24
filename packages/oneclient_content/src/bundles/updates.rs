@@ -50,7 +50,7 @@ pub(crate) type SharedVersions = Shared<BoxFuture<'static, Arc<BundleVersions>>>
 
 pub struct Prefetches {
     running: Mutex<HashMap<String, (SharedPrefetch, GroupedProgressChild)>>,
-    permits: Semaphore,
+    pub(super) permits: Semaphore,
     /// Half of `permits` across every background prefetch, so a launch of
     /// another instance can still download
     background: Semaphore,
@@ -140,7 +140,6 @@ fn shared_prefetch(
                     }
                     _ => None,
                 };
-                let _permit = ctx.prefetches.permits.acquire().await;
                 prefetch_bundle_file(&file, batch.as_deref(), meta.as_ref(), Some(&source), &ctx)
                     .await
             }
@@ -2059,7 +2058,7 @@ mod tests {
             dependencies: Vec::new(),
         };
         let batch = Arc::new(BundleVersions::from([(
-            batch_key(ProviderId::Modrinth, "aaa"),
+            batch_key(ProviderId::Modrinth, "aaa", &sha1),
             Ok(version),
         )]));
         let versions: SharedVersions = futures_util::future::ready(batch).boxed().shared();

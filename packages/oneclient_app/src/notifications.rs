@@ -482,7 +482,16 @@ impl GroupedTasks {
                     .unwrap_or("Downloading");
 
                 Some(TaskView {
-                    label: cat.label().to_string(),
+                    label: match cat {
+                        TaskCategory::Client => t("oneclient.progress.category.client"),
+                        TaskCategory::Metadata => t("oneclient.progress.category.metadata"),
+                        TaskCategory::Libraries => t("oneclient.progress.category.libraries"),
+                        TaskCategory::Natives => t("oneclient.progress.category.natives"),
+                        TaskCategory::Assets => t("oneclient.progress.category.assets"),
+                        TaskCategory::Java => t("oneclient.progress.category.java"),
+                        TaskCategory::Packages => t("oneclient.progress.category.packages"),
+                    }
+                    .to_string(),
                     phase,
                     current: done_units + live_current,
                     // Reserved total keeps the denominator stable while children are still added
@@ -540,7 +549,7 @@ impl GroupedTasks {
                     )
                 });
             }
-            let phase = phase.unwrap_or(downloading);
+            let phase = localize_task_phase_label(phase.unwrap_or(downloading));
             return Some(if minecraft {
                 tf("oneclient.notifications.phase.minecraft", &[&phase])
             } else {
@@ -1102,6 +1111,7 @@ impl NotificationState {
         current: u64,
         total: u64,
     ) {
+        let label = localize_progress_label(&label);
         let done = total > 0 && current >= total;
         let body = progress_body(&label, current, total);
         let progress = Some((current, total.max(1)));
@@ -1159,6 +1169,7 @@ impl NotificationState {
     ) {
         match event {
             GroupedProgressEvent::Start { session_id, title } => {
+                let title = localize_progress_label(&title);
                 let entry_id = self.push_inbox(
                     inbox,
                     title.clone(),
@@ -1198,6 +1209,7 @@ impl NotificationState {
                 total,
                 category,
             } => {
+                let label = localize_progress_label(&label);
                 if let Some(group) = self.grouped_tasks.get_mut(&session_id) {
                     group.children.insert(
                         child_id,
@@ -1382,6 +1394,59 @@ impl NotificationState {
         entry.tasks = tasks;
         entry.transfer = transfer;
     }
+}
+
+pub(crate) fn localize_task_phase_label(phase: &'static str) -> &'static str {
+    match phase {
+        "Downloading" => t("oneclient.progress.phase.downloading"),
+        "Verifying" => t("oneclient.progress.phase.verifying"),
+        "Extracting" => t("oneclient.progress.phase.extracting"),
+        "Installing" => t("oneclient.progress.phase.installing"),
+        "Exporting" => t("oneclient.progress.phase.exporting"),
+        "Importing" => t("oneclient.progress.phase.importing"),
+        _ => phase,
+    }
+}
+
+fn localize_progress_label(label: &str) -> String {
+    if label == "Updating bundle content" {
+        return t("oneclient.progress.updating_bundle_content").to_string();
+    }
+    if let Some(major) = label.strip_prefix("Installing Java ") {
+        return tf("oneclient.progress.installing_java", &[&major]);
+    }
+    if let Some(version) = label
+        .strip_prefix("Version metadata (")
+        .and_then(|value| value.strip_suffix(')'))
+    {
+        return tf("oneclient.progress.version_metadata", &[&version]);
+    }
+    if let Some(version) = label
+        .strip_prefix("Loader metadata (")
+        .and_then(|value| value.strip_suffix(')'))
+    {
+        return tf("oneclient.progress.loader_metadata", &[&version]);
+    }
+    if let Some(index) = label
+        .strip_prefix("Assets index (")
+        .and_then(|value| value.strip_suffix(')'))
+    {
+        return tf("oneclient.progress.assets_index", &[&index]);
+    }
+    if let Some(value) = label.strip_prefix("Asset ") {
+        return tf("oneclient.progress.asset", &[&value]);
+    }
+    if let Some(value) = label.strip_prefix("Client ") {
+        return tf("oneclient.progress.client", &[&value]);
+    }
+    if let Some(value) = label.strip_prefix("Library ") {
+        return tf("oneclient.progress.library", &[&value]);
+    }
+    if let Some(value) = label.strip_prefix("Natives ") {
+        return tf("oneclient.progress.natives", &[&value]);
+    }
+
+    label.to_string()
 }
 
 fn progress_body(label: &str, current: u64, total: u64) -> String {

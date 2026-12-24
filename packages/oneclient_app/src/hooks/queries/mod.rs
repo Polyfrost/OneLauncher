@@ -132,7 +132,7 @@ pub use tos::{TermsQuery, terms_document, terms_error, terms_is_loading, use_ter
 pub use version_metadata::{
     cluster_art_url, invalidate_version_queries, pick_version_metadata,
     refresh_version_art_gallery, resolve_art_url, use_version_art, use_version_art_gallery,
-    use_version_metadata,
+    use_version_metadata, version_display_description, version_display_name,
 };
 pub use versions::{
     GameVersion, JavaMajorsQuery, game_versions, java_majors, loader_versions, use_game_versions,

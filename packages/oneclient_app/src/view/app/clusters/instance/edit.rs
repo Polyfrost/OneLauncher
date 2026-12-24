@@ -21,6 +21,7 @@ pub struct InstanceFacts {
     pub mc_version: String,
     pub mc_loader: GameLoader,
     pub kind: ClusterKind,
+    pub user_created: bool,
     pub modpack: bool,
 }
 

@@ -8,6 +8,7 @@ use crate::components::{Button, Icon, IconType, TabBar, TabItem};
 use crate::hooks::{
     cluster_content_items, query_is_loading, use_bisect, use_cluster, use_cluster_content,
     use_dispatch, use_game_snapshot, use_launcher, use_version_metadata,
+    version_display_description,
 };
 use crate::i18n::t;
 use crate::routes::Route;
@@ -187,7 +188,7 @@ impl Component for ClusterShell {
                 description.unwrap_or(loader_version)
             } else {
                 description
-                    .or_else(|| metadata.and_then(|m| m.long_description))
+                    .or_else(|| metadata.as_ref().and_then(version_display_description))
                     .unwrap_or_else(|| cluster.name.clone())
             };
             cluster_header(
@@ -476,4 +477,142 @@ fn cluster_tabs(
                 .font_size(text_size(13.))
                 .tabs(tab_items),
         )
+}
+
+#[cfg(test)]
+mod header_screenshot_tests {
+    use std::borrow::Cow;
+    use std::collections::HashMap;
+    use std::path::PathBuf;
+
+    use freya_testing::prelude::*;
+
+    use super::*;
+
+    /// Mirrors the text column of `cluster_header` (title, translated
+    /// subtitle, action square) so subtitle rendering can be inspected on a
+    /// real raster without booting the whole app.
+    fn header_row(title: String, subtitle: String) -> impl IntoElement {
+        rect()
+            .horizontal()
+            .content(Content::Flex)
+            .width(Size::fill())
+            .height(Size::fill())
+            .min_height(Size::px(HEADER_HEIGHT))
+            .cross_align(Alignment::Center)
+            .spacing(12.)
+            .padding(Gaps::new(0., SIDE_PADDING, 0., SIDE_PADDING))
+            .background(colors::page())
+            .child(
+                rect()
+                    .vertical()
+                    .width(Size::flex(1.0))
+                    .main_align(Alignment::Center)
+                    .spacing(6.)
+                    .child(
+                        label()
+                            .text(title)
+                            .font_size(text_size(28.))
+                            .font_weight(FontWeight::BOLD)
+                            .color(colors::fg_primary()),
+                    )
+                    .child(
+                        label()
+                            .text(subtitle)
+                            .font_size(text_size(12.))
+                            .font_weight(FontWeight::MEDIUM)
+                            .color(colors::fg_secondary()),
+                    ),
+            )
+            .child(
+                rect()
+                    .width(Size::px(ACTION_HEIGHT))
+                    .height(Size::px(ACTION_HEIGHT))
+                    .corner_radius(crate::theme::rounded(10.))
+                    .background(colors::card()),
+            )
+    }
+
+    fn launch_header(title: &str, subtitle: &str) -> TestingRunner {
+        let title = title.to_string();
+        let subtitle = subtitle.to_string();
+        let mut runner = TestingRunner::new(
+            move || header_row(title.clone(), subtitle.clone()),
+            Size2D::new(900., 220.),
+            |_| {},
+            1.0,
+        )
+        .0;
+
+        let owned: Vec<(String, Vec<u8>)> = crate::theme::load_fonts()
+            .into_iter()
+            .map(|(family, bytes)| (family.to_string(), bytes.to_vec()))
+            .collect();
+        let fonts: HashMap<&str, &[u8]> = owned
+            .iter()
+            .map(|(family, bytes)| (family.as_str(), bytes.as_slice()))
+            .collect();
+        runner.set_fonts(fonts);
+        runner.set_default_fonts(&[Cow::Borrowed(crate::theme::DEFAULT_FONT)]);
+        runner.sync_and_update();
+        runner
+    }
+
+    fn label_area(runner: &TestingRunner, text: &str) -> Area {
+        runner
+            .find(|node, element| {
+                Label::try_downcast(element)
+                    .filter(|label| label.text.as_ref() == text)
+                    .map(|_| node.layout().area)
+            })
+            .unwrap_or_else(|| panic!("label '{text}' missing from the rendered header"))
+    }
+
+    #[test]
+    #[ignore = "manual visual check: cargo test -p oneclient_app --lib header_screenshot -- --ignored --nocapture"]
+    fn translated_subtitles_stay_clear_of_the_actions() {
+        let dir = PathBuf::from("/tmp/oneclient-header-screenshots");
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let cases = [
+            (
+                "curated_en",
+                "Fabric 1.21",
+                "Minecraft's 1.21 update, known as \"Tricky Trials,\" primarily focuses on combat adventures and tinkering, introducing trial chambers, new copper block variants, a new crafting tool, and a new weapon. It also features new hostile mobs, paintings, and gameplay enhancements.",
+            ),
+            (
+                "translated_long",
+                "Fabric 1.21",
+                "La mise à jour 1.21 de Minecraft, connue sous le nom de « Tricky Trials », se concentre principalement sur les aventures de combat et le bricolage, en introduisant des salles d'essai, de nouvelles variantes de blocs de cuivre, un nouvel outil d'artisanat et une nouvelle arme. Elle ajoute également de nouveaux mobs hostiles, des peintures et des améliorations de gameplay.",
+            ),
+        ];
+
+        let width = 900.;
+        let button_left = width - SIDE_PADDING - ACTION_HEIGHT;
+
+        for (name, title, subtitle) in cases {
+            let mut runner = launch_header(title, subtitle);
+
+            let title_area = label_area(&runner, title);
+            let subtitle_area = label_area(&runner, subtitle);
+
+            assert!(title_area.height() > 0., "title did not lay out");
+            assert!(subtitle_area.height() > 0., "subtitle did not lay out");
+            assert!(
+                subtitle_area.max_x() <= button_left,
+                "subtitle runs under the action column (right edge {})",
+                subtitle_area.max_x()
+            );
+            assert!(
+                title_area.max_x() <= button_left,
+                "title runs under the action column"
+            );
+
+            runner.render_to_file(dir.join(format!("cluster_header_{name}.png")));
+            println!(
+                "wrote {}",
+                dir.join(format!("cluster_header_{name}.png")).display()
+            );
+        }
+    }
 }

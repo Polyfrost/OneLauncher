@@ -11,7 +11,7 @@ use crate::{
     },
     hooks::{use_dispatch, use_link_confirm, use_notifications_snapshot},
     i18n::{t, tf},
-    notifications::{InboxEntry, NotificationActionKind},
+    notifications::{InboxEntry, NotificationActionKind, localize_task_phase_label},
     theme::{colors, rounded, text_size},
     transfer::TransferStats,
     ui::{divider, relative_time},
@@ -297,7 +297,7 @@ impl Component for ChevronToggle {
     }
 }
 
-fn phase_badge(phase: &str) -> impl IntoElement {
+fn phase_badge(phase: &'static str) -> impl IntoElement {
     let color = match phase {
         "Verifying" => colors::code_warn(),
         "Extracting" => colors::success(),
@@ -311,7 +311,7 @@ fn phase_badge(phase: &str) -> impl IntoElement {
         .background(color.with_a(40))
         .child(
             label()
-                .text(phase.to_string())
+                .text(localize_task_phase_label(phase))
                 .font_size(text_size(9.))
                 .font_weight(FontWeight::MEDIUM)
                 .color(color),

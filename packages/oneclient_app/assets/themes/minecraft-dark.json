@@ -5,6 +5,7 @@
   "mono_font": "Minecraft",
   "pixel_font_size": 10,
   "pixel_icons": true,
+  "text_shadow": true,
   "colors": {
     "light": false,
     "page": "#11171C",

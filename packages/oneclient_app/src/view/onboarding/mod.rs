@@ -53,10 +53,10 @@ pub fn onboarding_step_index(route: &Route, has_migration: bool, picks_location:
 
     match route {
         Route::OnboardingWelcome {} => 0,
-        Route::OnboardingLocation {} => 1,
-        Route::OnboardingTerms {} => 1 + location,
-        Route::OnboardingMigration {} => 2 + location,
-        Route::OnboardingLanguage {} => 2 + shift,
+        Route::OnboardingLanguage {} => 1,
+        Route::OnboardingLocation {} => 2,
+        Route::OnboardingTerms {} => 2 + location,
+        Route::OnboardingMigration {} => 3 + location,
         Route::OnboardingAccount {} => 3 + shift,
         Route::OnboardingBundlePicker {} => 4 + shift,
         Route::OnboardingBundles {} => 5 + shift,
@@ -412,7 +412,7 @@ mod tests {
     }
 
     fn flow(has_migration: bool, picks_location: bool) -> Vec<Route> {
-        let mut routes = vec![Route::OnboardingWelcome {}];
+        let mut routes = vec![Route::OnboardingWelcome {}, Route::OnboardingLanguage {}];
 
         if picks_location {
             routes.push(Route::OnboardingLocation {});
@@ -425,7 +425,6 @@ mod tests {
         }
 
         routes.extend([
-            Route::OnboardingLanguage {},
             Route::OnboardingAccount {},
             Route::OnboardingBundlePicker {},
             Route::OnboardingBundles {},

@@ -76,6 +76,17 @@ pub fn t(key: &'static str) -> &'static str {
     }
 }
 
+/// Returns the translated string for `key` without falling back to the key
+/// itself, so callers can layer their own fallback (for example curated
+/// manifest text) on top of the translation tables.
+pub fn lookup(key: &str) -> Option<&'static str> {
+    let active = *ACTIVE.read().unwrap_or_else(|e| e.into_inner());
+    if let Some(value) = active.and_then(|table| table.get(key)) {
+        return Some(value.as_str());
+    }
+    EN_US.get(key).map(String::as_str)
+}
+
 pub fn tf(key: &'static str, args: &[&dyn Display]) -> String {
     format_placeholders(t(key), args)
 }

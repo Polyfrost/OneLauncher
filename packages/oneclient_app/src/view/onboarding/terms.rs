@@ -46,13 +46,13 @@ impl Component for OnboardingTerms {
         } else if has_migration_data(&migration_query) {
             Route::OnboardingMigration {}
         } else {
-            Route::OnboardingLanguage {}
+            Route::OnboardingAccount {}
         };
         let back = (!returning).then(|| {
             if *use_onboarding_selection().picks_location.read() {
                 Route::OnboardingLocation {}
             } else {
-                Route::OnboardingWelcome {}
+                Route::OnboardingLanguage {}
             }
         });
 

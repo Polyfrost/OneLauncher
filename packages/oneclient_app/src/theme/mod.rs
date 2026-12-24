@@ -18,6 +18,9 @@ pub const HOME_PADDING_PX: f32 = 48.;
 pub const DEFAULT_FONT: &str = "Poppins";
 pub const MONO_FONT: &str = "JetBrains Mono";
 pub const MINECRAFT_FONT: &str = "Minecraft";
+/// Bundled Hangul coverage: neither Poppins nor the pixel fonts carry Korean
+/// glyphs, so fontique falls back to this family for Korean text
+pub const KOREAN_FALLBACK_FONT: &str = "Noto Sans KR";
 const PIXEL_BOOST_MAX: f32 = 2.5;
 const PIXEL_BOOST_END: f32 = 17.;
 const PIXEL_BOOST_RANGE: f32 = 8.;
@@ -45,6 +48,10 @@ pub struct Theme {
     pub pixel_font_size: Option<f32>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub pixel_icons: bool,
+    /// Casts a pixel-style shadow behind every label; the Minecraft themes
+    /// turn this on to match the game's own text rendering
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub text_shadow: bool,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub font_files: BTreeMap<String, Vec<PathBuf>>,
     pub colors: Palette,
@@ -507,7 +514,7 @@ pub fn rounded(radius: f32) -> CornerRadius {
 }
 
 pub fn load_fonts() -> Vec<(Cow<'static, str>, Bytes)> {
-    const FONTS: [(&str, &str); 13] = [
+    const FONTS: [(&str, &str); 14] = [
         (DEFAULT_FONT, "fonts/Poppins/Poppins-Bold.ttf"),
         (DEFAULT_FONT, "fonts/Poppins/Poppins-BoldItalic.ttf"),
         (DEFAULT_FONT, "fonts/Poppins/Poppins-SemiBold.ttf"),
@@ -521,6 +528,10 @@ pub fn load_fonts() -> Vec<(Cow<'static, str>, Bytes)> {
         (MONO_FONT, "fonts/JetBrainsMono/JetBrainsMonoVariable.ttf"),
         (MINECRAFT_FONT, "fonts/Minecraft/Minecraft-Regular.otf"),
         (MINECRAFT_FONT, "fonts/Minecraft/Minecraft-Bold.otf"),
+        (
+            KOREAN_FALLBACK_FONT,
+            "fonts/NotoSansKR/NotoSansKR[wght].ttf",
+        ),
     ];
 
     let mut fonts: Vec<(Cow<'static, str>, Bytes)> = FONTS
@@ -557,6 +568,18 @@ pub fn load_fonts() -> Vec<(Cow<'static, str>, Bytes)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_korean_fallback_font_is_registered() {
+        let fonts = load_fonts();
+        assert!(
+            fonts
+                .iter()
+                .any(|(family, _)| family.as_ref() == KOREAN_FALLBACK_FONT),
+            "Noto Sans KR must ship with the launcher for Hangul fallback"
+        );
+        assert!(fonts.len() > 13, "every Poppins face still ships");
+    }
 
     fn builtin(id: &str) -> Theme {
         let json = AppAssets::get_bytes(&format!("themes/{id}.json")).unwrap();
@@ -645,5 +668,23 @@ mod tests {
         assert!(parse_theme_file(b"{\"name\": \"Broken\"}").is_err());
         assert!(parse_theme_file(b"[]").is_err());
         assert!(parse_theme_file(&file(serde_json::json!([dark, dark]))).is_err());
+    }
+}
+
+#[cfg(test)]
+mod text_shadow_tests {
+    use super::*;
+
+    fn builtin(id: &str) -> Theme {
+        let json = AppAssets::get_bytes(&format!("themes/{id}.json")).unwrap();
+        parse_theme(id, &json, None).unwrap()
+    }
+
+    #[test]
+    fn minecraft_themes_ask_for_the_text_shadow() {
+        assert!(builtin("minecraft-dark").text_shadow);
+        assert!(builtin("minecraft-light").text_shadow);
+        assert!(!builtin("dark").text_shadow);
+        assert!(!builtin("light").text_shadow);
     }
 }

@@ -1,10 +1,7 @@
 use freya::prelude::*;
 
 use crate::components::{IconType, ScrollArea};
-use crate::hooks::{
-    Actions, has_migration_data, use_dispatch, use_migration, use_onboarding_selection,
-    use_settings_snapshot,
-};
+use crate::hooks::{Actions, use_dispatch, use_onboarding_selection, use_settings_snapshot};
 use crate::i18n::{t, tf};
 use crate::routes::Route;
 use crate::theme::{colors, rounded, text_size};
@@ -23,10 +20,10 @@ impl Component for OnboardingLanguage {
     fn render(&self) -> impl IntoElement {
         let current = use_settings_snapshot().settings.language;
         let dispatch = use_dispatch();
-        let language = use_onboarding_selection().language;
-        let migration_query = use_migration();
-        let back = if has_migration_data(&migration_query) {
-            Route::OnboardingMigration {}
+        let selection = use_onboarding_selection();
+        let language = selection.language;
+        let next = if *selection.picks_location.read() {
+            Route::OnboardingLocation {}
         } else {
             Route::OnboardingTerms {}
         };
@@ -67,7 +64,7 @@ impl Component for OnboardingLanguage {
         onboarding_page(
             onboarding_illustration(IconType::OnboardingLanguage),
             content,
-            onboarding_nav(Some(back), Route::OnboardingAccount {}, true),
+            onboarding_nav(Some(Route::OnboardingWelcome {}), next, true),
         )
     }
 }

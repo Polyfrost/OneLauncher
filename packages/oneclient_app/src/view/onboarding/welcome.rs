@@ -16,11 +16,7 @@ pub struct OnboardingWelcome;
 impl Component for OnboardingWelcome {
     fn render(&self) -> impl IntoElement {
         let selection = use_onboarding_selection();
-        let next = if *selection.picks_location.read() {
-            Route::OnboardingLocation {}
-        } else {
-            Route::OnboardingTerms {}
-        };
+        let next = Route::OnboardingLanguage {};
 
         let intro = use_animation(|conf| {
             conf.on_creation(OnCreation::Run);

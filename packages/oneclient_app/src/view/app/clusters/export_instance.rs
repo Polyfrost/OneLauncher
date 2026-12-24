@@ -18,8 +18,8 @@ use crate::components::{
 };
 use crate::hooks::{
     add_collaborator, cluster_content_items, load_collaborators, load_embedded_files,
-    load_owner_check, load_setting_files, measure_share, remove_collaborator, use_cluster,
-    use_cluster_content, use_debounced, use_dispatch, use_share_progress,
+    load_owner_check, load_setting_files, measure_share, remove_collaborator, use_cloud_sync,
+    use_cluster, use_cluster_content, use_debounced, use_dispatch, use_share_progress,
 };
 use crate::i18n::{t, tf};
 use crate::state::{OwnerCheck, OwnerShare, ShareProgress, ShareReady};
@@ -378,7 +378,10 @@ impl Component for ExportInstanceModal {
             };
             team.load(code);
         });
-        let share = use_share_progress(self.cluster_id);
+        let service_off = use_cloud_sync().service_off;
+        let share = use_share_progress(self.cluster_id).filter(|progress| {
+            !(service_off && matches!(progress, ShareProgress::Failed(_) | ShareProgress::Ready(_)))
+        });
         let cluster_id = self.cluster_id;
 
         let cluster = use_cluster(cluster_id);
@@ -405,7 +408,9 @@ impl Component for ExportInstanceModal {
         });
         summary.size = *size.read();
 
+        let service_dispatch = dispatch.clone();
         use_hook(move || {
+            service_dispatch.check_sharing_service();
             let mut chosen = picks.files.chosen;
             chosen.set(Some(BTreeSet::new()));
             let mut files = picks.files.files;
@@ -463,6 +468,7 @@ impl Component for ExportInstanceModal {
                 picks,
                 &summary,
                 &owner.read(),
+                service_off,
                 copied,
                 saving,
                 &dispatch,
@@ -1020,8 +1026,8 @@ fn settings_card(picks: Picks, fill: bool) -> Element {
     card.into_element()
 }
 
-fn team_button(owner: &OwnerCheck, team: Team) -> Option<Element> {
-    let owns = matches!(owner, OwnerCheck::Shared(_) | OwnerCheck::Unknown(_));
+fn team_button(owner: &OwnerCheck, team: Team, service_off: bool) -> Option<Element> {
+    let owns = !service_off && matches!(owner, OwnerCheck::Shared(_) | OwnerCheck::Unknown(_));
     let (mut open, mut people, mut message) = (team.open, team.people, team.message);
     owns.then(|| {
         Button::new()
@@ -1049,6 +1055,7 @@ fn options_view(
     picks: Picks,
     summary: &Summary,
     owner: &OwnerCheck,
+    service_off: bool,
     copied: State<Option<Copied>>,
     mut saving: State<Option<SaveStep>>,
     dispatch: &crate::hooks::Actions,
@@ -1072,11 +1079,19 @@ fn options_view(
     let mut body = vec![dialog_header(
         share_tile(),
         tf("oneclient.clusters.export.share_title", &[&name]),
-        Some(t("oneclient.clusters.export.subtitle")),
-        team_button(owner, picks.team),
+        (!service_off).then(|| t("oneclient.clusters.export.subtitle")),
+        team_button(owner, picks.team, service_off),
         close,
     )];
-    body.extend(owner_panel(owner, copied));
+    if service_off {
+        body.push(status_line(
+            IconType::AlertTriangle,
+            colors::fg_secondary(),
+            t("oneclient.clusters.export.unavailable"),
+        ));
+    } else {
+        body.extend(owner_panel(owner, copied));
+    }
     body.push(fitted_settings(summary, picks));
 
     let share_dispatch = dispatch.clone();
@@ -1090,7 +1105,7 @@ fn options_view(
             .into_element(),
         Button::new()
             .primary()
-            .enabled(!checking)
+            .enabled(!checking && !service_off)
             .on_press(move |_| match (collaborating, settings_only) {
                 (true, true) => share_dispatch
                     .share_as_collaborator(cluster_id, LinkedPush::SettingsOnly(picks.choice())),
@@ -1111,6 +1126,7 @@ fn options_view(
         Button::new()
             .ghost()
             .foreground(colors::danger())
+            .enabled(!service_off)
             .on_press(move |_| stop_dispatch.stop_sharing(cluster_id, ready.clone()))
             .text(t("oneclient.clusters.export.stop"))
             .into_element()

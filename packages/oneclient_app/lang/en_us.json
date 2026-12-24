@@ -1134,6 +1134,7 @@
   "oneclient.clusters.export.team.username": "Minecraft username",
   "oneclient.clusters.export.title": "Save %s as a file",
   "oneclient.clusters.export.too_large": "Too large to share (%s). Leave out some files.",
+  "oneclient.clusters.export.unavailable": "Sharing isn't available yet. You can save the instance as a file instead.",
   "oneclient.clusters.export.update_settings": "Update settings",
   "oneclient.clusters.export.update_share": "Update share",
   "oneclient.clusters.export.uploading": "Packing the instance and uploading it…",

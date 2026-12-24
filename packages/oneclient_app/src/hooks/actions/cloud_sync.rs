@@ -190,7 +190,7 @@ impl Actions {
         }
     }
 
-    fn set_service_off(&self, off: bool) {
+    pub(super) fn set_service_off(&self, off: bool) {
         let mut guard = self.station.clone().write_channel(AppChannel::CloudSync);
         if guard.cloud_sync.service_off != off {
             guard.cloud_sync.service_off = off;

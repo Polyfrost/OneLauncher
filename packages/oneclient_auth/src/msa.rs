@@ -104,7 +104,10 @@ pub async fn finish_child_login(
     on_progress("Waiting for sign-in", 0, AUTH_STEPS);
 
     let app = &MINECRAFT_LAUNCHER_APP;
-    let msa = poll_device_token(client, app, device).await?;
+    let deadline = Duration::from_secs(device.expires_in);
+    let msa = tokio::time::timeout(deadline, poll_device_token(client, app, device))
+        .await
+        .map_err(|_| MinecraftAuthError::DeviceAuthorizationExpired)??;
     account_from_msa_token(client, app, msa, on_progress).await
 }
 
@@ -508,7 +511,6 @@ async fn poll_device_token(
             let raw: MsaTokenResponse = serde_json::from_str(&text).map_err(|source| {
                 MinecraftAuthError::DeserializeError {
                     step: MinecraftAuthStep::DeviceCodePoll,
-                    raw: text,
                     source,
                     status_code: status,
                 }
@@ -538,8 +540,7 @@ async fn poll_device_token(
 
         return Err(MinecraftAuthError::DeserializeError {
             step: MinecraftAuthStep::DeviceCodePoll,
-            raw: text,
-            source: DeError::custom("unexpected device code poll response"),
+            source: DeError::custom(format!("unexpected device code poll response: {text}")),
             status_code: status,
         });
     }
@@ -694,7 +695,6 @@ async fn xbl_authenticate(
     Ok(XblUserToken {
         token: token.token.ok_or(MinecraftAuthError::DeserializeError {
             step: MinecraftAuthStep::XblAuthenticate,
-            raw: String::new(),
             source: DeError::custom("missing Token"),
             status_code: reqwest::StatusCode::OK,
         })?,
@@ -916,7 +916,6 @@ pub(crate) fn parse_json_text<T: for<'de> Deserialize<'de>>(
         } else {
             MinecraftAuthError::DeserializeError {
                 step,
-                raw: text,
                 source,
                 status_code: status,
             }

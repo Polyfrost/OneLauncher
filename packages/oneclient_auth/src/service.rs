@@ -194,7 +194,8 @@ impl AuthService {
                         .await
                     {
                         Err(err) if is_child_account(&err) => {
-                            Err(self.begin_child_login(err).await)
+                            on_progress("Waiting for sign-in", 0, 1);
+                            Err(self.begin_child_login().await)
                         }
                         res => res.map_err(AuthError::from),
                     }
@@ -248,15 +249,11 @@ impl AuthService {
         self.store().await.commit_account(account).await
     }
 
-    /// Falls back to the original rejection when the second sign-in cannot start
-    async fn begin_child_login(&self, rejection: MinecraftAuthError) -> AuthError {
+    async fn begin_child_login(&self) -> AuthError {
         tracing::info!("child account rejected, starting the official launcher sign-in");
         let session = match msa::begin_child_login(self.net.http()).await {
             Ok(session) => session,
-            Err(err) => {
-                tracing::warn!("could not start the child account sign-in: {err}");
-                return rejection.into();
-            }
+            Err(err) => return err.into(),
         };
 
         self.pending_logins.lock().await.insert(

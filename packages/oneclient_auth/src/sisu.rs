@@ -189,6 +189,11 @@ async fn parse_xbox_response<T: for<'de> Deserialize<'de>>(
             error.x_err = header_code.unwrap_or_default();
         }
         check_xbox_error(step, &error)?;
+        tracing::error!(sentry = false, ?step, %status, body = %text, "Xbox endpoint returned a non-success status");
+        return Err(MinecraftAuthError::ServiceError {
+            step,
+            status_code: status,
+        });
     }
 
     parse_json_text(status, text, step)

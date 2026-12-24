@@ -29,12 +29,9 @@ pub enum MinecraftAuthError {
         #[source]
         source: serde_json::Error,
     },
-    #[error(
-        "failed to deserialize JSON during MSA step {step:?}: {source}! status {status_code} - body: {raw}"
-    )]
+    #[error("failed to deserialize JSON during MSA step {step:?}: {source}! status {status_code}")]
     DeserializeError {
         step: MinecraftAuthStep,
-        raw: String,
         #[source]
         source: serde_json::Error,
         status_code: reqwest::StatusCode,

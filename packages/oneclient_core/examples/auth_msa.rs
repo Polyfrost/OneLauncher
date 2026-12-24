@@ -1,6 +1,6 @@
 use std::process::Command;
 
-use oneclient_auth::LoginPageCopy;
+use oneclient_auth::{AuthError, LoginPageCopy};
 use oneclient_core::{LauncherResult, dev, logger};
 
 #[tokio::main]
@@ -16,18 +16,26 @@ async fn main() -> LauncherResult<()> {
         failed_heading: "Failed".into(),
         failed_body: "Run the example again".into(),
     };
-    let session = state.auth.begin_microsoft_login(page_copy).await?;
+    let mut session = state.auth.begin_microsoft_login(page_copy).await?;
 
-    println!("Sign in with EITHER method:\n");
-    println!("  Browser: opening {}", session.browser.auth_url);
-    try_open_browser(&session.browser.auth_url);
-    println!(
-        "  Device code: go to {} and enter {}\n",
-        session.device.verification_uri, session.device.user_code
-    );
+    let account = loop {
+        println!("Sign in with EITHER method:\n");
+        println!("  Browser: opening {}", session.browser.auth_url);
+        try_open_browser(&session.browser.auth_url);
+        println!(
+            "  Device code: go to {} and enter {}\n",
+            session.device.verification_uri, session.device.user_code
+        );
 
-    println!("Waiting for you to sign in...");
-    let account = state.auth.finish_microsoft_login(session).await?;
+        println!("Waiting for you to sign in...");
+        match state.auth.finish_microsoft_login(session).await {
+            Err(AuthError::ChildAccountSignIn(next)) => {
+                println!("Child account: Microsoft needs a second sign-in.\n");
+                session = *next;
+            }
+            res => break res?,
+        }
+    };
 
     println!(
         "Signed in as {} ({})\n  token expires: {}",

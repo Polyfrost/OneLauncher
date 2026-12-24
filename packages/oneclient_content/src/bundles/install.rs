@@ -782,11 +782,12 @@ pub(crate) async fn adopt_external_ids(
         let superseded = overrides
             .iter()
             .any(|other| other.bundle_name == row.bundle_name && other.package_id == *id);
-        if !superseded && let Some(override_type) = OverrideType::parse(&row.override_type) {
-            bundle_dao::save_override(&ctx.db, cluster_id, &row.bundle_name, id, override_type)
+        if superseded {
+            bundle_dao::remove_override(&ctx.db, cluster_id, &row.bundle_name, &row.package_id)
                 .await?;
+        } else {
+            bundle_dao::rename_override_package(&ctx.db, row.id, id).await?;
         }
-        bundle_dao::remove_override(&ctx.db, cluster_id, &row.bundle_name, &row.package_id).await?;
     }
 
     Ok(())
@@ -1762,6 +1763,7 @@ pub async fn on_user_enable_artifact(
         let Some(package_id) = tracked.package_id else {
             continue;
         };
+        bundle_dao::restore_disabled_opt_ins(&ctx.db, id, &package_id).await?;
         let overrides = bundle_dao::list_overrides(&ctx.db, id).await?;
         let removed = tracked.bundle_name.is_some_and(|name| {
             find_override(&overrides, &name, &package_id) == Some(OverrideType::Removed)

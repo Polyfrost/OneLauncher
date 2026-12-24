@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 
 use chrono::Utc;
-use sqlx::SqlitePool;
+use sqlx::{SqliteExecutor, SqlitePool};
 
 use crate::models::{BundleTrackedArtifactRow, ClusterBundleOverrideRow, OverrideType};
 
@@ -133,8 +133,9 @@ pub async fn has_bundle_mapping_for_package(
     Ok(row.is_some())
 }
 
+/// A `disabled` row remembers the opt-in it replaces, see [`restore_disabled_opt_ins`]
 pub async fn save_override(
-    pool: &SqlitePool,
+    executor: impl SqliteExecutor<'_>,
     cluster_id: i64,
     bundle_name: &str,
     package_id: &str,
@@ -145,12 +146,52 @@ pub async fn save_override(
         INSERT INTO cluster_bundle_overrides (cluster_id, bundle_name, package_id, override_type)
         VALUES (?, ?, ?, ?)
         ON CONFLICT(cluster_id, bundle_name, package_id) DO UPDATE SET
+            opted_in = excluded.override_type = 'disabled'
+                AND (override_type = 'enabled' OR (override_type = 'disabled' AND opted_in)),
             override_type = excluded.override_type
         "#,
         cluster_id,
         bundle_name,
         package_id,
         override_type.as_str()
+    )
+    .execute(executor)
+    .await?;
+    Ok(())
+}
+
+pub async fn restore_disabled_opt_ins(
+    pool: &SqlitePool,
+    cluster_id: i64,
+    package_id: &str,
+) -> Result<(), sqlx::Error> {
+    sqlx::query!(
+        r#"
+        UPDATE cluster_bundle_overrides
+        SET override_type = 'enabled'
+        WHERE cluster_id = ? AND package_id = ? AND override_type = 'disabled' AND opted_in
+        "#,
+        cluster_id,
+        package_id
+    )
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+pub async fn rename_override_package(
+    pool: &SqlitePool,
+    id: i64,
+    package_id: &str,
+) -> Result<(), sqlx::Error> {
+    sqlx::query!(
+        r#"
+        UPDATE OR REPLACE cluster_bundle_overrides
+        SET package_id = ?
+        WHERE id = ?
+        "#,
+        package_id,
+        id
     )
     .execute(pool)
     .await?;

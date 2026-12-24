@@ -1351,7 +1351,9 @@ async fn downloading_an_external_file_replaces_a_damaged_cached_copy() {
         size: jar("extra").len() as u64,
         content_type: ContentType::Mod,
     };
-    let downloaded = download_external(&file, false, None, None, &ctx).await.unwrap();
+    let downloaded = download_external(&file, false, None, None, &ctx)
+        .await
+        .unwrap();
 
     let replacement = artifact_absolute_path(&downloaded.path).unwrap();
     assert_eq!(downloaded.hash, row.hash);
@@ -1411,6 +1413,10 @@ async fn assert_old_mods(
         let file = format!("{name}.jar");
         assert_eq!(linked(state, cluster.id, &file).await.enabled, on, "{file}");
         assert_eq!(mods.join(&file).exists(), on, "{file} on disk");
+        assert!(
+            !mods.join(format!("{file}.disabled")).exists(),
+            "{file} is not parked"
+        );
     }
 }
 
@@ -1534,4 +1540,157 @@ async fn jars_from_a_launch_that_failed_halfway_do_not_switch_the_rest_off() {
     std::fs::remove_dir_all(blocker).unwrap();
     assert!(launch(&state, &cluster, false).await);
     assert_old_mods(&state, &cluster, &mods, true).await;
+}
+
+async fn forge_instance(state: &LauncherState, name: &str) -> (Cluster, std::path::PathBuf) {
+    let global = state.settings.read().global_game_settings.clone();
+    let mut options = CreateClusterOptions::new(name, "1.20.1", GameLoader::Forge);
+    options.kind = oneclient_db::models::ClusterKind::Modded;
+    let cluster = state.clusters.create(&global, options).await.unwrap();
+    assert!(cluster.is_isolated());
+
+    let game_dir = cluster.game_dir().unwrap();
+    let mods = game_dir.join("mods");
+    std::fs::create_dir_all(&mods).unwrap();
+    std::fs::create_dir_all(game_dir.join("resourcepacks")).unwrap();
+    std::fs::write(game_dir.join("resourcepacks/pack.zip"), jar("pack")).unwrap();
+    for id in OLD_MODS {
+        fabric_jar(&mods.join(format!("{id}.jar")), id, &[]).await;
+    }
+    assert!(forge_launch(state, &cluster, false).await);
+    assert_old_mods(state, &cluster, &mods, true).await;
+    (cluster, mods)
+}
+
+async fn forge_launch(state: &LauncherState, cluster: &Cluster, copy_mod_files: bool) -> bool {
+    let game_dir = cluster.game_dir().unwrap();
+    let launched = materialize_content(
+        &state.services,
+        &state.bundles,
+        cluster,
+        &game_dir,
+        false,
+        copy_mod_files,
+    )
+    .await
+    .is_ok();
+    assert!(
+        game_dir.join("resourcepacks/pack.zip").exists()
+            && manifest::load(&game_dir, manifest::MANIFEST_NAME)
+                .await
+                .unwrap()
+                .contains("resourcepacks/pack.zip"),
+        "packs share the manifest and stay in it"
+    );
+    launched
+}
+
+#[tokio::test]
+async fn a_mod_deleted_from_a_forge_instance_stays_deleted() {
+    let _shared_dir = SHARED_DIR.lock().await;
+    let state = oneclient_core::dev::ephemeral_state().await.unwrap();
+    let (cluster, mods) = forge_instance(&state, "Forge Delete").await;
+
+    std::fs::remove_file(mods.join("alpha.jar")).unwrap();
+    for _ in 0..2 {
+        assert!(forge_launch(&state, &cluster, false).await);
+        assert!(!mods.join("alpha.jar").exists());
+        assert!(!mods.join("alpha.jar.disabled").exists());
+        assert!(!linked(&state, cluster.id, "alpha.jar").await.enabled);
+        for id in &OLD_MODS[1..] {
+            assert!(mods.join(format!("{id}.jar")).exists(), "{id} is untouched");
+        }
+    }
+
+    fabric_jar(&mods.join("alpha.jar"), "alpha", &[]).await;
+    assert!(sync_cluster_mods(&state, cluster.id).await);
+    assert!(forge_launch(&state, &cluster, false).await);
+    assert_old_mods(&state, &cluster, &mods, true).await;
+}
+
+async fn swapping_every_forge_mod(name: &str, copy_mod_files: bool, launcher_open: bool) {
+    let _shared_dir = SHARED_DIR.lock().await;
+    let state = oneclient_core::dev::ephemeral_state().await.unwrap();
+    let (cluster, mods) = forge_instance(&state, name).await;
+    assert!(forge_launch(&state, &cluster, copy_mod_files).await);
+
+    delete_all_jars(&mods);
+    if launcher_open {
+        assert!(!sync_cluster_mods(&state, cluster.id).await);
+    }
+    fabric_jar(&mods.join("mine.jar"), "mine", &[]).await;
+    if launcher_open {
+        assert!(sync_cluster_mods(&state, cluster.id).await);
+        assert_old_mods(&state, &cluster, &mods, false).await;
+    }
+
+    for _ in 0..2 {
+        assert!(forge_launch(&state, &cluster, copy_mod_files).await);
+        assert_old_mods(&state, &cluster, &mods, false).await;
+        assert!(mods.join("mine.jar").exists());
+        assert!(linked(&state, cluster.id, "mine.jar").await.enabled);
+    }
+}
+
+#[tokio::test]
+async fn swapping_every_linked_mod_of_a_forge_instance_sticks() {
+    swapping_every_forge_mod("Forge Links", false, false).await;
+}
+
+#[tokio::test]
+async fn swapping_every_copied_mod_of_a_forge_instance_sticks() {
+    swapping_every_forge_mod("Forge Copies", true, false).await;
+}
+
+#[tokio::test]
+async fn swapping_every_mod_of_a_forge_instance_with_the_launcher_open_sticks() {
+    swapping_every_forge_mod("Forge Open", false, true).await;
+}
+
+#[tokio::test]
+async fn an_emptied_forge_folder_is_filled_again_on_launch() {
+    let _shared_dir = SHARED_DIR.lock().await;
+    let state = oneclient_core::dev::ephemeral_state().await.unwrap();
+    let (cluster, mods) = forge_instance(&state, "Forge Emptied").await;
+
+    delete_all_jars(&mods);
+    assert!(forge_launch(&state, &cluster, false).await);
+    assert_old_mods(&state, &cluster, &mods, true).await;
+}
+
+#[tokio::test]
+async fn a_forge_mod_renamed_to_disabled_keeps_the_users_file() {
+    let _shared_dir = SHARED_DIR.lock().await;
+    let state = oneclient_core::dev::ephemeral_state().await.unwrap();
+    let (cluster, mods) = forge_instance(&state, "Forge Renamed").await;
+
+    let parked = mods.join("alpha.jar.disabled");
+    std::fs::rename(mods.join("alpha.jar"), &parked).unwrap();
+    for _ in 0..2 {
+        assert!(forge_launch(&state, &cluster, false).await);
+        assert!(parked.exists());
+        assert!(!mods.join("alpha.jar").exists());
+        assert!(!linked(&state, cluster.id, "alpha.jar").await.enabled);
+    }
+
+    std::fs::rename(&parked, mods.join("alpha.jar")).unwrap();
+    assert!(forge_launch(&state, &cluster, false).await);
+    assert_old_mods(&state, &cluster, &mods, true).await;
+}
+
+#[tokio::test]
+async fn a_forge_mod_replaced_under_the_same_name_keeps_the_users_build() {
+    let _shared_dir = SHARED_DIR.lock().await;
+    let state = oneclient_core::dev::ephemeral_state().await.unwrap();
+    let (cluster, mods) = forge_instance(&state, "Forge Replaced").await;
+
+    let path = mods.join("alpha.jar");
+    std::fs::remove_file(&path).unwrap();
+    versioned_jar(&path, "alpha", "2.0.0").await;
+    let mine = std::fs::read(&path).unwrap();
+
+    for _ in 0..2 {
+        assert!(forge_launch(&state, &cluster, false).await);
+        assert_eq!(std::fs::read(&path).unwrap(), mine);
+    }
 }

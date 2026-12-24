@@ -15,6 +15,12 @@ use crate::request::HttpRequest;
 use crate::response::{ResponseExt, ResponseOptions};
 use crate::resume::resumable_body;
 
+const READ_TIMEOUT: std::time::Duration = if cfg!(test) {
+    std::time::Duration::from_secs(4)
+} else {
+    std::time::Duration::from_secs(30)
+};
+
 const MAX_THROTTLE_RETRIES: u32 = 6;
 
 const MAX_BODY_ATTEMPTS: u32 = 3;
@@ -85,7 +91,7 @@ fn apply_curseforge_auth(
 fn client_builder() -> ClientBuilder {
     ClientBuilder::new()
         .connect_timeout(std::time::Duration::from_secs(10))
-        .read_timeout(std::time::Duration::from_secs(30))
+        .read_timeout(READ_TIMEOUT)
         .timeout(std::time::Duration::from_mins(10))
         .tls_backend_rustls()
         .user_agent(format!(

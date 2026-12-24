@@ -14,7 +14,8 @@ use crate::error::RequestError;
 use crate::request::{HttpRequest, RequestOptions};
 use crate::response::{ResponseNotifyOptions, ResponseOptions, with_progress};
 use crate::resume::{
-    STALL_TIMEOUT, piece_after_stall, resumable_body, resume_delay, served_range, worth_resuming,
+    FreezeTracker, MIN_PIECE, STALL_TIMEOUT, resumable_body, resume_delay, served_range,
+    worth_resuming,
 };
 use crate::service::RequestClient;
 
@@ -457,19 +458,18 @@ async fn download_part(
     let mut first = first;
     let mut reconnects = 0u32;
     let mut drops = 0u32;
-    let mut piece = None;
+    let mut freezes = FreezeTracker::default();
+    let mut froze_before = false;
     let mut last_report = Instant::now();
     while got < wanted {
-        let probe = first.is_some();
-        let until = match piece {
-            Some(piece) if !probe => wanted.min(got + piece),
-            _ => wanted,
-        };
+        let until = freezes
+            .piece()
+            .map_or(wanted, |piece| wanted.min(got + piece));
         let response = match first.take() {
             Some(response) => response,
             None => {
                 let mut request = file_request(url, headers, Some((start + got, start + until)))?;
-                request.options.fresh_connection = reconnects > 0 || drops > 0 || piece.is_some();
+                request.options.fresh_connection = reconnects > 0 || drops > 0 || froze_before;
                 let response = match client.send(request).await {
                     Ok(response) => response,
                     Err(RequestError::ReqwestError(err))
@@ -507,9 +507,13 @@ async fn download_part(
         let connected_at = got;
         while got < until {
             let window_end = window_start + SLOW_WINDOW;
+            let wake = if freezes.exhausted() {
+                window_end
+            } else {
+                window_end.min(last_byte + STALL_TIMEOUT)
+            };
             let next =
-                tokio::time::timeout_at(tokio::time::Instant::from_std(window_end), stream.next())
-                    .await;
+                tokio::time::timeout_at(tokio::time::Instant::from_std(wake), stream.next()).await;
             match next {
                 Ok(None) => break,
                 Ok(Some(Err(err))) => {
@@ -535,19 +539,16 @@ async fn download_part(
                 }
                 Err(_window_elapsed) => {}
             }
+            if got < until && !freezes.exhausted() && last_byte.elapsed() >= STALL_TIMEOUT {
+                frozen = true;
+                break;
+            }
             if Instant::now() >= window_end {
                 let floor = SLOW_FLOOR_BYTES_PER_SEC * SLOW_WINDOW.as_millis() as u64 / 1000;
-                if window_bytes < floor {
-                    let smaller = piece_after_stall(piece, got - connected_at);
-                    if !probe && smaller.is_some() && last_byte.elapsed() >= STALL_TIMEOUT {
-                        piece = smaller;
-                        frozen = true;
-                        break;
-                    }
-                    if reconnects < MAX_SLOW_RECONNECTS {
-                        slow = true;
-                        break;
-                    }
+                if window_bytes < floor && reconnects < MAX_SLOW_RECONNECTS && !freezes.exhausted()
+                {
+                    slow = true;
+                    break;
                 }
                 window_start = Instant::now();
                 window_bytes = 0;
@@ -555,18 +556,24 @@ async fn download_part(
         }
 
         if got >= until {
+            if until < wanted {
+                freezes.finished_piece();
+            }
             drops = 0;
             continue;
         }
         if frozen {
-            tracing::debug!(%url, start, end, got, ?piece, "connection froze, continuing in smaller pieces");
+            froze_before = true;
+            freezes.froze(got - connected_at);
+            tracing::debug!(%url, start, end, got, piece = ?freezes.piece(), "connection froze, resuming on a new one");
             continue;
         }
         if !slow {
             if got - connected_at >= RESUME_PROGRESS_BYTES {
                 drops = 0;
             }
-            if drops >= MAX_PART_RESUMES {
+            let starved = freezes.exhausted() && got - connected_at < MIN_PIECE;
+            if drops >= MAX_PART_RESUMES || starved {
                 return Err(match dropped {
                     Some(err) => err.into(),
                     None => RequestError::IncompleteBody {
@@ -1053,7 +1060,7 @@ mod tests {
 
         let download = download_verified(&client, &events, &url, &dest, Some(&expected), 0, None);
         assert!(
-            tokio::time::timeout(Duration::from_millis(200), download)
+            tokio::time::timeout(STALL_TIMEOUT / 2, download)
                 .await
                 .is_err()
         );
@@ -1449,6 +1456,9 @@ mod tests {
     struct Frozen {
         /// Body bytes each connection lets through before going silent
         after: usize,
+        /// How many connections freeze after `after`, the rest after `then`
+        freezes: usize,
+        then: usize,
         ignore_ranges: bool,
         range_etag: &'static str,
         thaw: Duration,
@@ -1458,6 +1468,8 @@ mod tests {
         fn default() -> Self {
             Self {
                 after: 16 * 1024,
+                freezes: usize::MAX,
+                then: usize::MAX,
                 ignore_ranges: false,
                 range_etag: "\"v1\"",
                 thaw: Duration::from_secs(3600),
@@ -1467,6 +1479,7 @@ mod tests {
 
     #[derive(Default)]
     struct Hits {
+        connections: AtomicUsize,
         whole: AtomicUsize,
         ranged: AtomicUsize,
         frozen: AtomicUsize,
@@ -1505,6 +1518,12 @@ mod tests {
                         &hits.whole
                     };
                     hit.fetch_add(1, Ordering::Relaxed);
+                    let after = if hits.connections.fetch_add(1, Ordering::Relaxed) < frozen.freezes
+                    {
+                        frozen.after
+                    } else {
+                        frozen.then
+                    };
                     let (head, slice) = match range.filter(|_| !frozen.ignore_ranges) {
                         Some((a, b)) => (
                             format!(
@@ -1522,7 +1541,7 @@ mod tests {
                     );
                     let mut socket = reader.into_inner();
                     let _ = socket.write_all(head.as_bytes()).await;
-                    let (sent, held) = slice.split_at(slice.len().min(frozen.after));
+                    let (sent, held) = slice.split_at(slice.len().min(after));
                     let _ = socket.write_all(sent).await;
                     if !held.is_empty() {
                         hits.frozen.fetch_add(1, Ordering::Relaxed);
@@ -1565,9 +1584,11 @@ mod tests {
 
     #[tokio::test]
     async fn files_download_when_every_connection_freezes_early() {
-        for (name, len) in [
-            ("frozen-small", 126 * 1024 + 7),
-            ("frozen-resumable", RESUMABLE_MIN_SIZE as usize + 12345),
+        // Past the first two, each frozen connection is a piece that grew
+        // and fell back again
+        for (name, len, freezes) in [
+            ("frozen-small", 126 * 1024 + 7, 2),
+            ("frozen-resumable", RESUMABLE_MIN_SIZE as usize + 12345, 4),
         ] {
             let body = patterned(len);
             let (url, hits) = serve_freezing(body.clone(), Frozen::default()).await;
@@ -1578,10 +1599,61 @@ mod tests {
             assert_eq!(hits.whole.load(Ordering::Relaxed), 1, "{name} restarted");
             assert_eq!(
                 hits.frozen.load(Ordering::Relaxed),
-                2,
+                freezes,
                 "{name} kept asking for more than a connection delivers"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn a_part_whose_connections_stop_delivering_gives_up() {
+        let body = patterned(RESUMABLE_MIN_SIZE as usize + 12345);
+        let frozen = Frozen {
+            freezes: 1,
+            then: 0,
+            ..Frozen::default()
+        };
+        let (url, hits) = serve_freezing(body.clone(), frozen).await;
+
+        let result = download_to_temp("starved", &url, &body).await;
+
+        assert!(result.is_err());
+        // Three replacements after the first freeze and one that is waited
+        // out, then three for the second attempt
+        assert_eq!(hits.ranged.load(Ordering::Relaxed), 7);
+    }
+
+    #[tokio::test]
+    async fn one_stall_does_not_shrink_the_rest_of_a_large_file() {
+        let body = patterned(32 * 1024 * 1024);
+        let frozen = Frozen {
+            freezes: 1,
+            ..Frozen::default()
+        };
+        let (url, hits) = serve_freezing(body.clone(), frozen).await;
+
+        let written = download_to_temp("one-stall", &url, &body).await.unwrap();
+
+        assert!(written == *body);
+        assert_eq!(hits.whole.load(Ordering::Relaxed), 1);
+        assert_eq!(hits.ranged.load(Ordering::Relaxed), RANGED_PARTS as usize);
+    }
+
+    #[tokio::test]
+    async fn pieces_grow_back_once_the_network_recovers() {
+        let body = patterned(12 * 1024 * 1024);
+        let frozen = Frozen {
+            freezes: 2,
+            ..Frozen::default()
+        };
+        let (url, hits) = serve_freezing(body.clone(), frozen).await;
+
+        let written = download_to_temp("recovered", &url, &body).await.unwrap();
+
+        assert!(written == *body);
+        assert_eq!(hits.frozen.load(Ordering::Relaxed), 2);
+        let ranged = hits.ranged.load(Ordering::Relaxed);
+        assert!(ranged < 64, "{ranged} range requests");
     }
 
     #[tokio::test]

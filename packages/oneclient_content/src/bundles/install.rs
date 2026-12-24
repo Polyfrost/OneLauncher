@@ -1639,14 +1639,9 @@ pub async fn install_cluster_bundles(
         }
     })?;
 
-    let mut archives = bundles
-        .archives_for(ctx, &cluster.mc_version, loader)
+    let archives = bundles
+        .installable_archives_for(ctx, &cluster.mc_version, loader)
         .await?;
-    if archives.is_empty() {
-        archives = bundles
-            .retired_archives_for(ctx, &cluster.mc_version, loader)
-            .await?;
-    }
     tracing::info!(
         cluster_id,
         mc_version = %cluster.mc_version,

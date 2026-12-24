@@ -153,8 +153,9 @@ pub(crate) fn version_family(version: &str) -> Vec<u32> {
 }
 
 /// OneClient's own cluster closest to the instance: its exact version, or
-/// the newest one of the same family. Any instance can go into it; only
-/// its worlds, servers and settings do
+/// the newest one of the same family, never an older one, which could damage
+/// its worlds. Any instance can go into it; only its worlds, servers and
+/// settings do
 pub(crate) fn merge_target<'a>(
     instance: &ExternalInstance,
     items: &'a [ClusterBundles],
@@ -169,10 +170,12 @@ pub(crate) fn merge_target<'a>(
         return Some(exact);
     }
     let family = version_family(&instance.mc_version);
+    let played = version_parts(&instance.mc_version);
     items
         .iter()
         .filter(|cb| !family.is_empty() && version_family(&cb.cluster.mc_version) == family)
         .max_by_key(|cb| version_parts(&cb.cluster.mc_version))
+        .filter(|cb| version_parts(&cb.cluster.mc_version) > played)
 }
 
 pub(crate) fn newest_of(detection: &ExternalDetection) -> Option<i64> {
@@ -444,6 +447,10 @@ mod tests {
             Some(3)
         );
         assert!(merge_target(&lunar("1.20.1"), &items).is_none(), "no guess");
+        assert!(
+            merge_target(&lunar("1.21.12"), &items).is_none(),
+            "never into an older one"
+        );
         // Any instance can opt in now, not only a client's built-ins
         let modded = instance(ExternalLauncher::Prism, "p", "1.21.11");
         assert_eq!(merge_target(&modded, &items).map(|c| c.cluster.id), Some(3));

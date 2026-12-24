@@ -748,7 +748,8 @@ async fn store_local_file(
         Some(hash) => cache_hashed_file(path, hash, content_type, ctx).await?,
         None => cache_local_file(path, content_type, ctx).await?,
     };
-    PackageStore::link_artifact(&row, cluster, None, ctx).await?;
+    let name = path.file_name().and_then(|name| name.to_str());
+    PackageStore::link_artifact(&row, cluster, name, ctx).await?;
     Ok(row)
 }
 

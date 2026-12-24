@@ -727,6 +727,11 @@ async fn start(
     }
 
     jvm_args.push("-Doneclient.discordDetect=net.minecraft.client.main.Main".to_owned());
+    // The game looks for the launcher's settings above its own folder, where they
+    // aren't once the data folder was moved
+    if let Ok(dir) = oneclient_common::paths::config_dir() {
+        jvm_args.push(format!("-Doneclient.launcherDir={}", dir.display()));
+    }
     jvm_args.push(format!(
         "-Doneclient.bundles={}",
         if cluster.uses_bundles() {

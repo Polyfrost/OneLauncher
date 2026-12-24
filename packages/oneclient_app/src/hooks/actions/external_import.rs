@@ -759,6 +759,11 @@ pub fn imports_unfinished() -> bool {
     import_running() || CHECKING.load(Ordering::Acquire) > 0
 }
 
+/// Whether imports wait for the player to say what to do about their mods
+pub fn imports_to_confirm() -> bool {
+    !confirming().is_empty()
+}
+
 struct HeldForCheck {
     actions: Actions,
     jobs: Option<Vec<ExternalImportJob>>,

@@ -11,7 +11,7 @@ use freya_core::integration::{KeyboardEventName, PlatformEvent};
 use freya_winit::plugins::PluginHandle;
 use oneclient_core::settings::LaunchBehaviour;
 
-use crate::hooks::imports_unfinished;
+use crate::hooks::{imports_to_confirm, imports_unfinished};
 use crate::state::{AppChannel, AppState};
 
 thread_local! {
@@ -138,6 +138,10 @@ pub fn quit() {
             }
             // Opened again in the meantime, so the player is using it
             if main_window().is_some() {
+                return;
+            }
+            if imports_to_confirm() {
+                focus_window();
                 return;
             }
         }

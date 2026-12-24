@@ -45,7 +45,7 @@ pub use active_cluster::{
 pub(crate) use actions::listed;
 pub use actions::{
     Actions, AlternativePick, COPIES_REQUEST, ExternalImportJob, NotificationBuilder, PackageCheck,
-    PumpSignal, exporting, imports_unfinished, modpack_job_running, update_check_running,
+    PumpSignal, exporting, imports_to_confirm, imports_unfinished, modpack_job_running, update_check_running,
 };
 pub use actions::{
     CloudSignal, add_collaborator, cloud_engine, cloud_sync_signal, forget_deleted_cluster,

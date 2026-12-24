@@ -8,7 +8,7 @@ pub use cloud_sync::{
     CloudSignal, cloud_engine, cloud_sync_signal, forget_deleted_cluster, load_sync_left_out,
 };
 mod external_import;
-pub use external_import::{AlternativePick, ExternalImportJob, imports_unfinished};
+pub use external_import::{AlternativePick, ExternalImportJob, imports_to_confirm, imports_unfinished};
 mod modpacks;
 mod packages;
 

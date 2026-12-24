@@ -68,7 +68,6 @@ const UI_FLOOD_TARGETS: &[&str] = &[
     "freya_core::accessibility",
     "freya_core::runner",
     "freya_core::tree",
-    "freya_winit::renderer",
     "freya::metrics",
     "ragnarok::executor",
     "ragnarok::nodes_state",

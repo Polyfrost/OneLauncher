@@ -23,7 +23,9 @@ thread_local! {
 
 #[must_use]
 pub fn renderer() -> RendererPreference {
-    if cfg!(all(target_os = "windows", target_arch = "aarch64"))
+    if cfg!(all(target_os = "windows", target_arch = "x86_64")) {
+        RendererPreference::OpenGl
+    } else if cfg!(all(target_os = "windows", target_arch = "aarch64"))
         && std::env::var_os("FREYA_RENDERER").is_none()
     {
         RendererPreference::Vulkan {

@@ -13,7 +13,7 @@ use crate::bundles::error::BundleError;
 use crate::bundles::manager::BundlesManager;
 use crate::bundles::overrides;
 use crate::bundles::types::{BundleArchive, BundleFile, BundleFileKind, BundleManifest};
-use crate::bundles::updates::{FIRST_BUNDLE_INSTALL_BUDGET, prefetch_until};
+use crate::bundles::updates::{BundleTypes, FIRST_BUNDLE_INSTALL_BUDGET, prefetch_until};
 use crate::ctx::ContentCtx;
 use crate::error::ContentError;
 use crate::error::ContentResult;
@@ -54,15 +54,20 @@ pub fn wanted_bundle_files<'a>(
             let override_for = &override_for;
             manifest.files.iter().filter(move |file| {
                 let user_override = override_for(&manifest.name, &file.kind.package_id());
-                wants_file(file, user_override, taken)
+                wants_file(file, user_override, taken, false)
             })
         })
         .collect()
 }
 
-fn wants_file(file: &BundleFile, user_override: Option<OverrideType>, taken: bool) -> bool {
+fn wants_file(
+    file: &BundleFile,
+    user_override: Option<OverrideType>,
+    taken: bool,
+    type_opted_out: bool,
+) -> bool {
     if taken {
-        effective_enabled(file, user_override)
+        effective_enabled(file, user_override) && !(type_opted_out && user_override.is_none())
     } else {
         user_override == Some(OverrideType::Enabled)
     }
@@ -534,6 +539,7 @@ pub async fn install_bundle(
         &archives,
         cluster_id,
         true,
+        None,
         skip_compatibility,
         None,
         Some(&meta),
@@ -1084,6 +1090,7 @@ pub async fn install_enabled_bundle_files(
     all_archives: &[BundleArchive],
     cluster_id: i64,
     taken: bool,
+    opted_out: Option<&std::collections::HashSet<ContentType>>,
     skip_compatibility: bool,
     progress: Option<&GroupedProgressSession>,
     meta: Option<&DownloadMeta>,
@@ -1119,6 +1126,7 @@ pub async fn install_enabled_bundle_files(
                 find_override(&overrides, &bundle_name, &package_id)
                     .or_else(|| find_user_suppression(&suppressors, &package_id)),
                 taken,
+                opted_out.is_some_and(|types| types.contains(&file.content_type())),
             ) && find_user_suppression(&overrides, &package_id) != Some(OverrideType::Removed)
                 && !present.contains(file)
         })
@@ -1363,12 +1371,14 @@ pub async fn enabled_bundle_bytes(
     let suppressors =
         overrides_outside_declined(cluster_id, &archives, overrides.clone(), ctx).await?;
     let accepted = accepted_bundles(cluster_id, ctx).await?;
+    let types = BundleTypes::load(cluster_id, &archives, ctx).await?;
     let present = PresentContent::load(cluster_id, ctx).await?;
 
     let mut total = 0u64;
     for archive in &archives {
         let bundle_name = &archive.manifest.name;
         let taken = takes_bundle(archive, &accepted);
+        let opted_out = types.opted_out(bundle_name);
         for file in &archive.manifest.files {
             let package_id = file.kind.package_id();
             if !wants_file(
@@ -1376,6 +1386,7 @@ pub async fn enabled_bundle_bytes(
                 find_override(&overrides, bundle_name, &package_id)
                     .or_else(|| find_user_suppression(&suppressors, &package_id)),
                 taken,
+                opted_out.is_some_and(|types| types.contains(&file.content_type())),
             ) || present.contains(file)
             {
                 continue;
@@ -1587,11 +1598,13 @@ pub async fn enabled_bundle_projects(
     let suppressors =
         overrides_outside_declined(cluster_id, &archives, overrides.clone(), ctx).await?;
     let accepted = accepted_bundles(cluster_id, ctx).await?;
+    let types = BundleTypes::load(cluster_id, &archives, ctx).await?;
 
     let mut projects = std::collections::HashSet::new();
     for archive in &archives {
         let bundle_name = &archive.manifest.name;
         let taken = takes_bundle(archive, &accepted);
+        let opted_out = types.opted_out(bundle_name);
         for file in &archive.manifest.files {
             let BundleFileKind::Managed { project_id, .. } = &file.kind else {
                 continue;
@@ -1601,6 +1614,7 @@ pub async fn enabled_bundle_projects(
                 find_override(&overrides, bundle_name, project_id)
                     .or_else(|| find_user_suppression(&suppressors, project_id)),
                 taken,
+                opted_out.is_some_and(|types| types.contains(&file.content_type())),
             ) {
                 projects.insert(project_id.clone());
             }
@@ -1664,6 +1678,7 @@ pub async fn install_cluster_bundles(
         deadline => deadline,
     };
     let accepted = accepted_bundles(cluster_id, ctx).await?;
+    let types = BundleTypes::load(cluster_id, &archives, ctx).await?;
     let meta = bundles.download_meta(&cluster).await;
     for archive in &archives {
         let taken = takes_bundle(archive, &accepted);
@@ -1672,6 +1687,7 @@ pub async fn install_cluster_bundles(
             &archives,
             cluster_id,
             taken,
+            types.opted_out(&archive.manifest.name),
             true,
             progress,
             Some(&meta),

@@ -9,9 +9,10 @@ use oneclient_common::domain::{ContentType, GameLoader, PackageUpdateMode, Provi
 use oneclient_content::ContentCtx;
 use oneclient_content::bundles::{
     BundleFile, BundleFileKind, BundleFileType, BundleManifest, check_bundle_updates,
-    get_bundles_with_update_status, install_cluster_bundles, on_user_disable_artifact,
-    on_user_enable_artifact, on_user_remove_artifact, remove_artifact_from_cluster,
-    set_bundle_package_enabled, set_bundle_package_removed, wanted_bundle_files,
+    enabled_bundle_bytes, get_bundles_with_update_status, install_cluster_bundles,
+    on_user_disable_artifact, on_user_enable_artifact, on_user_remove_artifact,
+    remove_artifact_from_cluster, set_bundle_package_enabled, set_bundle_package_removed,
+    wanted_bundle_files,
 };
 use oneclient_core::LauncherState;
 use oneclient_core::clusters::{
@@ -3477,6 +3478,123 @@ async fn linked(state: &LauncherState, cluster_id: i64, hash: &str) -> bool {
         .await
         .unwrap()
         .is_some()
+}
+
+#[tokio::test]
+async fn launch_leaves_a_type_the_user_opted_out_of_alone() {
+    let body = vec![5u8; 4096];
+    let sha1 = polyio::sha1_bytes(&body);
+    let (url, _) = serve_jar(body, None).await;
+    let served = github_mod_served(&url, &sha1, 4096);
+
+    for (deleted, still_shipped) in [(false, true), (false, false), (true, true), (true, false)] {
+        let case = format!("deleted: {deleted}, still shipped: {still_shipped}");
+        let state = oneclient_core::dev::ephemeral_state().await.unwrap();
+        let ctx = state.services.content();
+        seed_bundle_with_pack(
+            &state,
+            manifest(vec![managed_file(true), resource_pack_file()]),
+        )
+        .await;
+        let cluster_id = cluster_with_tracked_mod(&state).await;
+        track_bundle_copy(&state, cluster_id, &resource_pack_file()).await;
+        if deleted {
+            on_user_remove_artifact(cluster_id, HASH, &ctx)
+                .await
+                .unwrap();
+        } else {
+            artifact_dao::update_cluster_artifact(
+                &state.services.db,
+                cluster_id,
+                HASH,
+                "sodium.jar",
+                0,
+            )
+            .await
+            .unwrap();
+            on_user_disable_artifact(cluster_id, HASH, &ctx)
+                .await
+                .unwrap();
+        }
+        added_ids(&state, cluster_id).await;
+
+        let mut files = vec![served.clone(), resource_pack_file()];
+        if still_shipped {
+            files.push(managed_file(true));
+        }
+        seed_bundle_with_pack(&state, manifest(files)).await;
+        apply_and_install(&state, cluster_id).await;
+
+        assert!(!linked(&state, cluster_id, &sha1).await, "{case}");
+        assert!(
+            !opted_in(&state, cluster_id, BUNDLE)
+                .await
+                .contains(&ContentType::Mod),
+            "the package list must agree with launch, {case}"
+        );
+        assert_eq!(
+            enabled_bundle_bytes(cluster_id, state.bundles.as_ref(), &ctx)
+                .await
+                .unwrap(),
+            0,
+            "{case}"
+        );
+
+        set_bundle_package_enabled(cluster_id, BUNDLE, GITHUB_MOD_ID, true, true, &ctx)
+            .await
+            .unwrap();
+        install_cluster_bundles(cluster_id, state.bundles.as_ref(), None, &ctx, None)
+            .await
+            .unwrap();
+        assert!(linked(&state, cluster_id, &sha1).await, "{case}");
+    }
+}
+
+#[tokio::test]
+async fn an_update_check_before_the_first_install_does_not_opt_out_of_mods() {
+    let body = vec![6u8; 4096];
+    let sha1 = polyio::sha1_bytes(&body);
+    let (url, _) = serve_jar(body, None).await;
+    let state = oneclient_core::dev::ephemeral_state().await.unwrap();
+    let ctx = state.services.content();
+    seed_bundle_with_pack(
+        &state,
+        manifest(vec![
+            managed_file(true),
+            github_mod_served(&url, &sha1, 4096),
+            resource_pack_file(),
+        ]),
+    )
+    .await;
+    let global = state.settings.read().global_game_settings.clone();
+    let cluster = state
+        .clusters
+        .create(
+            &global,
+            CreateClusterOptions::new("Fresh Cluster", MC_VERSION, GameLoader::Fabric),
+        )
+        .await
+        .unwrap();
+    oneclient_core::set_bundle_package_overrides(
+        cluster.id,
+        &[
+            (PROJECT_ID, OverrideType::Removed),
+            ("looks", OverrideType::Enabled),
+        ]
+        .map(|(id, choice)| (BUNDLE.to_string(), id.to_string(), choice)),
+        &ctx,
+    )
+    .await
+    .unwrap();
+
+    added_ids(&state, cluster.id).await;
+    track_bundle_copy(&state, cluster.id, &resource_pack_file()).await;
+    added_ids(&state, cluster.id).await;
+    install_cluster_bundles(cluster.id, state.bundles.as_ref(), None, &ctx, None)
+        .await
+        .unwrap();
+
+    assert!(linked(&state, cluster.id, &sha1).await);
 }
 
 #[tokio::test]

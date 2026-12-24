@@ -270,9 +270,10 @@ impl Actions {
 
         // No launch may take a destination's folder while the check runs
         self.set_importing(true);
-        CHECKING.fetch_add(1, Ordering::AcqRel);
+        let upcoming = UpcomingImport::new();
         let actions = self.clone();
         spawn_global(async move {
+            let _upcoming = upcoming;
             let mut held = HeldForCheck {
                 actions: actions.clone(),
                 jobs: Some(jobs),
@@ -751,12 +752,28 @@ fn unpublished_view(
     (instance.key(), view)
 }
 
-/// Imports whose mods are being looked up before they start
-static CHECKING: AtomicUsize = AtomicUsize::new(0);
+/// Copies and imports on their way that `import_running` doesn't know of
+static UPCOMING: AtomicUsize = AtomicUsize::new(0);
+
+/// Keeps the launcher from quitting under an import that has yet to start
+pub(super) struct UpcomingImport;
+
+impl UpcomingImport {
+    pub(super) fn new() -> Self {
+        UPCOMING.fetch_add(1, Ordering::AcqRel);
+        Self
+    }
+}
+
+impl Drop for UpcomingImport {
+    fn drop(&mut self) {
+        UPCOMING.fetch_sub(1, Ordering::AcqRel);
+    }
+}
 
 /// Whether an import still has work to do without the player
 pub fn imports_unfinished() -> bool {
-    import_running() || CHECKING.load(Ordering::Acquire) > 0
+    import_running() || UPCOMING.load(Ordering::Acquire) > 0
 }
 
 /// Whether imports wait for the player to say what to do about their mods
@@ -771,7 +788,6 @@ struct HeldForCheck {
 
 impl Drop for HeldForCheck {
     fn drop(&mut self) {
-        CHECKING.fetch_sub(1, Ordering::AcqRel);
         let Some(jobs) = self.jobs.take() else {
             return;
         };

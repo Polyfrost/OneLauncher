@@ -594,7 +594,10 @@ impl Actions {
     ) {
         let folder_name = folder_name.into();
         let actions = self.clone();
+        let upcoming = external_import::UpcomingImport::new();
         spawn_global(async move {
+            // Until the imports after it have started
+            let _upcoming = upcoming;
             let Ok(state) = launcher::state() else { return };
             // A game started now would keep the imports after this one out
             if !then.is_empty() {

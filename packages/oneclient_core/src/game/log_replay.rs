@@ -2,6 +2,8 @@
 //! offset Absolute timestamps must be rebuilt by anchoring at the session
 //! start and walking forward
 
+use std::io::BufRead;
+
 use chrono::{DateTime, Local, LocalResult, NaiveDate, NaiveDateTime, NaiveTime, TimeZone, Utc};
 
 use super::session::{ServerJoin, parse_server_join};
@@ -108,14 +110,22 @@ pub(crate) struct LogReplay {
     pub servers: Vec<ServerSpan>,
 }
 
-pub(crate) fn replay(content: &str, started_at: DateTime<Utc>) -> LogReplay {
+pub(crate) fn replay(mut reader: impl BufRead, started_at: DateTime<Utc>) -> LogReplay {
     let mut clock = LogClock::new(started_at);
     let mut out = LogReplay::default();
     // Timestamps appear only on the first line of a multi-line entry so carry
     // the last one forward
     let mut now = started_at;
+    let mut raw = Vec::new();
 
-    for line in content.lines() {
+    loop {
+        raw.clear();
+        if !matches!(reader.read_until(b'\n', &mut raw), Ok(read) if read > 0) {
+            break;
+        }
+        let text = String::from_utf8_lossy(&raw);
+        let line = text.trim_end_matches(['\n', '\r']);
+
         if let Some(time) = parse_log_time(line) {
             now = clock.absolute(time);
             out.last_activity = Some(now);
@@ -234,7 +244,7 @@ mod tests {
 [12:30:00] [Render thread/INFO]: Connecting to mc.hypixel.net, 25565
 [12:45:00] [Client thread/INFO]: Stopping!
 ";
-        let out = replay(log, anchor());
+        let out = replay(log.as_bytes(), anchor());
         assert_eq!(out.servers.len(), 1);
         let span = &out.servers[0];
         assert_eq!(span.host, "mc.hypixel.net");
@@ -251,7 +261,7 @@ mod tests {
 [12:30:00] [Render thread/INFO]: Connecting to a.example.com, 25565
 [12:40:00] [Render thread/INFO]: Connecting to b.example.com, 25566
 ";
-        let out = replay(log, anchor());
+        let out = replay(log.as_bytes(), anchor());
         assert_eq!(out.servers.len(), 2);
         assert_eq!(out.servers[0].disconnected_at, Some(local_at(12, 40, 0)));
         assert_eq!(out.servers[1].disconnected_at, None);
@@ -260,7 +270,7 @@ mod tests {
     #[test]
     fn span_left_open_when_log_just_stops() {
         let log = "[12:30:00] [Render thread/INFO]: Connecting to a.example.com, 25565\n";
-        let out = replay(log, anchor());
+        let out = replay(log.as_bytes(), anchor());
         assert_eq!(out.servers[0].disconnected_at, None);
         assert_eq!(out.stopped_at, None);
         assert_eq!(out.last_activity, Some(local_at(12, 30, 0)));
@@ -273,16 +283,27 @@ mod tests {
 [12:31:00] [Render thread/ERROR]: Encountered an unexpected exception
 \tat net.minecraft.Foo.bar(Foo.java:12)
 ";
-        let out = replay(log, anchor());
+        let out = replay(log.as_bytes(), anchor());
         assert_eq!(out.stopped_at, None);
         assert_eq!(out.last_activity, Some(local_at(12, 31, 0)));
     }
 
     #[test]
     fn empty_log_yields_nothing() {
-        let out = replay("", anchor());
+        let out = replay(&b""[..], anchor());
         assert!(out.servers.is_empty());
         assert!(out.last_activity.is_none());
         assert!(out.stopped_at.is_none());
+    }
+
+    #[test]
+    fn reads_crlf_and_invalid_utf8_lines() {
+        let log = b"[12:30:00] [Render thread/INFO]: Connecting to a.example.com, 25565\r\n\
+[12:31:00] [Render thread/INFO]: bad \xff byte\r\n\
+[12:45:00] [Client thread/INFO]: Stopping!\r\n";
+        let out = replay(&log[..], anchor());
+        assert_eq!(out.servers[0].port, Some(25565));
+        assert_eq!(out.servers[0].disconnected_at, Some(local_at(12, 45, 0)));
+        assert_eq!(out.stopped_at, Some(local_at(12, 45, 0)));
     }
 }

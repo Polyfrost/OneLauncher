@@ -176,13 +176,94 @@ pub async fn check_bundle_updates(
             ..Default::default()
         });
     }
-    let overrides = bundle_dao::list_overrides(&ctx.db, cluster_id).await?;
     let loader = GameLoader::from_repr(cluster.mc_loader as u8).unwrap_or(GameLoader::Fabric);
     let archives = bundles
         .archives_for(ctx, &cluster.mc_version, loader)
         .await?;
+    follow_version_move(cluster_id, &archives, ctx).await?;
+    let overrides = bundle_dao::list_overrides(&ctx.db, cluster_id).await?;
     let outdated = outdated_user_copies(cluster_id, &archives, &archives, false, ctx).await?;
     check_bundle_updates_inner(cluster_id, &archives, ctx, &overrides, &outdated).await
+}
+
+#[tracing::instrument(level = "debug", skip(archives, ctx))]
+async fn follow_version_move(
+    cluster_id: i64,
+    archives: &[BundleArchive],
+    ctx: &ContentCtx,
+) -> ContentResult<()> {
+    if archives.is_empty() {
+        return Ok(());
+    }
+    let old: HashMap<String, Option<String>> =
+        bundle_catalog_dao::list_moved_from(&ctx.db, cluster_id, ContentType::Mod as i64)
+            .await?
+            .into_iter()
+            .collect();
+    if old.is_empty() {
+        return Ok(());
+    }
+
+    let same_category = |archive: &BundleArchive, name: &str| {
+        old.get(name).and_then(Option::as_deref).is_some_and(|old| {
+            old.trim()
+                .eq_ignore_ascii_case(archive.manifest.category.trim())
+        })
+    };
+    let accepted = accepted_bundles(cluster_id, ctx).await?;
+    let successor = |name: &str, package_id: &str| {
+        archives
+            .iter()
+            .filter(|archive| {
+                let mut files = archive.manifest.files.iter();
+                files.any(|file| file.kind.package_id() == package_id)
+            })
+            .max_by_key(|archive| {
+                (
+                    same_category(archive, name),
+                    takes_bundle(archive, &accepted),
+                )
+            })
+            .map(|archive| archive.manifest.name.clone())
+    };
+
+    let mut overrides = bundle_dao::list_overrides(&ctx.db, cluster_id).await?;
+    overrides
+        .sort_by_key(|row| OverrideType::parse(&row.override_type) == Some(OverrideType::Enabled));
+    let tracked = bundle_dao::list_bundle_tracked(&ctx.db, cluster_id).await?;
+    let packages: Vec<(String, String, String)> = overrides
+        .into_iter()
+        .map(|row| (row.bundle_name, row.package_id))
+        .chain(
+            tracked
+                .into_iter()
+                .filter_map(|row| Some((row.bundle_name?, row.package_id?))),
+        )
+        .filter(|(name, _)| old.contains_key(name))
+        .filter_map(|(name, package_id)| {
+            let to = successor(&name, &package_id)?;
+            Some((name, package_id, to))
+        })
+        .collect();
+    let renamed: Vec<(String, String)> = old
+        .keys()
+        .filter_map(|name| {
+            let to = archives
+                .iter()
+                .find(|archive| same_category(archive, name))?;
+            Some((name.clone(), to.manifest.name.clone()))
+        })
+        .collect();
+
+    bundle_dao::move_to_bundles(&ctx.db, cluster_id, &renamed, &packages).await?;
+    if !packages.is_empty() {
+        tracing::info!(
+            cluster_id,
+            packages = packages.len(),
+            "moved bundle choices to the bundles of the new game version"
+        );
+    }
+    Ok(())
 }
 
 /// Local only nothing tracked and nothing opted into is a cluster no bundle can
@@ -250,6 +331,16 @@ async fn check_bundle_updates_inner(
         .into_iter()
         .filter(|name| unavailable_tracked.contains(name))
         .collect()
+    };
+
+    let moved_from: HashSet<String> = if unavailable_tracked.is_empty() || archives.is_empty() {
+        HashSet::new()
+    } else {
+        bundle_catalog_dao::list_moved_from(&ctx.db, cluster_id, ContentType::Mod as i64)
+            .await?
+            .into_iter()
+            .map(|(name, _)| name)
+            .collect()
     };
 
     let overrides_map: HashMap<(String, String), OverrideType> = overrides
@@ -427,8 +518,23 @@ async fn check_bundle_updates_inner(
                 });
             }
         } else {
-            if unavailable_tracked.contains(bundle_name) && !delisted_bundles.contains(bundle_name)
+            let left_behind = moved_from.contains(bundle_name)
+                && all_linked_by_hash
+                    .get(&bundle_pkg.hash)
+                    .is_some_and(|info| info.content_type == ContentType::Mod)
+                && !shipped_keys_by_bundle
+                    .values()
+                    .any(|keys| keys.contains(&installed_key));
+            if unavailable_tracked.contains(bundle_name)
+                && !delisted_bundles.contains(bundle_name)
+                && !left_behind
             {
+                tracing::debug!(
+                    cluster_id,
+                    bundle = %bundle_name,
+                    package_id = %pkg_id,
+                    "keeping a file whose bundle is not in the catalog"
+                );
                 continue;
             }
 
@@ -711,6 +817,7 @@ pub async fn apply_bundle_updates_with(
     let archives = &bundles
         .archives_for(ctx, &cluster.mc_version, loader)
         .await?;
+    follow_version_move(cluster_id, archives, ctx).await?;
     // Must run first
     // the check below never consults `enabled` so unrecorded disables would
     // read as healthy and be left untouched

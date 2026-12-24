@@ -86,6 +86,36 @@ pub async fn list_delisted_names_for_version_loader(
     .await
 }
 
+pub async fn list_moved_from(
+    pool: &SqlitePool,
+    cluster_id: i64,
+    mod_type: i64,
+) -> Result<Vec<(String, Option<String>)>, sqlx::Error> {
+    sqlx::query_as(
+        "WITH elsewhere AS ( \
+             SELECT b.name, b.category, b.mc_version, b.mc_loader \
+             FROM bundles b JOIN clusters c ON c.id = ?1 \
+             WHERE b.name IS NOT NULL AND NOT EXISTS ( \
+                 SELECT 1 FROM bundles here \
+                 WHERE here.name = b.name AND here.mc_version = c.mc_version \
+                 AND here.mc_loader = c.mc_loader \
+             ) \
+         ) \
+         SELECT name, MAX(category) FROM elsewhere \
+         WHERE (mc_version, mc_loader) IN ( \
+             SELECT old.mc_version, old.mc_loader \
+             FROM elsewhere old \
+             JOIN cluster_artifacts ca ON ca.bundle_name = old.name AND ca.cluster_id = ?1 \
+             JOIN artifacts a ON a.hash = ca.hash AND a.content_type = ?2 \
+         ) \
+         GROUP BY name",
+    )
+    .bind(cluster_id)
+    .bind(mod_type)
+    .fetch_all(pool)
+    .await
+}
+
 pub async fn list_visible_for_version_loader(
     pool: &SqlitePool,
     mc_version: &str,

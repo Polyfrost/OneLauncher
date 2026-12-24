@@ -375,6 +375,51 @@ pub async fn predates_bundle_choices(
     .await
 }
 
+pub async fn move_to_bundles(
+    pool: &SqlitePool,
+    cluster_id: i64,
+    bundles: &[(String, String)],
+    packages: &[(String, String, String)],
+) -> Result<(), sqlx::Error> {
+    let mut tx = pool.begin().await?;
+    for (from, to) in bundles {
+        for statement in [
+            "UPDATE OR IGNORE cluster_bundle_choices SET bundle_name = ?3 \
+             WHERE cluster_id = ?1 AND bundle_name = ?2",
+            "DELETE FROM cluster_bundle_choices WHERE cluster_id = ?1 AND bundle_name = ?2",
+            "UPDATE OR IGNORE cluster_bundle_type_opt_outs SET bundle_name = ?3 \
+             WHERE cluster_id = ?1 AND bundle_name = ?2",
+            "DELETE FROM cluster_bundle_type_opt_outs WHERE cluster_id = ?1 AND bundle_name = ?2",
+        ] {
+            sqlx::query(statement)
+                .bind(cluster_id)
+                .bind(from)
+                .bind(to)
+                .execute(&mut *tx)
+                .await?;
+        }
+    }
+    for (from, package_id, to) in packages {
+        for statement in [
+            "UPDATE OR IGNORE cluster_bundle_overrides SET bundle_name = ?4 \
+             WHERE cluster_id = ?1 AND bundle_name = ?2 AND package_id = ?3",
+            "DELETE FROM cluster_bundle_overrides \
+             WHERE cluster_id = ?1 AND bundle_name = ?2 AND package_id = ?3",
+            "UPDATE cluster_artifacts SET bundle_name = ?4 \
+             WHERE cluster_id = ?1 AND bundle_name = ?2 AND package_id = ?3",
+        ] {
+            sqlx::query(statement)
+                .bind(cluster_id)
+                .bind(from)
+                .bind(package_id)
+                .bind(to)
+                .execute(&mut *tx)
+                .await?;
+        }
+    }
+    tx.commit().await
+}
+
 pub async fn copy_bundle_choices(
     pool: &SqlitePool,
     source_cluster_id: i64,

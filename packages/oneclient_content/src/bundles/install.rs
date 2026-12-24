@@ -15,7 +15,7 @@ use crate::bundles::manager::BundlesManager;
 use crate::bundles::overrides;
 use crate::bundles::types::{BundleArchive, BundleFile, BundleFileKind, BundleManifest};
 use crate::bundles::updates::{
-    FIRST_BUNDLE_INSTALL_BUDGET, lookup_bundle_versions, prefetch_until,
+    FIRST_BUNDLE_INSTALL_BUDGET, follow_version_move, lookup_bundle_versions, prefetch_until,
 };
 use crate::ctx::ContentCtx;
 use crate::error::ContentError;
@@ -142,15 +142,17 @@ pub async fn pending_bundle_choices(
         return Ok(Vec::new());
     };
     let loader = GameLoader::from_repr(cluster.mc_loader as u8).unwrap_or(GameLoader::Fabric);
+    let archives = bundles
+        .archives_for(ctx, &cluster.mc_version, loader)
+        .await?;
+    follow_version_move(&cluster, &archives, ctx).await?;
     let decided: std::collections::HashSet<String> =
         bundle_dao::list_bundle_choices(&ctx.db, cluster_id)
             .await?
             .into_iter()
             .map(|(name, _)| name)
             .collect();
-    Ok(bundles
-        .archives_for(ctx, &cluster.mc_version, loader)
-        .await?
+    Ok(archives
         .into_iter()
         .filter(|archive| {
             !archive.manifest.enabled
@@ -882,7 +884,7 @@ pub(crate) fn external_ids_by_sha1(
         .collect()
 }
 
-async fn adopt_external_ids(
+pub(crate) async fn adopt_external_ids(
     cluster_id: i64,
     archives: &[BundleArchive],
     ctx: &ContentCtx,

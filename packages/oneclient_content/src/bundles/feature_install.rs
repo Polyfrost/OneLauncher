@@ -178,6 +178,18 @@ pub(super) async fn install(
         ready.push((archive, taken, downloads));
     }
     if !missing.is_empty() {
+        // Nothing is linked, so the bundles that did arrive are left out too
+        for (archive, _, downloads) in &ready {
+            let name = archive.display_name();
+            if downloads.is_empty() || missing.names().any(|other| *other == name) {
+                continue;
+            }
+            if missing.late.is_empty() {
+                missing.failed.push(name);
+            } else {
+                missing.late.push(name);
+            }
+        }
         return Ok((Vec::new(), missing));
     }
 

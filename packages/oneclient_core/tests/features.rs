@@ -56,7 +56,7 @@ async fn named_bundle(state: &LauncherState, name: &str, files: Vec<BundleFile>)
         BundleManifest {
             name: name.into(),
             version_id: "1".into(),
-            category: "test".into(),
+            category: name.into(),
             mc_version: VERSION.into(),
             loader: GameLoader::Fabric,
             loader_version: "0.16.0".into(),
@@ -383,16 +383,20 @@ async fn a_failed_download_links_none_of_the_new_files() {
         file.name = "library.jar".into();
         file.sha1 = polyio::sha1_bytes(b"never served");
     }
-    bundle(&state, vec![ready.clone(), missing]).await;
+    bundle(&state, vec![missing]).await;
+    named_bundle(&state, "Arrived", vec![ready.clone()]).await;
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
-    let _ = oneclient_content::bundles::install_cluster_bundles(
+    let missing = oneclient_content::bundles::install_cluster_bundles(
         cluster.id,
         &state.bundles,
         None,
         &state.services.content(),
         Some(deadline),
     )
-    .await;
+    .await
+    .unwrap();
+    // The one that arrived is left out too, so it is named as well
+    assert_eq!(missing.names().count(), 2, "{missing:?}");
     assert!(
         artifact::get_cluster_artifact(&state.services.db, cluster.id, hash(&ready))
             .await
@@ -889,6 +893,9 @@ async fn a_mod_set_aside_for_the_players_copy_comes_back_after_a_version_change(
     features::enable(&state, cluster.id, BundleSelection::Defaults)
         .await
         .unwrap();
+    cluster_feature::record_bundle(db, cluster.id, "Old version")
+        .await
+        .unwrap();
     for package in ["shipped-again", "gone"] {
         cluster_feature::displace_package(db, cluster.id, "Old version", package)
             .await
@@ -898,12 +905,15 @@ async fn a_mod_set_aside_for_the_players_copy_comes_back_after_a_version_change(
     cluster_bundle::move_to_bundles(
         db,
         cluster.id,
-        &[("Old version".into(), "shipped-again".into(), BUNDLE.into())],
-        &HashMap::from([("Old version".into(), BUNDLE.into())]),
+        &[("Old version".into(), "shipped-again".into(), "New version".into())],
+        &HashMap::from([("Old version".into(), "New version".into())]),
         ContentType::Mod as i64,
     )
     .await
     .unwrap();
+    // Switching off only takes out mods of the bundles recorded here
+    let owners = cluster_feature::bundle_names(db, cluster.id).await.unwrap();
+    assert!(owners.iter().any(|name| name == "New version"), "{owners:?}");
     features::disable(&state, cluster.id).await.unwrap();
 
     let left = cluster_bundle::list_overrides(db, cluster.id)

@@ -177,13 +177,13 @@ pub async fn release_bundle_overrides(
             continue;
         }
         let dest = root.join(polyio::sanitize_path(&rel));
-        let untouched = match (compose_merged(root, &rel).await, current_sha1(&dest).await) {
+        let whole = compose_merged(root, &rel, None).await;
+        let untouched = match (whole, current_sha1(&dest).await) {
             (Some(bytes), Some(hash)) => sha1_bytes(&bytes) == hash,
             _ => false,
         };
-        polyio::remove_file(&part).await?;
         if untouched {
-            match compose_merged(root, &rel).await {
+            match compose_merged(root, &rel, Some(&part)).await {
                 Some(bytes) => polyio::write_atomic(&dest, bytes).await?,
                 None => polyio::remove_file(&dest).await?,
             }
@@ -191,6 +191,8 @@ pub async fn release_bundle_overrides(
         } else if polyio::try_exists(&dest).await? {
             report.kept_edited.push(rel);
         }
+        // Last, so trying again after a failed write still finds it
+        polyio::remove_file(&part).await?;
     }
     lock.save(root).await?;
     Ok(report)
@@ -616,13 +618,14 @@ fn merge_missing(target: &mut serde_json::Value, extra: &serde_json::Value) {
     }
 }
 
-async fn merge_parts(dir: &Path) -> Vec<Vec<u8>> {
+async fn merge_parts(dir: &Path, except: Option<&Path>) -> Vec<Vec<u8>> {
     let mut paths = Vec::new();
     if let Ok(mut entries) = polyio::read_dir(dir.join(MERGED_PARTS)).await {
         while let Ok(Some(entry)) = entries.next_entry().await {
             paths.push(entry.path());
         }
     }
+    paths.retain(|path| Some(path.as_path()) != except);
     paths.sort();
 
     let mut parts = Vec::new();
@@ -634,10 +637,10 @@ async fn merge_parts(dir: &Path) -> Vec<Vec<u8>> {
     parts
 }
 
-async fn compose_merged(root: &Path, rel: &str) -> Option<Vec<u8>> {
+async fn compose_merged(root: &Path, rel: &str, except: Option<&Path>) -> Option<Vec<u8>> {
     let dir = merged_dir(root, rel);
     let base = polyio::read(dir.join(MERGED_BASE)).await.ok();
-    let parts = merge_parts(&dir).await;
+    let parts = merge_parts(&dir, except).await;
     compose_bytes(rel, base, parts)
 }
 
@@ -736,7 +739,7 @@ fn version_first_json(value: &serde_json::Value) -> Option<Vec<u8>> {
 
 async fn apply_merged(root: &Path, rel: &str) -> bool {
     let dest = root.join(polyio::sanitize_path(rel));
-    match compose_merged(root, rel).await {
+    match compose_merged(root, rel, None).await {
         Some(bytes) => write_override(&dest, &bytes, rel).await,
         None => {
             if polyio::try_exists(&dest).await.unwrap_or(false) {
@@ -856,7 +859,7 @@ async fn add_merge_part(root: &Path, rel: &str, bundle_name: &str, bytes: &[u8])
     let dir = merged_dir(root, rel);
     let base = dir.join(MERGED_BASE);
     let dest = root.join(polyio::sanitize_path(rel));
-    if !polyio::try_exists(&base).await.unwrap_or(false) && merge_parts(&dir).await.is_empty() {
+    if !polyio::try_exists(&base).await.unwrap_or(false) && merge_parts(&dir, None).await.is_empty() {
         remember_merge_target(&dir, rel).await;
         // The merge is written over this file, so without a copy of it the
         // player's own settings would be gone

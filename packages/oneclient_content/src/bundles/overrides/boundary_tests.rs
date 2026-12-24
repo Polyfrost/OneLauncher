@@ -119,3 +119,23 @@ async fn unreadable_existing_override_is_a_conflict() {
     drop(guard);
     assert_eq!(std::fs::read(dest).unwrap(), b"saved");
 }
+
+#[cfg(windows)]
+#[tokio::test]
+async fn a_release_that_could_not_write_a_merged_file_can_be_tried_again() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let tmp = polyio::tempdir().await.unwrap();
+    let root = tmp.dir_path();
+    let dest = root.join(MERGED);
+    polyio::write_atomic(&dest, br#"{"user":true}"#).await.unwrap();
+    install(root, MERGED).await.unwrap();
+    let guard = std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(1)
+        .open(&dest)
+        .unwrap();
+    assert!(release_bundle_overrides(root, "features").await.is_err());
+    drop(guard);
+    release_bundle_overrides(root, "features").await.unwrap();
+    assert_eq!(std::fs::read(&dest).unwrap(), br#"{"user":true}"#);
+}

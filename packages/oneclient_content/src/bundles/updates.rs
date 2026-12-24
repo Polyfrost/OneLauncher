@@ -22,11 +22,12 @@ use futures_util::future::{BoxFuture, Shared};
 use futures_util::{FutureExt, StreamExt};
 
 use crate::bundles::install::{
-    BUNDLE_INSTALL_CONCURRENCY, accepted_bundles, adopt_external_ids, bundle_cluster,
-    decline_unasked_skyblock, detach_artifact, disable_was_deliberate, external_ids_by_sha1,
-    find_override, find_user_suppression, heal_bundle_activity, heal_restores, hidden_flags,
-    install_package_from_bundle, outdated_user_copies, overrides_outside_declined,
-    prefetch_bundle_file, remove_artifact_from_cluster, set_artifact_enabled_to, takes_bundle,
+    BUNDLE_INSTALL_CONCURRENCY, BundleVersions, accepted_bundles, adopt_external_ids,
+    bundle_cluster, cached_bundle_version, decline_unasked_skyblock, detach_artifact,
+    disable_was_deliberate, external_ids_by_sha1, find_override, find_user_suppression,
+    heal_bundle_activity, heal_restores, hidden_flags, install_package_from_bundle,
+    outdated_user_copies, overrides_outside_declined, prefetch_bundle_file,
+    remove_artifact_from_cluster, resolve_bundle_versions, set_artifact_enabled_to, takes_bundle,
 };
 use crate::bundles::manager::BundlesManager;
 use crate::bundles::overrides;
@@ -45,6 +46,7 @@ use oneclient_common::domain::{ContentType, GameLoader, ProviderId};
 static CLUSTER_UPDATE_LOCKS: OnceLock<Mutex<HashMap<i64, Arc<AsyncMutex<()>>>>> = OnceLock::new();
 
 type SharedPrefetch = Shared<BoxFuture<'static, Result<(), String>>>;
+pub(crate) type SharedVersions = Shared<BoxFuture<'static, Arc<BundleVersions>>>;
 
 pub struct Prefetches {
     running: Mutex<HashMap<String, (SharedPrefetch, GroupedProgressChild)>>,
@@ -80,8 +82,27 @@ fn prefetch_key(file: &BundleFile) -> String {
     )
 }
 
+pub(crate) fn lookup_bundle_versions(files: &[BundleFile], ctx: &ContentCtx) -> SharedVersions {
+    let files: Vec<BundleFile> = files
+        .iter()
+        .filter(|file| matches!(file.kind, BundleFileKind::Managed { .. }))
+        .cloned()
+        .collect();
+    let ctx = ctx.clone();
+    let task = tokio::spawn(async move { resolve_bundle_versions(&files, &ctx).await });
+    async move {
+        Arc::new(task.await.unwrap_or_else(|err| {
+            tracing::warn!(error = %err, "bundle version lookup did not finish");
+            BundleVersions::new()
+        }))
+    }
+    .boxed()
+    .shared()
+}
+
 fn shared_prefetch(
     file: &BundleFile,
+    versions: Option<&SharedVersions>,
     meta: Option<&DownloadMeta>,
     child: Option<&GroupedProgressChild>,
     ctx: &ContentCtx,
@@ -105,19 +126,31 @@ fn shared_prefetch(
     }
     let task = tokio::spawn({
         let file = file.clone();
+        let versions = versions.cloned();
         let meta = meta.cloned();
         let source = source.clone();
         let ctx = ctx.clone();
         let key = key.clone();
         async move {
-            let _permit = ctx.prefetches.permits.acquire().await;
-            let fetched = prefetch_bundle_file(&file, meta.as_ref(), Some(&source), &ctx).await;
+            let fetched = async {
+                let cached = cached_bundle_version(&file, &ctx).await.is_some();
+                let batch = match (versions, &file.kind) {
+                    (Some(versions), BundleFileKind::Managed { .. }) if !cached => {
+                        Some(versions.await)
+                    }
+                    _ => None,
+                };
+                let _permit = ctx.prefetches.permits.acquire().await;
+                prefetch_bundle_file(&file, batch.as_deref(), meta.as_ref(), Some(&source), &ctx)
+                    .await
+            }
+            .await;
             ctx.prefetches
                 .running
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
                 .remove(&key);
-            fetched.map_err(|err| format!("{err:#}"))
+            fetched
         }
     });
     let task = async move { task.await.map_err(|err| err.to_string())? }
@@ -129,6 +162,7 @@ fn shared_prefetch(
 
 pub(crate) async fn prefetch_until(
     file: &BundleFile,
+    versions: Option<&SharedVersions>,
     meta: Option<&DownloadMeta>,
     child: Option<&GroupedProgressChild>,
     deadline: Option<Instant>,
@@ -140,7 +174,7 @@ pub(crate) async fn prefetch_until(
         }
         None
     };
-    let task = shared_prefetch(file, meta, child, ctx);
+    let task = shared_prefetch(file, versions, meta, child, ctx);
     if past(deadline) {
         return skip();
     }
@@ -750,10 +784,11 @@ pub async fn prefetch_bundle_updates(
         "downloading bundle updates ahead of the next launch"
     );
     let meta = &bundles.download_meta(&cluster).await;
+    let versions = &lookup_bundle_versions(&files, ctx);
     futures_util::stream::iter(files)
         .for_each_concurrent(None, |file| async move {
             let _slot = ctx.prefetches.background.acquire().await;
-            if let Err(err) = shared_prefetch(&file, Some(meta), None, ctx).await {
+            if let Err(err) = shared_prefetch(&file, Some(versions), Some(meta), None, ctx).await {
                 tracing::debug!(
                     cluster_id,
                     package_id = %file.kind.package_id(),
@@ -852,6 +887,7 @@ pub async fn apply_bundle_updates_with(
     // one, so a large file that starts late becomes a tail the small ones have
     // already finished in front of. Started first, it overlaps them instead.
     to_fetch.sort_by_key(|file| std::cmp::Reverse(file.size));
+    let versions = &lookup_bundle_versions(&to_fetch, ctx);
     let fetched = futures_util::stream::iter(to_fetch.into_iter().map(|file| async move {
         let child = session.map(|s| {
             let c = s.child(
@@ -862,7 +898,15 @@ pub async fn apply_bundle_updates_with(
             c.set_phase(oneclient_events::TaskPhase::Downloading);
             c
         });
-        let Some(fetched) = prefetch_until(&file, Some(meta), child.as_ref(), deadline, ctx).await
+        let Some(fetched) = prefetch_until(
+            &file,
+            Some(versions),
+            Some(meta),
+            child.as_ref(),
+            deadline,
+            ctx,
+        )
+        .await
         else {
             return (file, None);
         };
@@ -1896,9 +1940,10 @@ mod tests {
     use tokio::sync::mpsc::UnboundedReceiver;
 
     use super::*;
+    use crate::bundles::install::batch_key;
     use crate::bundles::types::BundleFileType;
     use crate::packages::provider::PackageProviderRegistry;
-    use crate::packages::types::ExternalFile;
+    use crate::packages::types::{ExternalFile, VersionDetail, VersionFile};
 
     async fn test_ctx(dir: &Path) -> (ContentCtx, EventBus, UnboundedReceiver<Event>) {
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
@@ -1943,7 +1988,7 @@ mod tests {
         let child = session.child("unreachable.jar", 1, TaskCategory::Packages);
 
         assert!(
-            shared_prefetch(&file, None, Some(&child), &ctx)
+            shared_prefetch(&file, None, None, Some(&child), &ctx)
                 .await
                 .is_err()
         );
@@ -1962,15 +2007,104 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_external_file_does_not_wait_for_the_version_lookup() {
+        let dir = polyio::tempdir().await.unwrap();
+        let (ctx, _events, _rx) = test_ctx(dir.dir_path()).await;
+        let never: SharedVersions = futures_util::future::pending().boxed().shared();
+
+        let fetched = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            shared_prefetch(&unreachable_file(), Some(&never), None, None, &ctx),
+        )
+        .await;
+
+        assert!(fetched.expect("waited for the lookup").is_err());
+    }
+
+    #[tokio::test]
+    async fn a_managed_file_downloads_with_the_version_from_the_batch() {
+        let dir = polyio::tempdir().await.unwrap();
+        let (ctx, _events, _rx) = test_ctx(dir.dir_path()).await;
+        let sha1 = polyio::sha1_bytes(b"jar");
+        let jar = dir.dir_path().join("mod.jar");
+        tokio::fs::write(&jar, b"jar").await.unwrap();
+        artifact_dao::insert_artifact(
+            &ctx.db,
+            &sha1,
+            ContentType::Mod as i64,
+            &jar.to_string_lossy(),
+            "mod.jar",
+            Some(3),
+        )
+        .await
+        .unwrap();
+        let version = VersionDetail {
+            version_id: "aaa".to_string(),
+            project_id: "project".to_string(),
+            name: String::new(),
+            version_number: String::new(),
+            changelog: None,
+            game_versions: Vec::new(),
+            loaders: Vec::new(),
+            published: chrono::Utc::now(),
+            downloads: 0,
+            files: vec![VersionFile {
+                sha1: sha1.clone(),
+                url: String::new(),
+                file_name: "mod.jar".to_string(),
+                primary: true,
+                size: 3,
+                fingerprint: None,
+            }],
+            dependencies: Vec::new(),
+        };
+        let batch = Arc::new(BundleVersions::from([(
+            batch_key(ProviderId::Modrinth, "aaa"),
+            Ok(version),
+        )]));
+        let versions: SharedVersions = futures_util::future::ready(batch).boxed().shared();
+
+        let fetched =
+            shared_prefetch(&managed_file("aaa", &sha1), Some(&versions), None, None, &ctx).await;
+
+        assert_eq!(fetched, Ok(()));
+    }
+
+    #[tokio::test]
+    async fn waiting_for_the_version_lookup_takes_no_download_slot() {
+        let dir = polyio::tempdir().await.unwrap();
+        let (ctx, _events, _rx) = test_ctx(dir.dir_path()).await;
+        let (started, waiting) = tokio::sync::oneshot::channel();
+        let never: SharedVersions = async move {
+            let _ = started.send(());
+            std::future::pending().await
+        }
+        .boxed()
+        .shared();
+
+        let _task = shared_prefetch(&managed_file("aaa", "a"), Some(&never), None, None, &ctx);
+        waiting.await.unwrap();
+
+        assert_eq!(
+            ctx.prefetches.permits.available_permits(),
+            BUNDLE_INSTALL_CONCURRENCY
+        );
+    }
+
+    #[tokio::test]
     async fn a_failed_download_can_be_tried_again() {
         let dir = polyio::tempdir().await.unwrap();
         let (ctx, _events, _rx) = test_ctx(dir.dir_path()).await;
         let file = unreachable_file();
 
-        assert!(shared_prefetch(&file, None, None, &ctx).await.is_err());
+        assert!(
+            shared_prefetch(&file, None, None, None, &ctx)
+                .await
+                .is_err()
+        );
         assert!(ctx.prefetches.running.lock().unwrap().is_empty());
 
-        let retry = shared_prefetch(&file, None, None, &ctx);
+        let retry = shared_prefetch(&file, None, None, None, &ctx);
         assert_eq!(ctx.prefetches.running.lock().unwrap().len(), 1);
         assert!(retry.await.is_err());
     }
@@ -2025,7 +2159,7 @@ mod tests {
             unreachable_file(),
             external_revision,
         ] {
-            drop(shared_prefetch(&file, None, None, &ctx));
+            drop(shared_prefetch(&file, None, None, None, &ctx));
         }
 
         assert_eq!(ctx.prefetches.running.lock().unwrap().len(), 7);
@@ -2039,8 +2173,8 @@ mod tests {
         let session = GroupedProgressSession::start(&events, "test");
         let joiner = session.child("joiner", 10, TaskCategory::Packages);
 
-        let _started = shared_prefetch(&file, None, None, &ctx);
-        let _joined = shared_prefetch(&file, None, Some(&joiner), &ctx);
+        let _started = shared_prefetch(&file, None, None, None, &ctx);
+        let _joined = shared_prefetch(&file, None, None, Some(&joiner), &ctx);
         let source = ctx.prefetches.running.lock().unwrap()[&prefetch_key(&file)]
             .1
             .clone();

@@ -1675,6 +1675,23 @@ async fn copy_tree_except(
 }
 
 /// Whether a running game holds the world's lock, where the system tells
+#[cfg(target_os = "linux")]
+fn world_is_open(world: &Path) -> bool {
+    use std::os::fd::AsRawFd;
+
+    let Ok(lock) = std::fs::File::open(world.join("session.lock")) else {
+        return false;
+    };
+    // Java locks with fcntl, which `File::try_lock` (flock) doesn't see here
+    let mut held: libc::flock = unsafe { std::mem::zeroed() };
+    held.l_type = libc::F_WRLCK as _;
+    held.l_whence = libc::SEEK_SET as _;
+    let asked = unsafe { libc::fcntl(lock.as_raw_fd(), libc::F_GETLK, &mut held) };
+    asked == 0 && held.l_type != libc::F_UNLCK as libc::c_short
+}
+
+/// Whether a running game holds the world's lock, where the system tells
+#[cfg(not(target_os = "linux"))]
 fn world_is_open(world: &Path) -> bool {
     std::fs::File::open(world.join("session.lock"))
         .is_ok_and(|lock| matches!(lock.try_lock(), Err(std::fs::TryLockError::WouldBlock)))
@@ -2109,7 +2126,16 @@ async fn keep_packs_in_place(
         let same = polyio::sha1_file(&there)
             .await
             .is_ok_and(|hash| polyio::normalize_hash(&hash) == file.hash);
-        if !same && let Err(err) = keep_existing(&there).await {
+        if same {
+            continue;
+        }
+        // The packs folder can be a link into another launcher's, whose files stay as they are
+        let kept = if in_our_folders(game_dir, &there).await {
+            keep_existing(&there).await
+        } else {
+            Err(std::io::Error::other("The pack belongs to another folder").into())
+        };
+        if let Err(err) = kept {
             tracing::warn!(file = %there.display(), error = %err, "could not keep the pack already there");
             report
                 .files_skipped
@@ -2120,6 +2146,22 @@ async fn keep_packs_in_place(
     scanned
         .files
         .retain(|file| !left_out.contains(&file.import_path));
+}
+
+/// Whether `path` really is in the game folder, or in one OneClient shares between instances
+async fn in_our_folders(game_dir: &Path, path: &Path) -> bool {
+    let Ok(real) = resolved_output(path).await else {
+        return false;
+    };
+    for root in [Some(game_dir), oneclient_common::paths::data_dir().ok()]
+        .into_iter()
+        .flatten()
+    {
+        if resolved_output(root).await.is_ok_and(|root| real.starts_with(root)) {
+            return true;
+        }
+    }
+    false
 }
 
 #[cfg(test)]

@@ -489,6 +489,25 @@ async fn a_pack_already_in_place_is_kept_beside_an_imported_one_of_its_name() {
 }
 
 #[tokio::test]
+async fn a_pack_in_another_launchers_linked_folder_is_left_alone() {
+    let tmp = polyio::tempdir().await.unwrap();
+    let root = tmp.dir_path();
+    touch(root.join("profile/shaders/bsl.zip")).await;
+    touch(root.join("other/bsl.zip")).await;
+    let dest = root.join("dest");
+    std::fs::create_dir_all(&dest).unwrap();
+    polyio::symlink_dir(root.join("other"), dest.join("shaderpacks"))
+        .await
+        .unwrap();
+    let mut scanned = scan_instance(&layered_instance(root), PartSet::all()).await;
+    let mut report = ExternalImportReport::default();
+    keep_packs_in_place(&dest, &mut scanned, &mut report).await;
+    assert_eq!(report.files_skipped, ["bsl.zip"]);
+    assert!(scanned.files.iter().all(|file| !file.import_path.ends_with("bsl.zip")));
+    assert_eq!(std::fs::read_dir(root.join("other")).unwrap().count(), 1);
+}
+
+#[tokio::test]
 async fn layered_profiles_lay_their_own_files_over_the_shared_folder() {
     let tmp = polyio::tempdir().await.unwrap();
     let root = tmp.dir_path();
@@ -1180,6 +1199,17 @@ async fn a_world_open_in_the_game_is_left_out_and_named() {
         .write(true)
         .open(root.join("profile/saves/Open/session.lock"))
         .unwrap();
+    // On Linux, the kind of lock Java takes; its own process never sees a plain fcntl one
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::fd::AsRawFd;
+        let mut whole: libc::flock = unsafe { std::mem::zeroed() };
+        whole.l_type = libc::F_WRLCK as _;
+        whole.l_whence = libc::SEEK_SET as _;
+        let locked = unsafe { libc::fcntl(lock.as_raw_fd(), libc::F_OFD_SETLK, &whole) };
+        assert_eq!(locked, 0);
+    }
+    #[cfg(not(target_os = "linux"))]
     lock.lock().unwrap();
     let dest = root.join("dest");
     let mut skipped = Vec::new();

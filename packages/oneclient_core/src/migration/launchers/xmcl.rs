@@ -62,8 +62,13 @@ pub fn looks_like_root(root: &Path) -> bool {
     // Every instance can be kept elsewhere. The app folder's list only speaks
     // for the root XMCL uses, not for any folder the player points at
     own || lists_instance(root)
-        || configured_root().is_some_and(|used| super::same_folder(&used, root))
-            && app_dir().is_some_and(|app| lists_instance(&app))
+        || listing_dir_of_app(root).is_some_and(|app| lists_instance(&app))
+}
+
+/// The app folder, when `root` is the one XMCL uses
+fn listing_dir_of_app(root: &Path) -> Option<PathBuf> {
+    configured_root().filter(|used| super::same_folder(used, root))?;
+    app_dir()
 }
 
 /// Whether the `instances.json` in `dir` names an instance that is there
@@ -89,7 +94,10 @@ pub async fn detect_at(root: &Path) -> LauncherResult<Option<ExternalDetection>>
 
     // Newer builds keep the list in the app folder, older ones in the root
     let mut listing = Value::Null;
-    for dir in app_dir().into_iter().chain([root.to_path_buf()]) {
+    for dir in listing_dir_of_app(root)
+        .into_iter()
+        .chain([root.to_path_buf()])
+    {
         if let Some(json) = super::read_json_file(&dir.join("instances.json")).await {
             listing = json;
             break;

@@ -315,7 +315,7 @@ async fn detections(from: Option<PathBuf>) -> anyhow::Result<Vec<ExternalDetecti
             .await?
             .with_context(|| {
                 format!(
-                    "no Prism, MultiMC or Modrinth App install in {}",
+                    "no launcher OneClient can import from in {}",
                     root.display()
                 )
             })?;

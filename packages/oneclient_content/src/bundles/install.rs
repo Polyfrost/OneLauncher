@@ -3048,34 +3048,34 @@ mod tests {
 
     #[tokio::test]
     async fn a_download_looks_its_version_up_alone_when_the_batch_failed() {
-        let dir = polyio::tempdir().await.unwrap();
-        let sha1 = polyio::sha1_bytes(b"jar");
-        let jar = dir.dir_path().join("mod.jar");
-        tokio::fs::write(&jar, b"jar").await.unwrap();
-        let single = VersionDetail {
-            files: vec![crate::packages::types::VersionFile {
-                sha1: sha1.clone(),
-                url: String::new(),
-                file_name: "mod.jar".to_string(),
-                primary: true,
-                size: 3,
-                fingerprint: None,
-            }],
-            ..batch_version("aaa")
-        };
-        let (ctx, _) = batch_ctx_with(dir.dir_path(), Some(503), Some(single)).await;
-        artifact_dao::insert_artifact(
-            &ctx.db,
-            &sha1,
-            ContentType::Mod as i64,
-            &jar.to_string_lossy(),
-            "mod.jar",
-            Some(3),
-        )
-        .await
-        .unwrap();
-
         for version_id in ["aaa", "1.0.0"] {
+            let dir = polyio::tempdir().await.unwrap();
+            let sha1 = polyio::sha1_bytes(b"jar");
+            let jar = dir.dir_path().join("mod.jar");
+            tokio::fs::write(&jar, b"jar").await.unwrap();
+            let single = VersionDetail {
+                files: vec![crate::packages::types::VersionFile {
+                    sha1: sha1.clone(),
+                    url: String::new(),
+                    file_name: "mod.jar".to_string(),
+                    primary: true,
+                    size: 3,
+                    fingerprint: None,
+                }],
+                ..batch_version("aaa")
+            };
+            let (ctx, _) = batch_ctx_with(dir.dir_path(), Some(503), Some(single)).await;
+            artifact_dao::insert_artifact(
+                &ctx.db,
+                &sha1,
+                ContentType::Mod as i64,
+                &jar.to_string_lossy(),
+                "mod.jar",
+                Some(3),
+            )
+            .await
+            .unwrap();
+
             let file = managed(version_id, b"jar");
             let versions = resolve_bundle_versions(std::slice::from_ref(&file), &ctx).await;
             assert_eq!(versions.len(), 1);

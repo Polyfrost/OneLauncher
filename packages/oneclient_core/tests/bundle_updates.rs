@@ -2740,6 +2740,139 @@ async fn updates_for_the_last_played_instance_download_before_launch() {
     );
 }
 
+#[tokio::test]
+async fn cleanup_keeps_downloads_until_the_bundle_stops_shipping_them() {
+    let state = oneclient_core::dev::ephemeral_state().await.unwrap();
+    let body: Vec<u8> = (0..64 * 1024).map(|i| (i % 181) as u8).collect();
+    let sha1 = polyio::sha1_bytes(&body);
+    let (url, connections) = serve_jar(body, None).await;
+    let mut unreachable = newly_shipped_file();
+    unreachable.kind = github_mod_file().kind;
+    if let BundleFileKind::External { file, id, .. } = &mut unreachable.kind {
+        file.url = "unsupported://example.invalid/other-mod.jar".to_string();
+        *id = Some("other-mod".to_string());
+    }
+    let served = github_mod_served(&url, &sha1, 64 * 1024);
+    oneclient_core::dev::seed_bundle_archive(&state, manifest(vec![served, unreachable]))
+        .await
+        .unwrap();
+    clusters_numbered_from(&state, 19000).await;
+    let cluster_id = cluster_with_tracked_mod(&state).await;
+    let ctx = state.services.content();
+    let apply = || {
+        oneclient_content::bundles::apply_bundle_updates(
+            cluster_id,
+            state.bundles.as_ref(),
+            &ctx,
+            None,
+        )
+    };
+    let collect =
+        || oneclient_content::packages::store::collect_unused_artifacts(&state.bundles, &ctx);
+
+    assert!(apply().await.unwrap().stopped_early);
+    assert!(!linked(&state, cluster_id, &sha1).await);
+    let cached = age_cached_file(&state, &sha1).await;
+
+    collect().await.unwrap();
+    assert!(cached.exists(), "a pending update still needs the file");
+    assert!(apply().await.unwrap().stopped_early);
+    assert_eq!(
+        connections.load(Ordering::SeqCst),
+        1,
+        "the retry reuses the download"
+    );
+
+    oneclient_core::dev::seed_bundle_archive(&state, manifest(vec![managed_file(true)]))
+        .await
+        .unwrap();
+    assert_eq!(collect().await.unwrap().artifacts_removed, 1);
+    assert!(!cached.exists(), "no bundle ships the file any more");
+}
+
+#[tokio::test]
+async fn cleanup_keeps_downloads_for_a_retired_version() {
+    let state = oneclient_core::dev::ephemeral_state().await.unwrap();
+    let hash = cache_lithium(&state, "retired", "2026-12-01T00:00:00Z").await;
+    let cached = age_cached_file(&state, &hash).await;
+    oneclient_core::dev::seed_bundle_archive(
+        &state,
+        manifest(vec![lithium_file("retired", &hash)]),
+    )
+    .await
+    .unwrap();
+    sqlx::query("UPDATE bundles SET hidden = 1, synced_at = '2026-12-17T04:46:04+00:00'")
+        .execute(&state.services.db)
+        .await
+        .unwrap();
+    cluster_with_tracked_mod(&state).await;
+    let ctx = state.services.content();
+    let collect =
+        || oneclient_content::packages::store::collect_unused_artifacts(&state.bundles, &ctx);
+
+    assert_eq!(collect().await.unwrap().artifacts_removed, 0);
+    assert!(cached.exists(), "launch still installs the retired bundle");
+
+    oneclient_core::dev::seed_bundle_archive(
+        &state,
+        named_manifest(SHARED_BUNDLE, vec![managed_file(true)]),
+    )
+    .await
+    .unwrap();
+    assert_eq!(collect().await.unwrap().artifacts_removed, 1);
+    assert!(!cached.exists(), "a published bundle replaces retired ones");
+}
+
+#[tokio::test]
+async fn cleanup_skips_only_the_versions_whose_bundles_are_unreadable() {
+    let state = oneclient_core::dev::ephemeral_state().await.unwrap();
+    let db = &state.services.db;
+    let hash = cache_lithium(&state, "unreadable", "2026-12-01T00:00:00Z").await;
+    let other = cache_lithium(&state, "other", "2026-12-01T00:00:00Z").await;
+    let cached = age_cached_file(&state, &hash).await;
+    let cached_other = age_cached_file(&state, &other).await;
+    sqlx::query("UPDATE provider_releases SET mc_versions = '[\"1.8.9\"]' WHERE hash = ?")
+        .bind(&other)
+        .execute(db)
+        .await
+        .unwrap();
+    oneclient_core::dev::seed_bundle_archive(&state, manifest(vec![managed_file(true)]))
+        .await
+        .unwrap();
+    sqlx::query("UPDATE bundles SET disk_path = 'bundles/missing.mrpack'")
+        .execute(db)
+        .await
+        .unwrap();
+    cluster_with_tracked_mod(&state).await;
+
+    let report = oneclient_content::packages::store::collect_unused_artifacts(
+        &state.bundles,
+        &state.services.content(),
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(report.artifacts_removed, 1);
+    assert!(cached.exists(), "the unreadable bundle may ship the file");
+    assert!(!cached_other.exists());
+}
+
+async fn age_cached_file(state: &LauncherState, hash: &str) -> std::path::PathBuf {
+    let row = artifact_dao::get_artifact_by_hash(&state.services.db, hash)
+        .await
+        .unwrap()
+        .expect("the download is cached");
+    let path = oneclient_content::packages::store::artifact_absolute_path(&row.path).unwrap();
+    let old = std::time::SystemTime::now() - std::time::Duration::from_secs(2 * 60 * 60);
+    std::fs::File::options()
+        .write(true)
+        .open(&path)
+        .unwrap()
+        .set_modified(old)
+        .unwrap();
+    path
+}
+
 async fn cache_lithium(state: &LauncherState, version_id: &str, published_at: &str) -> String {
     cache_lithium_as(state, ContentType::Mod, version_id, published_at).await
 }

@@ -69,14 +69,11 @@ pub const BUNDLE_APPLY_BUDGET: Duration = Duration::from_secs(60);
 pub(crate) const FIRST_BUNDLE_INSTALL_BUDGET: Duration = Duration::from_secs(5 * 60);
 
 fn prefetch_key(file: &BundleFile) -> String {
-    let sha1 = match &file.kind {
-        BundleFileKind::Managed { sha1, .. } => sha1,
-        BundleFileKind::External { file, .. } => &file.sha1,
-    };
     format!(
-        "{}@{}@{sha1}",
+        "{}@{}@{}",
         file.kind.bundle_key(),
-        file.kind.bundle_version_id()
+        file.kind.bundle_version_id(),
+        file.kind.sha1()
     )
 }
 

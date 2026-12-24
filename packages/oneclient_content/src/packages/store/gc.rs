@@ -4,6 +4,7 @@ use std::time::{Duration, SystemTime};
 
 use oneclient_db::dao::artifact as artifact_dao;
 
+use crate::bundles::BundlesManager;
 use crate::ctx::ContentCtx;
 use crate::error::ContentResult;
 use oneclient_common::paths;
@@ -38,9 +39,13 @@ pub async fn evict_if_unused(hash: &str, ctx: &ContentCtx) -> ContentResult<bool
     Ok(true)
 }
 
-#[tracing::instrument(level = "debug", skip(ctx))]
-pub async fn collect_unused_artifacts(ctx: &ContentCtx) -> ContentResult<GcReport> {
+#[tracing::instrument(level = "debug", skip(bundles, ctx))]
+pub async fn collect_unused_artifacts(
+    bundles: &BundlesManager,
+    ctx: &ContentCtx,
+) -> ContentResult<GcReport> {
     let mut report = GcReport::default();
+    let mut unused = Vec::new();
 
     for row in artifact_dao::list_unused_artifacts(&ctx.db).await? {
         let path = artifact_absolute_path(&row.path).ok();
@@ -52,8 +57,21 @@ pub async fn collect_unused_artifacts(ctx: &ContentCtx) -> ContentResult<GcRepor
         {
             continue;
         }
+        unused.push((row.hash, path));
+    }
+    if unused.is_empty() {
+        return Ok(report);
+    }
 
-        if !artifact_dao::delete_artifact_if_unused(&ctx.db, &row.hash).await? {
+    let shipped = bundles.shipped_files(ctx).await?;
+    for (hash, path) in unused {
+        if shipped.hashes.contains(&hash)
+            || may_run_on(&hash, &shipped.unreadable_versions, ctx).await?
+        {
+            continue;
+        }
+
+        if !artifact_dao::delete_artifact_if_unused(&ctx.db, &hash).await? {
             continue;
         }
         report.artifacts_removed += 1;
@@ -73,6 +91,25 @@ pub async fn collect_unused_artifacts(ctx: &ContentCtx) -> ContentResult<GcRepor
     }
 
     Ok(report)
+}
+
+/// A file without a known release counts as running on every version
+async fn may_run_on(
+    hash: &str,
+    mc_versions: &HashSet<String>,
+    ctx: &ContentCtx,
+) -> ContentResult<bool> {
+    if mc_versions.is_empty() {
+        return Ok(false);
+    }
+    let Some(release) = artifact_dao::get_release_by_hash(&ctx.db, hash).await? else {
+        return Ok(true);
+    };
+    Ok(
+        serde_json::from_str::<Vec<String>>(&release.mc_versions).map_or(true, |supported| {
+            supported.is_empty() || supported.iter().any(|v| mc_versions.contains(v))
+        }),
+    )
 }
 
 pub async fn find_unreferenced_files(ctx: &ContentCtx) -> ContentResult<Vec<(PathBuf, u64)>> {

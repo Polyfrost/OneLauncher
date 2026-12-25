@@ -5,7 +5,7 @@ pub mod manifest;
 pub mod undo;
 mod paths;
 
-pub(crate) use download::{CachedCopy, cached_copy, store_release_dependencies};
+pub(crate) use download::{CachedCopy, cached_copy, refile_pack, store_release_dependencies};
 pub use download::{
     DownloadMeta, DownloadReason, download_external, download_version_file, ensure_artifact_file,
 };
@@ -657,7 +657,9 @@ impl PackageStore {
             match store_local_file(path, None, *content_type, &cluster, ctx).await {
                 Ok(row) => {
                     let stored_type = stored_type(&row, *content_type);
-                    if *content_type == ContentType::Mod && stored_type != ContentType::Mod {
+                    if *content_type == ContentType::Mod
+                        && matches!(stored_type, ContentType::ResourcePack | ContentType::Shader)
+                    {
                         report.filed_as_packs += 1;
                     }
                     stored.push((row.clone(), stored_type));
@@ -762,11 +764,10 @@ async fn store_local_file(
     let content_type = local_manifest::settle_content_type(path, content_type).await;
     ensure_takes_mods(content_type, cluster)?;
 
-    let hash = match hash {
-        Some(hash) => hash.to_string(),
-        None => normalize_hash(&sha1_file(path).await?),
+    let row = match hash {
+        Some(hash) => cache_hashed_file(path, hash, content_type, ctx).await?,
+        None => cache_local_file(path, content_type, ctx).await?,
     };
-    let row = cache_hashed_file(path, &hash, content_type, ctx).await?;
     PackageStore::link_artifact(&row, cluster, None, ctx).await?;
     Ok(row)
 }
@@ -776,7 +777,6 @@ pub async fn cache_local_file(
     content_type: ContentType,
     ctx: &ContentCtx,
 ) -> ContentResult<ArtifactRow> {
-    let content_type = local_manifest::settle_content_type(path, content_type).await;
     let hash = normalize_hash(&sha1_file(path).await?);
     cache_hashed_file(path, &hash, content_type, ctx).await
 }

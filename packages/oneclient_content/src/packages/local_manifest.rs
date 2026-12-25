@@ -110,15 +110,10 @@ pub async fn settle_content_type(archive: &Path, requested: ContentType) -> Cont
 }
 
 #[tracing::instrument(level = "debug", fields(archive = %archive.display()))]
-pub async fn pack_stored_as_mod(archive: &Path, requested: ContentType) -> Option<ContentType> {
-    let names = zip_names(archive).await?;
-    if holds_mod(&names) {
-        return None;
-    }
-    match requested {
-        ContentType::ResourcePack | ContentType::Shader => Some(requested),
-        _ => pack_type(&names),
-    }
+pub async fn is_zip_without_a_mod(archive: &Path) -> bool {
+    zip_names(archive)
+        .await
+        .is_some_and(|names| !holds_mod(&names))
 }
 
 async fn zip_names(archive: &Path) -> Option<Vec<String>> {
@@ -142,18 +137,18 @@ fn holds_mod(names: &[String]) -> bool {
 }
 
 fn pack_type(names: &[String]) -> Option<ContentType> {
-    let assets = |name: &String| name.starts_with("assets/") || name.contains("/assets/");
-    if names.iter().any(|name| name == PACK_META) && names.iter().any(assets) {
+    let holds = |folder: &str| {
+        names.iter().any(|name| {
+            name.starts_with(folder)
+                || name
+                    .split_once('/')
+                    .is_some_and(|(top, inner)| top != "data" && inner.starts_with(folder))
+        })
+    };
+    if names.iter().any(|name| name == PACK_META) && holds("assets/") {
         return Some(ContentType::ResourcePack);
     }
-
-    let shaders = |name: &String| {
-        name.starts_with("shaders/")
-            || name
-                .split_once('/')
-                .is_some_and(|(_, inner)| inner.starts_with("shaders/"))
-    };
-    names.iter().any(shaders).then_some(ContentType::Shader)
+    holds("shaders/").then_some(ContentType::Shader)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

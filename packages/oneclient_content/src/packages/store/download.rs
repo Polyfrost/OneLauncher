@@ -49,30 +49,29 @@ pub(crate) async fn cached_copy(hash: &str, ctx: &ContentCtx) -> ContentResult<C
     Ok(CachedCopy::Damaged(cached))
 }
 
-pub(super) async fn refile_pack(
+pub(crate) async fn refile_pack(
     row: ArtifactRow,
     requested: ContentType,
     ctx: &ContentCtx,
 ) -> ContentResult<ArtifactRow> {
-    if row.content_type != ContentType::Mod as i64 {
+    if row.content_type != ContentType::Mod as i64
+        || !matches!(requested, ContentType::ResourcePack | ContentType::Shader)
+        || !local_manifest::is_zip_without_a_mod(&artifact_absolute_path(&row.path)?).await
+    {
         return Ok(row);
     }
-    let path = artifact_absolute_path(&row.path)?;
-    let Some(content_type) = local_manifest::pack_stored_as_mod(&path, requested).await else {
-        return Ok(row);
-    };
 
-    tracing::info!(file = %row.file_name, ?content_type, "filing a pack that was stored as a mod");
+    tracing::info!(file = %row.file_name, ?requested, "filing a pack that was stored as a mod");
     let row = artifact_dao::insert_artifact(
         &ctx.db,
         &row.hash,
-        content_type as i64,
+        requested as i64,
         &row.path,
         &row.file_name,
         row.size_bytes,
     )
     .await?;
-    if let Err(err) = super::record_manifest(&row, content_type, ctx).await {
+    if let Err(err) = super::record_manifest(&row, requested, ctx).await {
         tracing::debug!("could not read {} for metadata: {err}", row.file_name);
     }
     Ok(row)
@@ -192,7 +191,6 @@ pub async fn download_version_file(
     )?;
 
     let size = ensure_artifact_file(&hash, &file.url, &dest, meta, child, ctx).await?;
-    let content_type = local_manifest::settle_content_type(&dest, content_type).await;
     let stored_path = relative_cache_path(&dest)?;
 
     let row = artifact_dao::insert_artifact(
@@ -322,13 +320,12 @@ pub async fn download_external(
         &file.name,
     )?;
     let size = ensure_artifact_file(&hash, &file.url, &dest, meta, child, ctx).await?;
-    let content_type = local_manifest::settle_content_type(&dest, file.content_type).await;
     let stored_path = relative_cache_path(&dest)?;
 
     let row = artifact_dao::insert_artifact(
         &ctx.db,
         &hash,
-        content_type as i64,
+        file.content_type as i64,
         &stored_path,
         &file.name,
         Some(size as i64),

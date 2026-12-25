@@ -7,6 +7,9 @@ use oneclient_content::packages::{PackageStore, ProviderId, fetch_package_meta};
 use oneclient_core::LauncherState;
 use oneclient_core::clusters::{Cluster, ClusterKind, CreateClusterOptions};
 use oneclient_core::game::{list_folder_packs, materialize_content, sync_cluster_mods};
+use tokio::sync::Mutex;
+
+static SHARED_DIR: Mutex<()> = Mutex::const_new(());
 
 const PNG: &[u8] = b"\x89PNG\r\n\x1a\nnot really pixels but bytes the icon cache must keep";
 const META: &str = r#"{"pack":{"pack_format":75,"description":"§bWater §7by §eptil"}}"#;
@@ -110,6 +113,7 @@ async fn imported_packs_show_their_own_icon_and_a_plain_name() {
 
 #[tokio::test]
 async fn folder_packs_show_their_own_icon_and_follow_changes() {
+    let _shared_dir = SHARED_DIR.lock().await;
     let (state, cluster) = setup("folder packs").await;
     let game_dir = cluster.game_dir().unwrap();
     let folder = game_dir.join("resourcepacks").join("§aFolder §lPack");
@@ -207,7 +211,12 @@ async fn packs_added_as_mods_are_filed_as_packs_and_mods_stay_mods() {
         ),
         (
             "f data.zip",
-            &[meta, ("data/example/recipe/a.json", b"{}")],
+            &[
+                meta,
+                RECIPE,
+                ("data/example/function/assets/load.mcfunction", b""),
+                ("data/shaders/function/load.mcfunction", b""),
+            ],
             ContentType::Mod,
         ),
         (
@@ -255,6 +264,7 @@ async fn packs_added_as_mods_are_filed_as_packs_and_mods_stay_mods() {
 
 #[tokio::test]
 async fn adding_a_pack_again_moves_it_out_of_mods() {
+    let _shared_dir = SHARED_DIR.lock().await;
     for again in [ContentType::Mod, ContentType::ResourcePack] {
         let (state, cluster) = setup("pack stored as a mod").await;
         let ctx = state.services.content();
@@ -324,9 +334,42 @@ async fn adding_a_pack_again_moves_it_out_of_mods() {
         assert_eq!(icon_bytes(meta.icon_url.as_deref().unwrap()), PNG);
         materialize().await;
         assert!(in_packs.exists());
-        assert!(!in_mods.exists());
+        assert!(in_mods.symlink_metadata().is_err());
         assert!(files[0].0.exists());
     }
+}
+
+#[tokio::test]
+async fn a_zip_mod_swapped_by_hand_survives_switching_the_mod_off() {
+    let _shared_dir = SHARED_DIR.lock().await;
+    let (state, cluster) = setup("zip mod swapped by hand").await;
+    let ctx = state.services.content();
+    let scratch = polyio::tempdir().await.unwrap();
+    let source = scratch.dir_path().join("Old Mod.zip");
+    write_zip(&source, &[("mcmod.info", b"[]")]).await;
+    let row = PackageStore::import_local_file(&source, None, ContentType::Mod, cluster.id, &ctx)
+        .await
+        .unwrap();
+    materialize_content(
+        &state.services,
+        &state.bundles,
+        &cluster,
+        &cluster.game_dir().unwrap(),
+        true,
+        false,
+    )
+    .await
+    .unwrap();
+    let placed = cluster.dir().unwrap().join("mods/Old Mod.zip");
+    std::fs::remove_file(&placed).unwrap();
+    std::fs::write(&placed, b"theirs").unwrap();
+
+    sync_cluster_mods(&state, cluster.id).await;
+    PackageStore::set_artifact_enabled_to(cluster.id, &row.hash, false, &ctx)
+        .await
+        .unwrap();
+
+    assert_eq!(std::fs::read(&placed).unwrap(), b"theirs");
 }
 
 #[tokio::test]
@@ -359,6 +402,7 @@ async fn an_instance_without_a_loader_takes_a_pack_added_as_a_mod() {
 
 #[tokio::test]
 async fn a_pack_stored_as_a_mod_takes_the_type_it_is_added_again_with() {
+    let _shared_dir = SHARED_DIR.lock().await;
     let packs: [(&[Entry], ContentType, &str); 3] = [
         (
             &[("pack.mcmeta", META.as_bytes()), TEXTURE, RECIPE],
@@ -427,6 +471,10 @@ async fn a_pack_stored_as_a_mod_takes_the_type_it_is_added_again_with() {
             .await
             .unwrap();
 
+        let swapped = in_mods(&other);
+        std::fs::remove_file(&swapped).unwrap();
+        std::fs::write(&swapped, b"theirs").unwrap();
+
         for cluster in [&cluster, &other] {
             sync_cluster_mods(&state, cluster.id).await;
             launch(cluster).await;
@@ -434,9 +482,10 @@ async fn a_pack_stored_as_a_mod_takes_the_type_it_is_added_again_with() {
                 types_of(&state, cluster).await,
                 [("Mixed.zip".to_string(), content_type)]
             );
-            assert!(!in_mods(cluster).exists());
             let game_dir = cluster.game_dir().unwrap();
             assert!(game_dir.join(folder).join("Mixed.zip").exists());
         }
+        assert!(in_mods(&cluster).symlink_metadata().is_err());
+        assert_eq!(std::fs::read(swapped).unwrap(), b"theirs");
     }
 }

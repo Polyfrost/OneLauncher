@@ -2,4 +2,4 @@
 default: patch
 ---
 
-# Fabric instances start on Java 8 instead of failing on `UseBASE64Intrinsics`
+# Stopped passing `UseBASE64Intrinsics` to Java versions that refuse to start with it

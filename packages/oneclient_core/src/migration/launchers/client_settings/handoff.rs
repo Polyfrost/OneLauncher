@@ -218,6 +218,46 @@ fn keep_copied_options(handoff: &mut Handoff, options: &str) {
     }
 }
 
+/// Beside the handoffs: the [`KEPT_OPTIONS`] that came with a copied
+/// `options.txt`, one per line, for launchers that leave no handoff
+const KEPT_OPTIONS_FILE: &str = "kept-options.txt";
+
+/// Names the copied options the game's first-start defaults must leave alone
+pub async fn keep_options(game_dir: &Path) -> LauncherResult<()> {
+    let Ok(options) = polyio::read_to_string(game_dir.join("options.txt")).await else {
+        return Ok(());
+    };
+    let kept: Vec<&str> = options
+        .lines()
+        .filter_map(|line| Some(line.split_once(':')?.0))
+        .filter(|key| KEPT_OPTIONS.contains(key))
+        .collect();
+    if kept.is_empty() {
+        return Ok(());
+    }
+    let mut path = game_dir.to_path_buf();
+    path.extend(HANDOFF_DIR.split('/'));
+    path.push(KEPT_OPTIONS_FILE);
+    make_room_inside(game_dir, &path).await?;
+    polyio::write_atomic(&path, kept.join("\n").into_bytes()).await?;
+    Ok(())
+}
+
+/// Makes the folder of `path`, unless a link takes it out of the game folder
+async fn make_room_inside(game_dir: &Path, path: &Path) -> LauncherResult<()> {
+    use super::super::import::resolved_output;
+    if !resolved_output(path)
+        .await?
+        .starts_with(resolved_output(game_dir).await?)
+    {
+        return Err(std::io::Error::other("Import handoff leaves the game folder").into());
+    }
+    if let Some(parent) = path.parent() {
+        polyio::create_dir_all(parent).await?;
+    }
+    Ok(())
+}
+
 /// Leaves `profiles` for the game to bring in; replaces a handoff from the
 /// same client that is still waiting
 pub async fn hand_over(
@@ -234,16 +274,7 @@ pub async fn hand_over(
         keep_copied_options(&mut handoff, &options);
     }
     let path = handoff_path(game_dir, launcher);
-    use super::super::import::resolved_output;
-    if !resolved_output(&path)
-        .await?
-        .starts_with(resolved_output(game_dir).await?)
-    {
-        return Err(std::io::Error::other("Import handoff leaves the game folder").into());
-    }
-    if let Some(parent) = path.parent() {
-        polyio::create_dir_all(parent).await?;
-    }
+    make_room_inside(game_dir, &path).await?;
     // Older readers only apply global. New readers use sharedGlobal and
     // the openingOps of whichever profile the player actually selected.
     let mut wire = serde_json::to_value(&handoff)?;
@@ -292,6 +323,25 @@ mod tests {
             features: Features::default(),
             unmatched: vec!["Waypoints".into()],
         }
+    }
+
+    #[tokio::test]
+    async fn copied_options_are_named_for_the_game_to_keep() {
+        let game = polyio::tempdir().await.unwrap();
+        let game = game.dir_path();
+        let kept = game.join(HANDOFF_DIR).join(KEPT_OPTIONS_FILE);
+        keep_options(game).await.unwrap();
+        assert!(!kept.exists());
+        std::fs::write(
+            game.join("options.txt"),
+            "version:1\nmaxFps:144\nfov:0.5\nenableVsync:true\n",
+        )
+        .unwrap();
+        keep_options(game).await.unwrap();
+        assert_eq!(
+            std::fs::read_to_string(kept).unwrap(),
+            "maxFps\nenableVsync"
+        );
     }
 
     #[tokio::test]

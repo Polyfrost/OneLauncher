@@ -597,6 +597,7 @@ async fn populate(
         &mut report.files_skipped,
     )
     .await;
+    keep_copied_options(&game_dir, choices.parts).await;
     if !choices.move_files && source_gone(instance, choices) {
         report
             .files_skipped
@@ -1994,6 +1995,7 @@ async fn merge_into(
         &mut report.files_skipped,
     )
     .await;
+    keep_copied_options(&game_dir, parts).await;
     if source_gone(instance, choices) {
         report
             .files_skipped
@@ -2057,6 +2059,15 @@ async fn merge_into(
         "poured a third-party profile into an existing cluster"
     );
     Ok(report)
+}
+
+/// The game's first start puts its own values on some options otherwise
+async fn keep_copied_options(game_dir: &Path, parts: PartSet) {
+    if parts.contains(Part::Settings)
+        && let Err(err) = super::client_settings::keep_options(game_dir).await
+    {
+        tracing::warn!(error = %err, "could not name the copied game options to keep");
+    }
 }
 
 async fn copy_file(src: &Path, dst: &Path) -> Result<(), polyio::IOError> {

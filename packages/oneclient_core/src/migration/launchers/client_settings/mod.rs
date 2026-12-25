@@ -25,6 +25,7 @@ use super::ExternalLauncher;
 
 pub use handoff::{
     HANDOFF_DIR, HANDOFF_FORMAT, Handoff, HandoffProfile, HudBox, hand_over, handoff, handoff_path,
+    keep_options,
 };
 pub use model::*;
 pub use oneconfig::{FileOp, PlannedProfile, SettingsPlan};

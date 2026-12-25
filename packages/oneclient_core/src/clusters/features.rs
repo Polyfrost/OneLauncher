@@ -4,6 +4,7 @@ use oneclient_cluster::{Cluster, ClusterStage};
 use oneclient_common::domain::{ContentType, GameLoader};
 use oneclient_content::bundles::{self, BundleArchive};
 use oneclient_content::modpacks::{MODPACK_BUNDLE_NAME, is_imported_bundle};
+use oneclient_content::packages::store::undo::still_required;
 use oneclient_content::{ContentCtx, ContentError};
 use oneclient_db::dao::{
     artifact as artifact_dao, bundle as catalog_dao, cluster_bisect as bisect_dao,
@@ -384,6 +385,10 @@ pub async fn disable(state: &LauncherState, cluster_id: ClusterId) -> LauncherRe
     if let Some(previous) = feature_dao::get(&state.services.db, cluster_id).await? {
         // Before the switch-off is recorded, which every launch would then retry
         super::modpack_import::check_imported(&cluster).await?;
+        // Nor is it when a mod can't be read, or a library it needs could go
+        let ctx = state.services.content();
+        let owned = feature_owned_hashes(&ctx, cluster_id).await?;
+        still_required(cluster_id, &owned, &ctx).await?;
         feature_dao::set_phase(&state.services.db, cluster_id, "disabling").await?;
         return release(state, &cluster, &previous).await;
     }
@@ -429,7 +434,7 @@ async fn release(
         super::modpack_import::keep_for_packs(cluster, name, &ctx).await?;
     }
     let owned = feature_owned_hashes(&ctx, id).await?;
-    let required = oneclient_content::packages::store::undo::still_required(id, &owned, &ctx)
+    let required = still_required(id, &owned, &ctx)
         .await
         .unwrap_or_else(|err| {
             tracing::warn!(cluster_id = id, error = %err, "could not check which libraries are still needed");

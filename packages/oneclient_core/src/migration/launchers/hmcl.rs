@@ -175,8 +175,9 @@ async fn read_version(game_dir: &Path, id: &str) -> Option<ExternalInstance> {
     let run_dir = match setup.run_dir {
         _ if modpack => version_dir.clone(),
         RunDir::Isolated => version_dir.clone(),
-        RunDir::Custom(dir) if super::there_or_unplugged(&dir) => dir,
-        RunDir::Shared | RunDir::Custom(_) => game_dir.to_path_buf(),
+        // Even when it's gone: another folder would hold another instance's files
+        RunDir::Custom(dir) => dir,
+        RunDir::Shared => game_dir.to_path_buf(),
         RunDir::Unknown => {
             if version_json::holds_game(&version_dir) {
                 version_dir.clone()

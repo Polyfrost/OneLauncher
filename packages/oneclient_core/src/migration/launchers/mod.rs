@@ -912,19 +912,6 @@ pub(super) async fn subfolders(dir: &Path) -> Vec<PathBuf> {
     found
 }
 
-pub(super) async fn json_in_subfolders(
-    dir: &Path,
-    file: &str,
-) -> Vec<(PathBuf, serde_json::Value)> {
-    let mut found = Vec::new();
-    for dir in subfolders(dir).await {
-        if let Some(json) = read_json_file(&dir.join(file)).await {
-            found.push((dir, json));
-        }
-    }
-    found
-}
-
 /// What clients leave in a `.minecraft` they share with other launchers;
 /// none of it is the player's game, whichever launcher is being imported
 const CLIENT_LEFTOVERS: &[&str] = &[

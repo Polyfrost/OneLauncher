@@ -74,7 +74,10 @@ pub async fn detect_at(root: &Path) -> LauncherResult<Option<ExternalDetection>>
         return Ok(None);
     }
     let mut instances = Vec::new();
-    for (dir, json) in super::json_in_subfolders(&root.join("instances"), PROFILE).await {
+    for dir in super::subfolders(&root.join("instances")).await {
+        let Some(json) = super::read_json_file(&dir.join(PROFILE)).await else {
+            continue;
+        };
         if let Some(instance) = read_instance(&dir, &json).await {
             instances.push(instance);
         }

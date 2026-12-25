@@ -14,7 +14,7 @@ mod packages;
 
 pub(crate) use crate::utils::listed;
 pub use modpacks::remember_reviewed_pack;
-use oneclient_core::busy::{ClusterWrite, UpdateCheckClaim, cluster_writing};
+use oneclient_core::busy::{ClusterWrite, ImportSlot, UpdateCheckClaim, cluster_writing};
 pub use oneclient_core::busy::{exporting, modpack_job_running, update_check_running};
 mod release_migration;
 mod share;
@@ -599,7 +599,9 @@ impl Actions {
             // Until the imports after it have started
             let _upcoming = upcoming;
             let Ok(state) = launcher::state() else { return };
-            // A game started now could open a world that is still being copied
+            // A game started now could open a world that is still being copied,
+            // and another import finishing meanwhile must not allow one
+            let slot = ImportSlot::claim();
             actions.set_importing(true);
             let events = state.services.events.clone();
             match off_ui({
@@ -627,7 +629,9 @@ impl Actions {
                     .error()
                     .send(),
             }
+            drop(slot);
             actions.set_importing(oneclient_core::busy::import_running());
+            actions.resume_imports();
             actions.import_external_instances(then);
         });
     }

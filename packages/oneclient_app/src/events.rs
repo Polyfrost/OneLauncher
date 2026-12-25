@@ -388,6 +388,7 @@ impl EventPump {
         }
         if folded.accounts {
             spawn_global(async move { crate::hooks::invalidate_auth_queries(None).await });
+            Actions::check_sessions();
         }
         if folded.chat_roster {
             let station = self.station;

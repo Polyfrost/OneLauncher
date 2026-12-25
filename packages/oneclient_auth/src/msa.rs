@@ -358,6 +358,13 @@ pub async fn refresh_microsoft_account(
     Ok(account)
 }
 
+pub async fn current_username(
+    client: &Client,
+    access_token: &str,
+) -> Result<String, MinecraftAuthError> {
+    Ok(minecraft_profile(client, access_token).await?.name)
+}
+
 #[tracing::instrument(level = "debug", skip_all)]
 async fn request_device_code(client: &Client) -> Result<DeviceCodeLogin, MinecraftAuthError> {
     let body = [

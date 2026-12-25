@@ -152,6 +152,26 @@ impl CredentialsStore {
         Ok(())
     }
 
+    #[tracing::instrument(level = "debug", skip_all, fields(%id))]
+    pub async fn rename_account(
+        &mut self,
+        id: Uuid,
+        access_token: &str,
+        username: String,
+    ) -> AuthResult<bool> {
+        let Some(account) = self
+            .users
+            .get_mut(&id)
+            .filter(|a| a.access_token == access_token && a.username != username)
+        else {
+            return Ok(false);
+        };
+
+        account.username = username;
+        self.save().await?;
+        Ok(true)
+    }
+
     /// Keeps the entry and its default slot so the UI can offer a sign-in for
     /// this exact account The refresh token is kept too Microsoft sometimes
     /// rejects a good one and the next renewal retries it

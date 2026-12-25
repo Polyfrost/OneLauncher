@@ -51,6 +51,7 @@ impl App for OneClientApp {
         let actions = use_hook(move || {
             // Reopening after a close to the background, everything below is already running
             if let Some(actions) = GlobalContexts::get().try_get_context::<Actions>() {
+                Actions::check_sessions();
                 return actions;
             }
 

@@ -100,11 +100,9 @@ pub(crate) fn launcher_rank(launcher: ExternalLauncher) -> u8 {
         ExternalLauncher::PolyMc => 21,
         ExternalLauncher::GdLauncherLegacy => 22,
         ExternalLauncher::BakaXl => 23,
-        ExternalLauncher::Salwyrr => 24,
-        ExternalLauncher::PvpLounge => 25,
-        ExternalLauncher::Crystal => 26,
-        ExternalLauncher::Polymerium => 27,
-        ExternalLauncher::Pojav => 28,
+        ExternalLauncher::Crystal => 24,
+        ExternalLauncher::Polymerium => 25,
+        ExternalLauncher::Pojav => 26,
     }
 }
 

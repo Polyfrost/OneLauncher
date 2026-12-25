@@ -37,7 +37,6 @@ pub mod pcl;
 pub mod pojav;
 pub mod polymerium;
 pub mod prism;
-pub mod retired_clients;
 mod screen;
 pub mod sklauncher;
 mod survey;
@@ -94,8 +93,6 @@ pub enum ExternalLauncher {
     Feather,
     LabyMod,
     NoRisk,
-    Salwyrr,
-    PvpLounge,
     Crystal,
 }
 
@@ -128,8 +125,6 @@ impl ExternalLauncher {
         Self::Feather,
         Self::LabyMod,
         Self::NoRisk,
-        Self::Salwyrr,
-        Self::PvpLounge,
         Self::Crystal,
     ];
 
@@ -161,8 +156,6 @@ impl ExternalLauncher {
             Self::Feather => "feather",
             Self::LabyMod => "labymod",
             Self::NoRisk => "norisk",
-            Self::Salwyrr => "salwyrr",
-            Self::PvpLounge => "pvplounge",
             Self::Crystal => "crystal",
         }
     }
@@ -195,8 +188,6 @@ impl ExternalLauncher {
             Self::Feather => "Feather Client",
             Self::LabyMod => "LabyMod",
             Self::NoRisk => "NoRisk Client",
-            Self::Salwyrr => "Salwyrr",
-            Self::PvpLounge => "PvPLounge",
             Self::Crystal => "Crystal Launcher",
         }
     }
@@ -212,9 +203,7 @@ impl ExternalLauncher {
             | Self::Feather
             | Self::Badlion
             | Self::LabyMod
-            | Self::NoRisk
-            | Self::Salwyrr
-            | Self::PvpLounge => SourceKind::Client,
+            | Self::NoRisk => SourceKind::Client,
             // The Minecraft Launcher and its look-alikes run versions and
             // loaders the player picked and add no features of their own;
             // their vanilla installs still go into OneClient's versions per
@@ -672,16 +661,6 @@ pub async fn detect_all() -> Vec<ExternalDetection> {
         hmcl::detect_at
     );
     detect!(ExternalLauncher::Pcl, pcl::default_roots(), pcl::detect_at);
-    detect!(
-        ExternalLauncher::Salwyrr,
-        retired_clients::default_salwyrr_root(),
-        retired_clients::detect_salwyrr_at
-    );
-    detect!(
-        ExternalLauncher::PvpLounge,
-        retired_clients::default_pvplounge_root(),
-        retired_clients::detect_pvplounge_at
-    );
     drop_borrowed_profiles(&mut found);
 
     for detection in &mut found {
@@ -801,10 +780,6 @@ pub async fn detect_folder(root: PathBuf) -> LauncherResult<Option<ExternalDetec
         hmcl::detect_at(&root).await?
     } else if pcl::looks_like_root(&root) {
         pcl::detect_at(&root).await?
-    } else if retired_clients::looks_like_salwyrr(&root) {
-        retired_clients::detect_salwyrr_at(&root).await?
-    } else if retired_clients::looks_like_pvplounge(&root) {
-        retired_clients::detect_pvplounge_at(&root).await?
     } else if minecraft_launcher::looks_like_root(&root) {
         minecraft_launcher::detect_at(&root).await?
     } else {
@@ -1042,8 +1017,6 @@ mod tests {
             ExternalLauncher::Badlion,
             ExternalLauncher::LabyMod,
             ExternalLauncher::NoRisk,
-            ExternalLauncher::Salwyrr,
-            ExternalLauncher::PvpLounge,
         ];
         for launcher in ExternalLauncher::ALL {
             let expected = if clients.contains(launcher) {

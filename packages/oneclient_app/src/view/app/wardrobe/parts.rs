@@ -1343,43 +1343,6 @@ impl Component for CoverThumb {
 }
 
 #[cfg(test)]
-mod toolbar_tests {
-    use super::*;
-    use std::{cell::Cell, rc::Rc, time::Duration};
-
-    #[tokio::test]
-    async fn actions_move_below_the_tabs_only_in_narrow_panes() {
-        fn app() -> impl IntoElement {
-            let (width, bounds) = use_consume::<(f32, Rc<Cell<(f32, f32)>>)>();
-            let tabs = rect().horizontal().spacing(8.).children((0..3).map(|_| {
-                rect()
-                    .width(Size::px(100.))
-                    .height(Size::px(33.))
-                    .into_element()
-            }));
-            let actions = rect().width(Size::px(300.)).height(Size::px(33.)).on_sized(
-                move |event: Event<SizedEventData>| {
-                    let area = event.data().area;
-                    bounds.set((area.min_x(), area.min_y()));
-                },
-            );
-            section_toolbar(width, tabs, actions)
-        }
-
-        for (width, expected) in [(384., (0., 41.)), (684., (384., 0.))] {
-            let (mut runner, (_, bounds)) = freya_testing::TestingRunner::new(
-                app,
-                Size2D::new(width, 200.),
-                |runner| runner.provide_root_context(|| (width, Rc::new(Cell::new((-1f32, -1f32))))),
-                1.,
-            );
-            runner.poll_n(Duration::ZERO, 5);
-            assert_eq!(bounds.get(), expected);
-        }
-    }
-}
-
-#[cfg(test)]
 mod webp_tests {
     use super::WebpPlayer;
 

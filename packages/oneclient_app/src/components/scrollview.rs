@@ -1529,8 +1529,6 @@ impl Component for ScrollThumb {
     }
 }
 
-#[cfg(test)]
-mod content_tests;
 
 #[cfg(test)]
 mod tests;

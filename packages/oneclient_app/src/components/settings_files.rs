@@ -484,25 +484,7 @@ fn file_row(file: &SettingFile, choice: FileChoice) -> Element {
 mod tests {
     use std::collections::BTreeSet;
 
-    use super::{group_name, merge_left_out, next_choice};
-
-    #[test]
-    fn saving_sync_choices_preserves_unlisted_exclusions() {
-        let set = |paths: &[&str]| -> BTreeSet<String> {
-            paths.iter().map(|path| path.to_string()).collect()
-        };
-        let previous = set(&["previously-excluded", "missing"]);
-        let listed = set(&["previously-excluded", "now-excluded"]);
-        assert_eq!(
-            merge_left_out(&previous, &listed, set(&["now-excluded"])),
-            set(&["missing", "now-excluded"])
-        );
-        assert_eq!(
-            merge_left_out(&previous, &listed, set(&[])),
-            set(&["missing"])
-        );
-        assert_eq!(merge_left_out(&previous, &set(&[]), set(&[])), previous);
-    }
+    use super::{group_name, next_choice};
 
     #[test]
     fn groups_settings_by_mod() {

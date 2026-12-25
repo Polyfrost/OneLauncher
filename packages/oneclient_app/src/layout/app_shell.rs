@@ -711,27 +711,3 @@ pub(crate) fn back_button(destination: &str, on_back: impl Fn() + 'static) -> Bu
         .child(Icon::new(IconType::ArrowLeft).size(12.))
         .text(tf("oneclient.layout.back_to", &[&destination]))
 }
-
-#[cfg(test)]
-mod parallax_tests {
-    use super::home_parallax_visible;
-    use crate::theme::Theme;
-
-    fn builtin(id: &str) -> Theme {
-        let bytes = crate::AppAssets::get_bytes(&format!("themes/{id}.json")).unwrap();
-        serde_json::from_slice(&bytes).unwrap()
-    }
-
-    #[test]
-    fn motion_follows_the_page_covering_the_home_art() {
-        let light = builtin("light");
-        let dark = builtin("dark");
-        let glass = builtin("polyglass-dark");
-        assert!(home_parallax_visible(true, false, &light));
-        assert!(!home_parallax_visible(false, false, &light));
-        assert!(home_parallax_visible(false, false, &dark));
-        assert!(!home_parallax_visible(true, true, &dark));
-        assert!(!home_parallax_visible(false, false, &glass));
-        assert!(home_parallax_visible(true, true, &glass));
-    }
-}

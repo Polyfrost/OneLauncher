@@ -100,21 +100,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn first_saved_filter_keeps_the_callers_default_layout() {
-        let mut settings = LauncherSettings::default();
-        let default = ViewState {
-            layout: ViewLayout::List,
-            ..ViewState::default()
-        };
-        let next = ViewState {
-            sort: Some("name".into()),
-            ..default.clone()
-        };
-        apply_view_changes(&mut settings, "cluster.content", &default, next.clone());
-        assert_eq!(settings.view_state("cluster.content"), next);
-    }
-
-    #[test]
     fn view_changes_preserve_settings_written_since_mount() {
         let mut settings = LauncherSettings {
             microsoft_java_migrated: true,

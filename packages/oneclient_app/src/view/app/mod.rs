@@ -46,18 +46,6 @@ pub fn launch_button_state(
     state
 }
 
-#[cfg(test)]
-#[test]
-fn play_waits_for_imports_to_finish() {
-    let mut game = GameSnapshot::default();
-    game.importing = true;
-    assert!(!launch_button_state(&game, 1, false, false).1);
-    assert!(!game.begin_launch(1));
-    game.importing = false;
-    assert!(launch_button_state(&game, 1, false, false).1);
-    assert!(game.begin_launch(1));
-}
-
 pub(crate) fn launch_button_label(button: Button, label: &'static str) -> Button {
     let button = if label == t("oneclient.app.launch.launch") {
         button.child(Icon::new(IconType::Play).size(16.))

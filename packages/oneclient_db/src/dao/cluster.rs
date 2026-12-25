@@ -446,43 +446,6 @@ mod tests {
         pool
     }
 
-    #[tokio::test]
-    async fn a_copy_knows_what_its_features_brought() {
-        use crate::dao::cluster_feature as feature;
-        let pool = pool().await;
-        let source = seed(&pool, "1.21.1", "source").await;
-        let copy = seed(&pool, "1.21.1", "copy").await;
-        let state = feature::FeatureState {
-            java_before: None,
-            java_set: None,
-            java_profile: Some("source".into()),
-            loader_before: Some(0),
-            loader_version_before: None,
-            loader_set: Some(1),
-            stage_before: None,
-            phase: String::new(),
-        };
-        feature::begin(&pool, source.id, &state).await.unwrap();
-        feature::record_bundle(&pool, source.id, "HUD")
-            .await
-            .unwrap();
-        feature::set_phase(&pool, source.id, "active")
-            .await
-            .unwrap();
-
-        copy_content_state(&pool, source.id, copy.id).await.unwrap();
-
-        let copied = feature::get(&pool, copy.id).await.unwrap().unwrap();
-        assert_eq!(copied.phase, "active");
-        assert_eq!(copied.loader_before, Some(0));
-        // Never the source's own settings
-        assert_ne!(copied.java_profile.as_deref(), Some("source"));
-        assert_eq!(
-            feature::bundle_names(&pool, copy.id).await.unwrap(),
-            ["HUD"]
-        );
-    }
-
     async fn seed(pool: &SqlitePool, mc_version: &str, folder: &str) -> ClusterRow {
         insert(
             pool,

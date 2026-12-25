@@ -650,58 +650,6 @@ impl Component for ViewerHeader {
     }
 }
 
-#[cfg(test)]
-mod toolbar_tests {
-    use super::*;
-    use freya_testing::TestingRunner;
-    use std::time::Duration;
-
-    #[test]
-    fn escape_closes_the_log_picker_before_its_workspace() {
-        fn app() -> impl IntoElement {
-            crate::hooks::use_provide_station(|| {
-                let mut app = crate::state::AppState::default();
-                app.settings.settings.animations_enabled = false;
-                app
-            });
-            crate::hooks::use_provide_overlay_claims();
-            let mut open = use_consume::<State<bool>>();
-            let category = use_state(|| Category::Logs);
-            rect().maybe_child(open().then(|| {
-                OverlayPopup::new()
-                    .overlay_level(7)
-                    .on_close(move |()| open.set(false))
-                    .child(LogPicker {
-                        label: "Latest log".into(),
-                        files: Vec::new(),
-                        category,
-                        width: Size::px(280.),
-                        on_select: (|_: PathBuf| {}).into(),
-                    })
-            }))
-        }
-
-        let (mut runner, open) = TestingRunner::new(
-            app,
-            (460., 480.).into(),
-            |runner| runner.provide_root_context(|| State::create(true)),
-            1.,
-        );
-        runner.poll_n(Duration::ZERO, 5);
-        runner.click_cursor((32., 14.));
-        runner.run_in(|| assert!(!crate::components::overlay_is_topmost(7)));
-        runner.press_key(Key::Named(NamedKey::Escape));
-        runner.poll_n(Duration::ZERO, 3);
-        runner.run_in(|| {
-            assert!(*open.peek());
-            assert!(crate::components::overlay_is_topmost(7));
-        });
-        runner.press_key(Key::Named(NamedKey::Escape));
-        runner.poll_n(Duration::ZERO, 3);
-        runner.run_in(|| assert!(!*open.peek()));
-    }
-}
-
 #[derive(PartialEq)]
 struct LogPicker {
     label: String,

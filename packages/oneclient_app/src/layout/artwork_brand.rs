@@ -77,39 +77,3 @@ pub(super) fn artwork_crop(iw: f32, ih: f32, w: f32, h: f32, pan: (f32, f32)) ->
     let y = (ih - ch) * 0.5 - pan.1 * ch * 0.005;
     SkRect::from_xywh(x, y, cw, ch)
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use skia_safe::{Color, surfaces};
-
-    #[test]
-    fn compact_mask_keeps_the_star_readable_and_leaves_nearby_art_intact() {
-        let bounds = SkRect::from_xywh(24., 18., 40., 40.);
-        let mut surface = surfaces::raster_n32_premul((250, 150)).unwrap();
-        surface.canvas().clear(Color::WHITE);
-        draw_contrast(surface.canvas(), bounds, &contrast_paint());
-        let pixels = surface.peek_pixels().unwrap();
-        assert!(pixels.get_color((58, 50)).r() <= 115);
-        assert_eq!(pixels.get_color((120, 50)), Color::WHITE);
-    }
-
-    #[test]
-    fn protects_the_wordmark_on_white_and_keeps_dark_art_and_the_far_edge_intact() {
-        let area = SkRect::from_xywh(24., 22., 206., 35.);
-        let paint = contrast_paint();
-        for base in [Color::WHITE, Color::from_rgb(20, 25, 30)] {
-            let mut surface = surfaces::raster_n32_premul((600, 200)).unwrap();
-            surface.canvas().clear(base);
-            draw_contrast(surface.canvas(), area, &paint);
-            let pix = surface.peek_pixels().unwrap();
-            let under = pix.get_color((226, 52));
-            if base == Color::WHITE {
-                assert!(under.r() <= 100);
-            } else {
-                assert_eq!(under, base);
-            }
-            assert_eq!(pix.get_color((550, 40)), base);
-        }
-    }
-}

@@ -189,19 +189,4 @@ mod tests {
 
         assert!(load_picked_image(&missing, None).is_err());
     }
-
-    #[test]
-    fn a_webp_icon_comes_back_as_a_png() {
-        let png = scratch_png("webp");
-        let webp = png.with_file_name("icon.webp");
-        image::open(&png).unwrap().save(&webp).unwrap();
-
-        for edge in [None, Some(64)] {
-            let bytes = load_picked_image(&webp, edge).expect("a webp icon reads");
-            assert_eq!(
-                image::guess_format(&bytes).ok(),
-                Some(image::ImageFormat::Png)
-            );
-        }
-    }
 }

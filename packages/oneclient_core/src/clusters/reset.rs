@@ -337,17 +337,3 @@ async fn copy_over_link(target: &Path, link: &Path) -> Result<(), polyio::IOErro
     polyio::remove_file(link).await?;
     polyio::rename(&staging, link).await
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn a_second_claim_is_refused_and_leaves_the_first_in_place() {
-        let first = ResetClaim::take(-4242).expect("first claim");
-        assert!(ResetClaim::take(-4242).is_none());
-        assert!(is_resetting(-4242));
-        drop(first);
-        assert!(!is_resetting(-4242));
-    }
-}

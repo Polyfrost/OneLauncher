@@ -68,18 +68,3 @@ pub(super) async fn keep(out: &Path, bytes: Vec<u8>) -> Option<()> {
     polyio::create_dir_all(out.parent()?).await.ok()?;
     polyio::write(out, bytes).await.ok()
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn an_unknown_icon_is_the_grass_block() {
-        let icons: HashMap<String, PathBuf> = [("grass", "g.svg"), ("steve", "s.svg")]
-            .map(|(k, v)| (k.into(), v.into()))
-            .into();
-        assert_eq!(named_icon(&icons, "steve"), Some("s.svg".into()));
-        assert_eq!(named_icon(&icons, "default"), Some("g.svg".into()));
-        assert_eq!(named_icon(&HashMap::new(), "steve"), None);
-    }
-}

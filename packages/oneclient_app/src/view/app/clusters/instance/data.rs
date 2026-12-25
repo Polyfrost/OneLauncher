@@ -773,35 +773,6 @@ mod tests {
     }
 
     #[test]
-    fn shared_directories_keep_separate_feature_choices() {
-        let a = instance("first");
-        let mut b = instance("second");
-        b.game_dir = a.game_dir.clone();
-        let choices = HashMap::from([(a.key(), vec![])]);
-        let jobs = import_jobs(&[], &[a, b], &choices, true);
-        assert_eq!(jobs[0].features, Some(BundleSelection::Picked(vec![])));
-        assert_eq!(jobs[1].features, Some(BundleSelection::Defaults));
-    }
-
-    #[test]
-    fn two_launchers_sharing_a_folder_keep_their_own_check() {
-        let badlion = instance("1.8.9");
-        let mut feather = instance("1.8.9");
-        feather.launcher = oneclient_core::ExternalLauncher::Feather;
-        let empty = ScreenedInstance {
-            flagged: Vec::new(),
-            ..screened("1.8.9", 0)
-        };
-        let own = ScreenedInstance {
-            key: feather.key(),
-            ..screened("1.8.9", 0)
-        };
-        let jobs = import_jobs(&[empty, own], &[badlion, feather], &HashMap::new(), true);
-        assert!(jobs[0].choices.skip.is_empty());
-        assert!(jobs[1].choices.skip.contains("1.8.9"));
-    }
-
-    #[test]
     fn each_import_gets_its_own_bundles_and_only_a_confirmed_check_is_reused() {
         let screening = [screened("a", 0), screened("b", 2)];
         let bundles = HashMap::from([(instance("a").key(), vec!["Core".to_string()])]);

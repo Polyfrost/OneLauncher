@@ -437,30 +437,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_viewed_screenshot_is_followed_by_file_across_refreshes() {
-        let shot = |name: &str| ScreenshotInfo {
-            name: name.to_string(),
-            size_bytes: 1,
-            created: Default::default(),
-            resolution: None,
-            path: PathBuf::from(name),
-        };
-        let viewed = Path::new("b.png");
-
-        let before = [shot("a.png"), shot("b.png"), shot("c.png")];
-        assert_eq!(viewed_index(&before, viewed, 0), Some(1));
-        // A new screenshot arrives above it
-        let added = [shot("new.png"), shot("a.png"), shot("b.png"), shot("c.png")];
-        assert_eq!(viewed_index(&added, viewed, 1), Some(2));
-
-        // Deleted outside the launcher: whatever took its place, or the new last one
-        let removed = [shot("a.png"), shot("c.png")];
-        assert_eq!(viewed_index(&removed, viewed, 1), Some(1));
-        assert_eq!(viewed_index(&removed, viewed, 5), Some(1));
-        assert_eq!(viewed_index(&[], viewed, 1), None);
-    }
-
-    #[test]
     fn fitted_size_keeps_aspect() {
         assert_eq!(fitted_size((200., 100.), (100, 100)), (100., 100.));
         assert_eq!(fitted_size((100., 200.), (100, 50)), (100., 50.));

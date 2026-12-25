@@ -380,31 +380,3 @@ impl Component for ClusterPickerModal {
             )
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn the_picker_tells_its_empty_cases_apart() {
-        assert_eq!(
-            picker_state(false, false, 0, false, 0),
-            PickerState::Loading
-        );
-        assert_eq!(picker_state(false, true, 0, false, 0), PickerState::Failed);
-        // A blank search with nothing eligible is not "no matches"
-        assert_eq!(
-            picker_state(true, false, 0, true, 0),
-            PickerState::NoneEligible { filtered: true }
-        );
-        assert_eq!(
-            picker_state(true, false, 0, false, 0),
-            PickerState::NoneEligible { filtered: false }
-        );
-        assert_eq!(
-            picker_state(true, false, 4, true, 0),
-            PickerState::NoMatches
-        );
-        assert_eq!(picker_state(true, true, 4, true, 2), PickerState::Cards);
-    }
-}

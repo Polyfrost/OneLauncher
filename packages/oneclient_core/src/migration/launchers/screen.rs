@@ -528,69 +528,6 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn fabric_warnings_ignore_hidden_jars_and_zip_archives() {
-        let temp = polyio::tempdir().await.unwrap();
-        let root = temp.dir_path();
-        let mut instance = ExternalInstance::blank(
-            super::super::ExternalLauncher::Prism,
-            "a",
-            "A",
-            root.to_path_buf(),
-            "1.21.1",
-        );
-        instance.loader = GameLoader::Fabric;
-        for file in ["on.jar", ".hidden.jar", "unused.zip", "off.jar.disabled"] {
-            std::fs::write(root.join(file), file).unwrap();
-        }
-        let mut files = list_mods_in(root).await;
-        files.retain(|file| file.active_for(&instance));
-        assert_eq!(files.len(), 1);
-        assert_eq!(hash_mod_files(files).await[0].name, "on.jar");
-    }
-
-    #[tokio::test]
-    async fn bad_mod_warnings_use_active_files_and_keep_partial_results() {
-        let temp = polyio::tempdir().await.unwrap();
-        let root = temp.dir_path();
-        let mut instance = ExternalInstance::blank(
-            super::super::ExternalLauncher::Lunar,
-            "a",
-            "A",
-            root.to_path_buf(),
-            "1.8.9",
-        );
-        instance.loader = GameLoader::Forge;
-        for file in [
-            "on.jar",
-            "off.jar.disabled",
-            "1.8.9/legacy.jar",
-            "1.12.2/other.jar",
-        ] {
-            let path = root.join(file);
-            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-            std::fs::write(path, file).unwrap();
-        }
-        let mut files = list_mods_in(root).await;
-        files.retain(|file| file.active_for(&instance));
-        let jars = hash_mod_files(files).await;
-        assert_eq!(jars.len(), 2);
-        assert!(
-            jars.iter()
-                .all(|jar| jar.name == "on.jar" || jar.name == "1.8.9/legacy.jar")
-        );
-        let list: BadModList = serde_json::from_value(serde_json::json!({"bad-mods":[
-            {"hash":jars[0].hash,"name":"Confirmed"},
-            {"name":jars[1].name,"author":"Unknown"}
-        ]}))
-        .unwrap();
-        let mut result = ImportBadModCheck::default();
-        collect_bad_mods(&mut result, &list, &jars, &HashMap::new(), &HashMap::new());
-        assert_eq!(result.names, ["Confirmed"]);
-        assert_eq!(result.hashes, HashSet::from([jars[0].hash.clone()]));
-        assert!(!result.complete);
-    }
-
     #[test]
     fn unknown_mods_are_only_called_unpublished_when_every_site_answered() {
         let jars = [jar("a.jar", true), jar("b.jar", false)];

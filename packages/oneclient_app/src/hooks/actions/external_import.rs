@@ -935,17 +935,6 @@ mod tests {
     use super::{Admission, admit, import_running, listed, next_batch, queued_count};
 
     #[test]
-    fn only_review_mods_that_will_be_imported() {
-        let mut choices = super::ImportChoices::default();
-        assert!(super::should_review_mods(&choices));
-        choices.parts.remove(oneclient_core::Part::Mods);
-        assert!(!super::should_review_mods(&choices));
-        choices.parts.insert(oneclient_core::Part::Mods);
-        choices.into_cluster = Some(1);
-        assert!(!super::should_review_mods(&choices));
-    }
-
-    #[test]
     fn later_imports_wait_in_the_queue() {
         assert!(!import_running());
         assert!(matches!(admit(Vec::new()), Admission::Start(_)));

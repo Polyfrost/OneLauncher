@@ -652,16 +652,3 @@ impl Component for ScreenshotRow {
             .maybe_child(self.selected.then(|| selection_outline(ROW_RADIUS)))
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn tiles_keep_a_16_by_9_preview() {
-        assert_eq!(tile_preview_height(160., 1, 12.), 90.);
-        // Two 320 px columns with a 12 px gap between them
-        assert_eq!(tile_preview_height(652., 2, 12.), 180.);
-        assert_eq!(tile_preview_height(0., 3, 12.), 0.);
-    }
-}

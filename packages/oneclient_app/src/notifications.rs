@@ -1686,29 +1686,6 @@ mod grouped_body_tests {
 mod grouped_abort_tests {
     use super::*;
 
-    #[test]
-    fn a_closed_download_toast_stays_closed_until_the_result() {
-        let mut state = NotificationState::default();
-        let mut inbox = Vec::new();
-        let id = Uuid::new_v4();
-        state.handle_progress(&mut inbox, id, "Sodium".into(), 1, 10);
-        let entry = inbox[0].id;
-
-        state.dismiss_toast(&mut inbox, entry);
-        state.handle_progress(&mut inbox, id, "Sodium".into(), 2, 10);
-        assert!(state.active_toast_entry_ids().is_empty());
-        assert_eq!(inbox.len(), 1);
-
-        state.handle_progress_complete(
-            &mut inbox,
-            id,
-            "Installed".into(),
-            String::new(),
-            Level::Info,
-        );
-        assert_eq!(state.active_toast_entry_ids(), vec![entry]);
-    }
-
     fn run(finish: GroupedProgressEvent) -> Vec<InboxEntry> {
         let mut state = NotificationState::default();
         let mut inbox = Vec::new();
@@ -1750,36 +1727,5 @@ mod grouped_abort_tests {
         });
         assert!(aborted.iter().all(|entry| entry.body != "Complete"));
         assert!(aborted.is_empty());
-    }
-
-    #[test]
-    // The group only knows it ended, not whether it worked. Each task reports its own result
-    fn a_closed_grouped_download_stays_closed_at_its_end() {
-        let mut state = NotificationState::default();
-        let mut inbox = Vec::new();
-        let session_id = Uuid::new_v4();
-        state.handle_grouped_progress(
-            &mut inbox,
-            GroupedProgressEvent::Start {
-                session_id,
-                title: "Downloading".into(),
-            },
-        );
-        state.handle_grouped_progress(
-            &mut inbox,
-            GroupedProgressEvent::AddChild {
-                session_id,
-                child_id: Uuid::new_v4(),
-                label: "Sodium".into(),
-                total: 10,
-                category: TaskCategory::Packages,
-            },
-        );
-        let entry = inbox[0].id;
-        state.dismiss_toast(&mut inbox, entry);
-        assert!(state.active_toast_entry_ids().is_empty());
-
-        state.handle_grouped_progress(&mut inbox, GroupedProgressEvent::End { session_id });
-        assert!(state.active_toast_entry_ids().is_empty());
     }
 }

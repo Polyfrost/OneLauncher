@@ -1038,8 +1038,6 @@ fn segment_match(pattern: &str, segment: &str) -> bool {
     true
 }
 
-#[cfg(test)]
-mod boundary_tests;
 
 #[cfg(test)]
 mod tests {

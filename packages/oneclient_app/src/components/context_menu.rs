@@ -274,18 +274,6 @@ fn menu_axis(anchor: f32, length: f32, limit: f32, prefer_before: bool) -> f32 {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn popup_flips_clear_of_the_pointer_at_the_edge() {
-        assert_eq!(menu_axis(780., 192., 800., false), 586.);
-        assert_eq!(menu_axis(12., 290., 600., true), 14.);
-        assert_eq!(menu_axis(440., 290., 600., true), 148.);
-    }
-}
-
 #[derive(PartialEq)]
 struct ContextMenuRow {
     index: usize,

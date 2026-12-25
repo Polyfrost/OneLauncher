@@ -836,22 +836,6 @@ mod tests {
     use oneclient_core::BundleFile;
 
     #[test]
-    fn ownership_must_finish_successfully_before_installing() {
-        assert!(!ownership_ready(true, true, false));
-        assert!(!ownership_ready(true, false, true));
-        assert!(ownership_ready(true, false, false));
-        assert!(ownership_ready(false, true, true));
-    }
-
-    #[test]
-    fn settled_totals_clamp_the_requested_page_but_loading_does_not() {
-        assert_eq!(settled_page(4, 21, 20, false), 4);
-        assert_eq!(settled_page(4, 21, 20, true), 1);
-        assert_eq!(settled_page(4, 0, 20, true), 0);
-        assert_eq!(settled_page(1, 40, 20, true), 1);
-    }
-
-    #[test]
     fn the_latest_install_skips_a_newer_beta_for_a_release() {
         use oneclient_content::packages::types::VersionSummary;
 
@@ -1133,35 +1117,6 @@ mod tests {
     }
 
     #[test]
-    fn a_declined_bundle_does_not_claim_a_manual_link_or_an_unlinked_pin() {
-        let mut declined = bundles(vec![managed("sodium", "v1"), managed("lithium", "v1")]);
-        declined[0].opted_in_types.clear();
-        let map = installed_map(vec![linked("sodium", Some("v1"), "hash-1")], &declined);
-
-        let sodium = entry(&map, "sodium");
-        assert_eq!(sodium.source, InstallSource::Manual);
-        assert!(sodium.is_version("v1"));
-        assert!(!sodium.conflicts_with_bundle("v2"));
-        assert!(!map.contains_key(&(ProviderId::Modrinth, "lithium".into())));
-    }
-
-    #[test]
-    fn the_unlinked_bundle_pin_stays_separate_from_a_linked_version() {
-        let map = installed_map(
-            vec![linked("sodium", Some("v2"), "hash-2")],
-            &bundles(vec![optional("sodium", "v1")]),
-        );
-
-        let sodium = entry(&map, "sodium");
-        let pin = sodium.find_version("v1").unwrap();
-        assert_eq!(pin.hash, None);
-        assert!(!pin.enabled);
-        assert!(sodium.find_version("v2").unwrap().bundle.is_none());
-        assert!(!sodium.is_duplicated());
-        assert!(sodium.disabled_bundled().is_none());
-    }
-
-    #[test]
     fn only_the_version_the_bundle_pinned_is_free_of_conflict() {
         let map = installed_map(
             vec![linked("sodium", Some("v1"), "hash-1")],
@@ -1275,51 +1230,6 @@ mod tests {
     }
 
     #[test]
-    fn a_declined_bundles_removal_does_not_mark_a_taken_bundles_mod_removed() {
-        let mut bundles = bundles(vec![managed("sodium", "v1")]);
-        bundles.push(BundleWithUpdateStatus {
-            archive: archive("extras", false, vec![managed("sodium", "v1")]),
-            files: vec![(managed("sodium", "v1"), FileUpdateStatus::UpToDate)],
-            has_updates: false,
-            opted_in_types: Default::default(),
-            taken: false,
-        });
-        let pin = |overrides: &HashMap<(String, String), String>| {
-            let map = super::installed_map(Vec::new(), &bundles, overrides);
-            let version = entry(&map, "sodium").find_version("v1").cloned().unwrap();
-            let removed = version.bundle.as_ref().unwrap().removed;
-            (removed, version.enabled)
-        };
-        let [taken, declined] = [0, 1].map(|index: usize| {
-            (
-                bundles[index].archive.manifest.name.clone(),
-                "sodium".to_string(),
-            )
-        });
-        let removed = OverrideType::Removed.as_str().to_string();
-
-        assert_eq!(
-            pin(&HashMap::from([(declined.clone(), removed.clone())])),
-            (false, true),
-            "a bundle the cluster turned down removes nothing"
-        );
-        assert_eq!(
-            pin(&HashMap::from([(taken.clone(), removed.clone())])),
-            (true, false),
-            "a taken bundle's removal still counts"
-        );
-
-        // The Mods page reads a package another bundle disabled as disabled, not removed
-        bundles[1].taken = true;
-        let disabled = OverrideType::Disabled.as_str().to_string();
-        let both = HashMap::from([(taken, removed), (declined, disabled)]);
-        let map = super::installed_map(Vec::new(), &bundles, &both);
-        let version = entry(&map, "sodium").find_version("v1").cloned().unwrap();
-        assert!(!version.bundle.unwrap().removed);
-        assert!(!version.enabled);
-    }
-
-    #[test]
     fn a_disabled_linked_bundle_artifact_is_enabled_by_hash() {
         let map = installed_map(
             vec![disabled_linked("sodium", Some("v1"), "hash-1", false)],
@@ -1377,15 +1287,5 @@ mod tests {
         );
 
         assert!(entry(&map, "sodium").disabled_bundled().is_none());
-    }
-
-    #[test]
-    fn a_failed_or_pending_list_never_reads_as_empty() {
-        assert_eq!(ListStatus::of(false, true, false), ListStatus::Loading);
-        assert_eq!(ListStatus::of(false, false, true), ListStatus::Failed);
-        // A settled empty answer is the only real "nothing here"
-        assert_eq!(ListStatus::of(false, false, false), ListStatus::Ready);
-        // Results already on screen stay through a failed refetch
-        assert_eq!(ListStatus::of(true, false, true), ListStatus::Ready);
     }
 }

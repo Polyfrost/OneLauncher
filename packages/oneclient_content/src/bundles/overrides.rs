@@ -159,7 +159,7 @@ pub async fn release_bundle_overrides(
         if !polyio::try_exists(&dest).await? {
             continue;
         }
-        // A read-only or locked file stays: failing here would block every launch
+        // A locked file stays: failing here would block every launch
         if sha1_file(&dest).await.is_ok_and(|disk| disk == hash)
             && polyio::remove_file(&dest).await.is_ok()
         {

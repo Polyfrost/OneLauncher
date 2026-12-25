@@ -240,11 +240,12 @@ impl Worker {
             Err(err) => {
                 tracing::debug!("Discord RPC connect failed (is Discord running?): {err}");
                 if matches!(err, Error::IPCConnectionFailed)
-                    && let Some(on_access_denied) =
-                        self.on_access_denied.take_if(|_| pipe_access_denied())
+                    && let Some(on_access_denied) = self
+                        .on_access_denied
+                        .take_if(|_| own_discord_refuses_access())
                 {
                     tracing::warn!(
-                        "Discord RPC pipe refused access, Discord is probably running as administrator or under another account"
+                        "Discord RPC pipe refused access, Discord is probably running as administrator"
                     );
                     on_access_denied();
                 }
@@ -270,7 +271,7 @@ impl Worker {
 }
 
 #[cfg(windows)]
-fn pipe_access_denied() -> bool {
+fn own_discord_refuses_access() -> bool {
     use std::os::windows::fs::OpenOptionsExt;
 
     (0..10).any(|i| {
@@ -278,10 +279,38 @@ fn pipe_access_denied() -> bool {
             .access_mode(0x3)
             .open(format!(r"\\?\pipe\discord-ipc-{i}"))
             .is_err_and(|err| err.kind() == std::io::ErrorKind::PermissionDenied)
+    }) && discord_runs_in_own_session()
+}
+
+/// Every signed-in account shares the pipe names, so the refusal can come from someone else's Discord
+#[cfg(windows)]
+fn discord_runs_in_own_session() -> bool {
+    use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, System};
+
+    let mut system = System::new();
+    system.refresh_processes_specifics(ProcessesToUpdate::All, true, ProcessRefreshKind::nothing());
+    let Some(own_session) = sysinfo::get_current_pid()
+        .ok()
+        .and_then(|pid| system.process(pid))
+        .and_then(sysinfo::Process::session_id)
+    else {
+        return false;
+    };
+
+    system.processes().values().any(|process| {
+        [
+            "Discord.exe",
+            "DiscordPTB.exe",
+            "DiscordCanary.exe",
+            "DiscordDevelopment.exe",
+        ]
+        .iter()
+        .any(|name| process.name().eq_ignore_ascii_case(name))
+            && process.session_id() == Some(own_session)
     })
 }
 
 #[cfg(not(windows))]
-fn pipe_access_denied() -> bool {
+fn own_discord_refuses_access() -> bool {
     false
 }

@@ -1973,7 +1973,7 @@
   "oneclient.disable.title.one": "%s is needed by other packages",
   "oneclient.disable.title.optional": "Other packages use %s",
   "oneclient.disable.title.other": "%s are needed by other packages",
-  "oneclient.discord.access_denied.body": "Discord seems to be running as administrator or under another Windows account, so OneClient can't show your activity. Fully quit Discord, then open it normally.",
+  "oneclient.discord.access_denied.body": "Discord seems to be running as administrator, so OneClient can't show your activity. Fully quit Discord, then open it normally.",
   "oneclient.discord.access_denied.title": "Can't connect to Discord",
   "oneclient.discord.presence.idle_details": "Idle",
   "oneclient.discord.presence.idle_state": "In the launcher",

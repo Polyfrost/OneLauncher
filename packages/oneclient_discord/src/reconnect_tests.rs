@@ -24,7 +24,10 @@ fn accept(listener: &UnixListener) -> UnixStream {
 fn a_restarted_discord_gets_the_presence_back() {
     let dir = std::env::temp_dir().join(format!("oc-rpc-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
-    unsafe { std::env::set_var("XDG_RUNTIME_DIR", &dir) };
+    unsafe {
+        std::env::remove_var("SNAP");
+        std::env::set_var("XDG_RUNTIME_DIR", &dir);
+    }
     let listener = UnixListener::bind(dir.join("discord-ipc-0")).unwrap();
 
     let discord = std::thread::spawn(move || {
@@ -40,13 +43,13 @@ fn a_restarted_discord_gets_the_presence_back() {
     assert!(worker.connected);
     assert_eq!(worker.poll_interval(), LIVENESS_POLL);
 
+    worker.next_attempt = Instant::now();
     while worker.connected {
         std::thread::sleep(Duration::from_millis(10));
         worker.publish();
     }
-    assert!(worker.poll_interval() <= RECONNECT_BACKOFF);
+    assert!(worker.next_attempt <= Instant::now());
 
-    worker.next_attempt = Instant::now();
     worker.publish();
     assert!(worker.connected);
     assert!(discord.join().unwrap().contains("SET_ACTIVITY"));

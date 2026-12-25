@@ -17,7 +17,7 @@ use crate::{
 
 #[derive(Debug, Clone, Subcommand)]
 pub enum CliCommand {
-    /// Set OneClient up for the first time, or finish setting it up
+    /// Set the launcher up for the first time, or finish setting it up
     Setup(SetupArgs),
     /// Bring in a modpack, a shared cluster or another launcher's game folders
     #[command(subcommand)]
@@ -27,7 +27,7 @@ pub enum CliCommand {
     /// Commands for every cluster: list, create, shared folder groups
     #[command(subcommand)]
     Clusters(ClustersCommand),
-    /// Everything about one cluster: `oneclient cluster <cluster> <command>`
+    /// Everything about one cluster: `cluster <cluster> <command>`
     #[command(visible_alias = "c")]
     Cluster(ClusterScope),
     /// Find mods, resource packs, shaders and data packs, add them with `cluster <c> package add`
@@ -63,7 +63,7 @@ pub enum CliCommand {
         #[command(subcommand)]
         action: Option<TermsCommand>,
     },
-    /// Show what changed in the latest OneClient release
+    /// Show what changed in the latest release
     Changelog {
         /// Every release instead of only the latest
         #[arg(long)]
@@ -71,11 +71,11 @@ pub enum CliCommand {
     },
     /// Print version and system details for bug reports
     Info,
-    /// Check for a OneClient update
+    /// Check for a launcher update
     SelfUpdate,
-    /// Bring the OneClient window to the front
+    /// Bring the launcher window to the front
     Focus,
-    /// Quit OneClient
+    /// Quit the launcher
     Quit,
 }
 

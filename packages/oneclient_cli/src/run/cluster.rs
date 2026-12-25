@@ -106,7 +106,7 @@ pub enum ClusterCommand {
         #[arg(value_enum, default_value_t = Folder::Game)]
         folder: Folder,
     },
-    /// Show or change the cluster's game settings, the ones it does not set follow `oneclient config`
+    /// Show or change the cluster's game settings, the ones it does not set follow `config`
     #[command(name = "config")]
     Settings {
         #[arg(skip)]
@@ -177,7 +177,7 @@ pub enum ClusterCommand {
         #[arg(skip)]
         cluster: String,
     },
-    /// Save a cluster as a .mrpack that OneClient and other launchers can open
+    /// Save a cluster as a .mrpack that this and other launchers can open
     Export {
         #[arg(skip)]
         cluster: String,
@@ -906,14 +906,14 @@ fn app_exe() -> anyhow::Result<PathBuf> {
     if let Some(exe) = shortcut::packaged_launcher_exe() {
         return Ok(exe);
     }
-    let name = if cfg!(windows) {
-        "oneclient_app.exe"
-    } else {
-        "oneclient_app"
-    };
+    let name = format!(
+        "{}{}",
+        oneclient_common::identity::current().binary,
+        std::env::consts::EXE_SUFFIX
+    );
     let exe = std::env::current_exe()?
         .parent()
-        .map(|dir| dir.join(name))
+        .map(|dir| dir.join(&name))
         .filter(|exe| exe.is_file())
         .with_context(|| format!("could not find {name} next to oneclient"))?;
     Ok(dunce::canonicalize(&exe).unwrap_or(exe))

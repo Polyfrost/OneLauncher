@@ -5,6 +5,7 @@ use oneclient_db::dao::{bundle as bundle_dao, cluster as cluster_dao};
 use crate::LauncherResult;
 use crate::state::LauncherState;
 use oneclient_common::domain::GameLoader;
+use oneclient_common::identity;
 use oneclient_common::version::format_mc_version;
 
 use oneclient_cluster::Cluster;
@@ -12,6 +13,10 @@ use oneclient_cluster::CreateClusterOptions;
 
 #[tracing::instrument(skip(state))]
 pub async fn ensure_from_bundles(state: &LauncherState) -> LauncherResult<Vec<Cluster>> {
+    if !identity::current().provisions_clusters {
+        return Ok(Vec::new());
+    }
+
     let groups = bundle_dao::list_distinct_version_loaders(&state.services.db).await?;
     let mut created = Vec::new();
 
@@ -73,6 +78,10 @@ pub async fn ensure_from_bundles(state: &LauncherState) -> LauncherResult<Vec<Cl
 
 #[tracing::instrument(skip(state))]
 pub async fn ensure_from_versions(state: &LauncherState) -> LauncherResult<Vec<Cluster>> {
+    if !identity::current().provisions_clusters {
+        return Ok(Vec::new());
+    }
+
     let metadata = state
         .versions
         .metadata(&state.services.requester.config().meta_url_base)

@@ -45,7 +45,7 @@ pub enum ShareCommand {
         #[arg(skip)]
         cluster: String,
     },
-    /// Import a shared cluster by its code or link, see `oneclient import`
+    /// Import a shared cluster by its code or link, see `import`
     #[command(skip)]
     Import {
         code: String,

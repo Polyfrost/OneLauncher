@@ -2,6 +2,7 @@ use std::collections::HashMap;
 use std::io::{BufRead, IsTerminal, Write};
 
 use indicatif::{MultiProgress, ProgressBar, ProgressStyle};
+use oneclient_common::identity;
 use oneclient_events::{
     Answer, ChoiceInput, CrashModAction, CrashModIssueKind, CrashRemedy, Event, EventReceiver,
     GameCrash, GameEvent, GroupedProgressEvent, Level, Notification, ProgressEvent, PromptRequest,
@@ -41,7 +42,7 @@ pub fn spawn(mut events: EventReceiver) {
 
         let mut flats: HashMap<Uuid, ProgressBar> = HashMap::new();
         let mut groups: HashMap<Uuid, Group> = HashMap::new();
-        let say = |text: String| bars.suspend(|| eprintln!("{}", crate::term::sanitize(&text)));
+        let say = |text: String| bars.suspend(|| eprintln!("{}", super::term::sanitize(&text)));
 
         while let Some(event) = events.recv().await {
             match event {
@@ -80,7 +81,7 @@ pub fn spawn(mut events: EventReceiver) {
                         bar.set_style(flat.clone());
                         bar
                     });
-                    bar.set_message(crate::term::sanitize(&label));
+                    bar.set_message(super::term::sanitize(&label));
                     bar.set_length(total);
                     bar.set_position(current);
                 }
@@ -103,7 +104,7 @@ pub fn spawn(mut events: EventReceiver) {
                     GroupedProgressEvent::Start { session_id, title } => {
                         let bar = bars.add(ProgressBar::new(1));
                         bar.set_style(parent.clone());
-                        bar.set_message(crate::term::sanitize(&title));
+                        bar.set_message(super::term::sanitize(&title));
                         groups.insert(
                             session_id,
                             Group {
@@ -122,7 +123,7 @@ pub fn spawn(mut events: EventReceiver) {
                         if let Some(group) = groups.get_mut(&session_id) {
                             let bar = bars.insert_after(&group.parent, ProgressBar::new(total));
                             bar.set_style(child.clone());
-                            bar.set_message(crate::term::sanitize(&label));
+                            bar.set_message(super::term::sanitize(&label));
                             group.children.insert(child_id, (bar, 0, total));
                             group.refresh();
                         }
@@ -207,6 +208,7 @@ fn crash_report(crash: &GameCrash) -> String {
         lines.push(format!("Suspected mods: {}", crash.suspects.join(", ")));
     }
 
+    let cli = identity::current().cli;
     let mut fixes = Vec::new();
     for issue in &crash.mod_issues {
         let kind = match issue.kind {
@@ -229,10 +231,10 @@ fn crash_report(crash: &GameCrash) -> String {
         for row in std::iter::once(&issue.target).chain(&issue.sources) {
             fixes.extend(row.action.as_ref().map(|action| match action {
                 CrashModAction::Enable { hash } => {
-                    format!("oneclient cluster {id} package enable {hash}")
+                    format!("{cli} cluster {id} package enable {hash}")
                 }
                 CrashModAction::Install { mod_id, .. } => {
-                    format!("oneclient cluster {id} package add {mod_id} --mod-id")
+                    format!("{cli} cluster {id} package add {mod_id} --mod-id")
                 }
             }));
         }
@@ -256,13 +258,13 @@ fn crash_report(crash: &GameCrash) -> String {
     }
 
     fixes.extend(crash.remedy.map(|remedy| match remedy {
-        CrashRemedy::VerifyFiles => format!("oneclient cluster {id} repair"),
-        CrashRemedy::RaiseMemory => format!("oneclient cluster {id} config set memory <MB>"),
-        CrashRemedy::OpenJavaSettings => "oneclient java list".to_string(),
-        CrashRemedy::OpenMods => format!("oneclient cluster {id} package list"),
+        CrashRemedy::VerifyFiles => format!("{cli} cluster {id} repair"),
+        CrashRemedy::RaiseMemory => format!("{cli} cluster {id} config set memory <MB>"),
+        CrashRemedy::OpenJavaSettings => format!("{cli} java list"),
+        CrashRemedy::OpenMods => format!("{cli} cluster {id} package list"),
     }));
-    fixes.push(format!("oneclient cluster {id} log show"));
-    fixes.push(format!("oneclient cluster {id} log upload"));
+    fixes.push(format!("{cli} cluster {id} log show"));
+    fixes.push(format!("{cli} cluster {id} log upload"));
     lines.push("Try:".to_string());
     lines.extend(
         fixes
@@ -276,10 +278,10 @@ fn crash_report(crash: &GameCrash) -> String {
 fn ask(request: &PromptRequest) -> Option<Answer> {
     eprintln!(
         "\n{}",
-        console::style(crate::term::sanitize(&request.title)).bold()
+        console::style(super::term::sanitize(&request.title)).bold()
     );
     if !request.body.is_empty() {
-        eprintln!("{}", crate::term::sanitize(&request.body));
+        eprintln!("{}", super::term::sanitize(&request.body));
     }
     if !std::io::stdin().is_terminal() {
         eprintln!("No terminal to answer on, declining");
@@ -287,10 +289,10 @@ fn ask(request: &PromptRequest) -> Option<Answer> {
     }
 
     for (n, choice) in request.choices.iter().enumerate() {
-        eprintln!("  {}) {}", n + 1, crate::term::sanitize(&choice.label));
+        eprintln!("  {}) {}", n + 1, super::term::sanitize(&choice.label));
     }
     let dismiss = request.dismiss.as_deref().unwrap_or("Cancel");
-    eprintln!("  0) {}", crate::term::sanitize(dismiss));
+    eprintln!("  0) {}", super::term::sanitize(dismiss));
 
     let pick = loop {
         let line = read_line("Choose: ")?;

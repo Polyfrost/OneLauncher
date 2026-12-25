@@ -165,7 +165,7 @@ impl Default for LauncherSettings {
             start_maximized: false,
             window_frame_fix: None,
             animations_enabled: true,
-            theme: "dark".to_string(),
+            theme: oneclient_common::identity::current().default_theme.to_string(),
             accent_color: None,
             language: None,
             view_states: BTreeMap::new(),

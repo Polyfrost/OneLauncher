@@ -48,7 +48,7 @@ fn current() -> Option<&'static str> {
 fn header(stage: &str) -> String {
     format!(
         "{}\n{} {}\nstage: {stage}\n",
-        oneclient_common::constants::LAUNCHER_LABEL,
+        oneclient_common::identity::label(),
         std::env::consts::OS,
         std::env::consts::ARCH,
     )

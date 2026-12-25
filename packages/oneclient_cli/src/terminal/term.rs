@@ -1,7 +1,7 @@
 use std::io::{BufRead, IsTerminal, Write};
 use std::process::{Command, Stdio};
 
-use oneclient_cli::Reply;
+use crate::Reply;
 
 pub fn print_reply(reply: Reply) {
     match reply {

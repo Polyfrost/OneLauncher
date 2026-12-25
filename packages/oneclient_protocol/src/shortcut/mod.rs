@@ -15,9 +15,9 @@ use windows as imp;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
+use oneclient_common::identity;
 
 const MAX_STEM: usize = 96;
-const FALLBACK_STEM: &str = "OneClient";
 const MAX_COLLISIONS: usize = 20;
 #[cfg(any(target_os = "macos", windows))]
 const ICON_EDGE: u32 = 256;
@@ -66,7 +66,7 @@ pub fn launcher_exe() -> Result<PathBuf> {
     if let Some(path) = packaged_launcher_exe() {
         return Ok(path);
     }
-    let exe = std::env::current_exe().context("couldn't locate the OneClient executable")?;
+    let exe = std::env::current_exe().context("couldn't locate the launcher executable")?;
     Ok(dunce::canonicalize(&exe).unwrap_or(exe))
 }
 
@@ -144,13 +144,13 @@ fn file_stem(name: &str) -> String {
 
     let trimmed = replaced.trim().trim_end_matches(['.', ' ']).trim();
     if trimmed.is_empty() {
-        return FALLBACK_STEM.to_string();
+        return identity::current().name.to_string();
     }
 
     let truncated: String = trimmed.chars().take(MAX_STEM).collect();
     let truncated = truncated.trim_end().trim_end_matches('.').to_string();
     if truncated.is_empty() {
-        return FALLBACK_STEM.to_string();
+        return identity::current().name.to_string();
     }
 
     if RESERVED.iter().any(|r| r.eq_ignore_ascii_case(&truncated)) {
@@ -194,9 +194,9 @@ mod tests {
 
     #[test]
     fn a_name_that_is_all_illegal_falls_back() {
-        assert_eq!(file_stem("   "), FALLBACK_STEM);
-        assert_eq!(file_stem(""), FALLBACK_STEM);
-        assert_eq!(file_stem("..."), FALLBACK_STEM);
+        assert_eq!(file_stem("   "), identity::current().name);
+        assert_eq!(file_stem(""), identity::current().name);
+        assert_eq!(file_stem("..."), identity::current().name);
     }
 
     #[test]

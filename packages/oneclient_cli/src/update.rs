@@ -7,7 +7,7 @@ pub const UPDATER_ENDPOINT: &str =
 pub const RELEASES_URL: &str = "https://github.com/Polyfrost/OneLauncher/releases/latest";
 
 pub fn can_self_update() -> bool {
-    if cfg!(debug_assertions) {
+    if cfg!(debug_assertions) || !oneclient_common::identity::current().self_updates {
         return false;
     }
 
@@ -28,6 +28,10 @@ pub fn can_self_update() -> bool {
 }
 
 pub fn check_for_update() -> anyhow::Result<Option<Update>> {
+    if !oneclient_common::identity::current().self_updates {
+        return Ok(None);
+    }
+
     let current: cargo_packager_updater::semver::Version = env!("CARGO_PKG_VERSION").parse()?;
     let config = Config {
         endpoints: vec![UPDATER_ENDPOINT.parse()?],

@@ -1,12 +1,13 @@
 use std::sync::Arc;
 
+use crate::ipc::{self, Incoming, Listener};
+use crate::{Command, Host, Output, Reply};
 use anyhow::bail;
-use oneclient_cli::ipc::{self, Incoming, Listener};
-use oneclient_cli::{Command, Host, Output, Reply};
+use oneclient_common::identity::{self, Identity};
 use oneclient_common::paths;
 use oneclient_core::LauncherState;
 
-use crate::{events, term};
+use super::{events, term};
 
 pub async fn run(listener: Option<Listener>, command: Command) -> i32 {
     if matches!(command, Command::Recovery(_)) {
@@ -22,12 +23,12 @@ pub async fn run(listener: Option<Listener>, command: Command) -> i32 {
             return 1;
         }
         let (out, replies) = Output::channel();
-        tokio::spawn(oneclient_cli::recover(command, out));
+        tokio::spawn(crate::recover(command, out));
         return print(replies).await;
     }
 
     if let Command::Setup(args) = &command
-        && let Err(err) = oneclient_cli::prepare_setup(args).await
+        && let Err(err) = crate::prepare_setup(args).await
     {
         eprintln!("{} {err:#}", console::style("error:").red());
         return 1;
@@ -44,12 +45,7 @@ pub async fn run(listener: Option<Listener>, command: Command) -> i32 {
     serve(Arc::clone(&state));
 
     let (out, replies) = Output::channel();
-    tokio::spawn(oneclient_cli::run(
-        Host::Headless,
-        Arc::clone(&state),
-        command,
-        out,
-    ));
+    tokio::spawn(crate::run(Host::Headless, Arc::clone(&state), command, out));
 
     let code = print(replies).await;
     ipc::release().await;
@@ -69,14 +65,15 @@ async fn print(mut replies: tokio::sync::mpsc::UnboundedReceiver<Reply>) -> i32 
 }
 
 async fn locate() -> anyhow::Result<()> {
-    if !oneclient_cli::is_set_up() {
-        bail!("OneClient is not set up yet, run `oneclient setup` or open OneClient");
+    if !crate::is_set_up() {
+        let Identity { name, cli, .. } = *identity::current();
+        bail!("{name} is not set up yet, run `{cli} setup` or open {name}");
     }
 
     let settings = oneclient_core::settings::store::load_settings(None).await;
     if let Some(dir) = settings.data_dir {
         if oneclient_core::relocate::incomplete(&dir) {
-            bail!("a move of the game data folder never finished, open OneClient to finish it");
+            bail!("a move of the game data folder never finished, open the launcher to finish it");
         }
         paths::set_data_dir(dir);
     }
@@ -90,7 +87,10 @@ async fn start() -> anyhow::Result<Arc<LauncherState>> {
     events::spawn(receiver);
 
     let state = LauncherState::new(bus).await.map_err(|err| {
-        anyhow::anyhow!("{err:#}, if the database is damaged try `oneclient recovery restore`")
+        anyhow::anyhow!(
+            "{err:#}, if the database is damaged try `{} recovery restore`",
+            identity::current().cli
+        )
     })?;
     oneclient_core::game::recover_sessions(&state).await;
     Ok(state)
@@ -114,16 +114,11 @@ fn serve(state: Arc<LauncherState>) {
                         | Command::Changelog { .. }
                 ) {
                     out.fail(
-                        "another terminal is running a OneClient command, try again once it finishes or open OneClient",
+                        "another terminal is running a command, try again once it finishes or open the launcher",
                     );
                     continue;
                 }
-                tokio::spawn(oneclient_cli::run(
-                    Host::Headless,
-                    Arc::clone(&state),
-                    command,
-                    out,
-                ));
+                tokio::spawn(crate::run(Host::Headless, Arc::clone(&state), command, out));
             }
         }
     });

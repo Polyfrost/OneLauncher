@@ -104,8 +104,9 @@ pub(crate) fn build_socket_client() -> Result<reqwest::Client, reqwest::Error> {
         .http1_only()
         .tls_backend_rustls()
         .user_agent(format!(
-            "OneClient {} ({})",
-            env!("CARGO_PKG_VERSION"),
+            "{} {} ({})",
+            oneclient_common::identity::current().name,
+            oneclient_common::identity::current().version,
             env!("CARGO_PKG_HOMEPAGE")
         ));
 

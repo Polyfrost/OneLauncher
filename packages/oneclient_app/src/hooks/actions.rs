@@ -641,8 +641,12 @@ impl Actions {
             }
             drop(slot);
             actions.set_importing(oneclient_core::busy::import_running());
-            actions.resume_imports();
-            actions.import_external_instances(then);
+            // Setup's own imports go before a modpack that queued up meanwhile
+            if then.is_empty() {
+                actions.resume_imports();
+            } else {
+                actions.import_external_instances(then);
+            }
         });
     }
 

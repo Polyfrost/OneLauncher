@@ -394,6 +394,7 @@ impl Actions {
                 .filter_map(|(job, _)| job.workdir)
                 .collect(),
         );
+        self.resume_imports();
     }
 
     fn notify_import_busy(&self) {
@@ -407,6 +408,7 @@ impl Actions {
     /// hundreds of files, and running them side by side only fights over disk
     pub(super) fn start_external_imports(&self, jobs: Vec<ExternalImportJob>) {
         if jobs.is_empty() {
+            self.resume_imports();
             return;
         }
         if queue().is_none() && import_running() {

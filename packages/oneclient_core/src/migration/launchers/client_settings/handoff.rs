@@ -262,20 +262,7 @@ pub async fn hand_over(
     }
     let path = handoff_path(game_dir, launcher);
     make_room_inside(game_dir, &path).await?;
-    // Older readers only apply global. New readers use sharedGlobal and
-    // the openingOps of whichever profile the player actually selected.
-    let mut wire = serde_json::to_value(&handoff)?;
-    wire["sharedGlobal"] = wire["global"].clone();
-    if let Some(active) = handoff
-        .profiles
-        .iter()
-        .find(|p| p.plan.name == handoff.active)
-    {
-        let mut legacy = handoff.global.clone();
-        legacy.extend_from_slice(&active.plan.opening_ops);
-        wire["global"] = serde_json::to_value(legacy)?;
-    }
-    polyio::write_atomic(&path, serde_json::to_vec_pretty(&wire)?).await?;
+    polyio::write_atomic(&path, serde_json::to_vec_pretty(&handoff)?).await?;
     tracing::info!(
         path = %path.display(),
         profiles = handoff.profiles.len(),

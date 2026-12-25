@@ -80,8 +80,9 @@ async fn classify(
     if state.games.is_active(cluster_id) {
         tracing::info!(
             cluster_id,
+            session = %session.started_at,
             pid = session.pid,
-            "cluster already has an active game; skipping its older session"
+            "cluster already launching or running; skipping this session"
         );
         return None;
     }
@@ -113,6 +114,7 @@ async fn classify(
             if !alive {
                 tracing::info!(
                     cluster_id,
+                    session = %session.started_at,
                     pid,
                     recorded_start = pid_started_at,
                     actual_start = ?actual,
@@ -124,12 +126,20 @@ async fn classify(
         (Some(pid), None) => {
             tracing::info!(
                 cluster_id,
+                session = %session.started_at,
                 pid,
                 "session has no process start time; not re-adopting"
             );
             None
         }
-        (None, _) => None,
+        (None, _) => {
+            tracing::info!(
+                cluster_id,
+                session = %session.started_at,
+                "session has no recorded pid; not re-adopting"
+            );
+            None
+        }
     };
 
     Some((cluster, session, started_at, alive))

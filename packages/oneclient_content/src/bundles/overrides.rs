@@ -159,8 +159,10 @@ pub async fn release_bundle_overrides(
         if !polyio::try_exists(&dest).await? {
             continue;
         }
-        if sha1_file(&dest).await? == hash {
-            polyio::remove_file(&dest).await?;
+        // A read-only or locked file stays: failing here would block every launch
+        if sha1_file(&dest).await.is_ok_and(|disk| disk == hash)
+            && polyio::remove_file(&dest).await.is_ok()
+        {
             report.removed.push(rel);
         } else {
             report.kept_edited.push(rel);
@@ -185,7 +187,9 @@ pub async fn release_bundle_overrides(
         if untouched {
             match compose_merged(root, &rel, Some(&part)).await {
                 Some(bytes) => polyio::write_atomic(&dest, bytes).await?,
-                None => polyio::remove_file(&dest).await?,
+                None => {
+                    polyio::remove_file(&dest).await.ok();
+                }
             }
             report.removed.push(rel);
         } else if polyio::try_exists(&dest).await? {

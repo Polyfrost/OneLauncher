@@ -3,6 +3,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::sync::OnceLock;
 
 use bytes::Bytes;
 use freya::prelude::*;
@@ -12,6 +13,7 @@ use crate::AppAssets;
 use colors::Palette;
 
 pub mod colors;
+pub mod glass;
 
 pub const NAVBAR_HEIGHT_PX: f32 = 80.;
 pub const HOME_PADDING_PX: f32 = 48.;
@@ -22,7 +24,14 @@ const PIXEL_BOOST_MAX: f32 = 2.5;
 const PIXEL_BOOST_END: f32 = 17.;
 const PIXEL_BOOST_RANGE: f32 = 8.;
 
-const BUILTIN_THEMES: [&str; 4] = ["dark", "light", "minecraft-dark", "minecraft-light"];
+const BUILTIN_THEMES: [&str; 6] = [
+    "dark",
+    "light",
+    "polyglass-dark",
+    "polyglass-light",
+    "minecraft-dark",
+    "minecraft-light",
+];
 
 thread_local! {
     static THEMES: RefCell<Vec<Rc<Theme>>> =
@@ -45,6 +54,8 @@ pub struct Theme {
     pub pixel_font_size: Option<f32>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub pixel_icons: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub liquid_glass: bool,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub font_files: BTreeMap<String, Vec<PathBuf>>,
     pub colors: Palette,
@@ -88,16 +99,159 @@ pub fn family_name(name: &str) -> String {
 }
 
 pub fn counterpart(id: &str) -> Option<String> {
-    THEMES.with_borrow(|themes| {
-        let theme = themes.iter().find(|theme| theme.id == id)?;
-        let family = family_name(&theme.name);
-        themes
+    THEMES.with_borrow(|themes| counterpart_in(themes.iter().map(|theme| &**theme), id))
+}
+
+/// The id a theme's other variant would have: `x-dark` pairs with `x-light`, and the built-in
+/// `dark` with `light`
+fn sibling_id(id: &str) -> Option<String> {
+    match id {
+        "dark" => Some("light".into()),
+        "light" => Some("dark".into()),
+        id => id
+            .strip_suffix("-dark")
+            .map(|stem| format!("{stem}-light"))
+            .or_else(|| id.strip_suffix("-light").map(|stem| format!("{stem}-dark"))),
+    }
+}
+
+/// File names that would mark the other variant of `theme`, most specific first: the swapped
+/// `-dark`/`-light` suffix, then for a theme without one the derived `<id>-light`/`<id>-dark`, and
+/// for a suffixed theme its bare stem, which is how a single-file theme and its derived variant pair
+fn filename_candidates(theme: &Theme) -> Vec<String> {
+    let mut candidates: Vec<String> = sibling_id(&theme.id).into_iter().collect();
+    match ["-dark", "-light"]
+        .iter()
+        .find_map(|suffix| theme.id.strip_suffix(suffix))
+    {
+        Some(stem) => candidates.push(stem.to_string()),
+        None => {
+            let other = if theme.colors.light { "dark" } else { "light" };
+            candidates.push(format!("{}-{other}", theme.id));
+        }
+    }
+    candidates
+}
+
+/// Generated ids retain their source so a saved derived variant can still find its original.
+fn derived_source(id: &str) -> Option<&str> {
+    let (source, suffix) = id.rsplit_once("--derived-")?;
+    let (side, number) = suffix
+        .split_once('-')
+        .map_or((suffix, None), |(side, n)| (side, Some(n)));
+    if !matches!(side, "dark" | "light")
+        || number.is_some_and(|n| !n.parse::<u32>().is_ok_and(|n| n >= 2))
+    {
+        return None;
+    }
+    Some(source)
+}
+
+fn legacy_variant_base(theme: &Theme) -> String {
+    let stem = ["-dark", "-light"]
+        .iter()
+        .find_map(|suffix| theme.id.strip_suffix(suffix))
+        .unwrap_or(&theme.id);
+    let other = if theme.colors.light { "dark" } else { "light" };
+    format!("{stem}-{other}")
+}
+
+fn variant_number(id: &str, base: &str) -> Option<u32> {
+    id.strip_prefix(base)?
+        .strip_prefix('-')?
+        .parse()
+        .ok()
+        .filter(|number| *number >= 2)
+}
+
+/// Reserve generated and filename pairs before matching the remaining variants by name.
+/// Assign pairs once for the whole family so every lookup is reciprocal.
+fn counterpart_in<'a>(themes: impl Iterator<Item = &'a Theme> + Clone, id: &str) -> Option<String> {
+    let theme = themes.clone().find(|theme| theme.id == id)?;
+    let family_label = family_name(&theme.name);
+    let mut family: Vec<_> = themes
+        .clone()
+        .filter(|other| {
+            other.is_builtin() == theme.is_builtin() && family_name(&other.name) == family_label
+        })
+        .collect();
+    family.sort_by(|a, b| a.id.cmp(&b.id));
+    let mut pairs = vec![None; family.len()];
+
+    for (i, derived) in family.iter().enumerate() {
+        let Some(source) = derived_source(&derived.id) else {
+            continue;
+        };
+        if let Some(j) = family.iter().position(|original| {
+            original.id == source && original.colors.light != derived.colors.light
+        }) && pairs[i].is_none()
+            && pairs[j].is_none()
+        {
+            pairs[i] = Some(j);
+            pairs[j] = Some(i);
+        }
+    }
+
+    for (i, variant) in family.iter().enumerate() {
+        if pairs[i].is_some() {
+            continue;
+        }
+        let other = filename_candidates(variant)
+            .into_iter()
+            .find_map(|candidate| {
+                family.iter().enumerate().find_map(|(j, other)| {
+                    (pairs[j].is_none()
+                        && other.id == candidate
+                        && other.colors.light != variant.colors.light)
+                        .then_some(j)
+                })
+            });
+        if let Some(j) = other {
+            pairs[i] = Some(j);
+            pairs[j] = Some(i);
+        }
+    }
+
+    // Legacy loading visited custom themes in name order and used numbered filenames
+    // when an unrelated file already occupied the expected name.
+    let mut legacy_order: Vec<_> = (0..family.len()).collect();
+    legacy_order.sort_by_key(|&index| (&family[index].name, &family[index].id));
+    for i in legacy_order {
+        let original = family[i];
+        if pairs[i].is_some() || original.is_builtin() {
+            continue;
+        }
+        let base = legacy_variant_base(original);
+        if !themes.clone().any(|theme| theme.id == base) {
+            continue;
+        }
+        let partner = family
             .iter()
-            .find(|other| {
-                other.colors.light != theme.colors.light && family_name(&other.name) == family
+            .enumerate()
+            .filter(|(j, variant)| {
+                pairs[*j].is_none() && original.colors.light != variant.colors.light
             })
-            .map(|other| other.id.clone())
-    })
+            .filter_map(|(j, variant)| variant_number(&variant.id, &base).map(|number| (number, j)))
+            .min();
+        if let Some((_, j)) = partner {
+            pairs[i] = Some(j);
+            pairs[j] = Some(i);
+        }
+    }
+
+    let remaining: Vec<_> = pairs
+        .iter()
+        .enumerate()
+        .filter_map(|(index, pair)| pair.is_none().then_some(index))
+        .collect();
+    if let [a, b] = remaining.as_slice()
+        && family[*a].colors.light != family[*b].colors.light
+    {
+        pairs[*a] = Some(*b);
+        pairs[*b] = Some(*a);
+    }
+    let index = family.iter().position(|variant| variant.id == id)?;
+    pairs[index].map(|other| family[other].id.clone())
 }
 
 pub fn light_variant(dark: &str) -> Option<String> {
@@ -127,7 +281,8 @@ pub fn theme_display_name(id: &str) -> String {
     }
 }
 
-/// Whether an ID names an installed theme or a complete system pair.
+/// Whether `id` names an installed theme or a system pairing of one, so outside requests (the
+/// in-game client) can't leave the launcher on a theme it would silently swap for the default
 pub fn is_known(id: &str) -> bool {
     let id = system_pair(id).map_or_else(|| id.to_string(), |(dark, _)| dark);
     THEMES.with_borrow(|themes| themes.iter().any(|theme| theme.id == id))
@@ -299,10 +454,7 @@ pub async fn import_theme(path: &Path) -> anyhow::Result<String> {
 /// Removes every custom file of the family `id` belongs to
 pub async fn delete_theme(id: &str) -> anyhow::Result<()> {
     let dir = oneclient_common::paths::themes_dir()?;
-    for theme in family_variants(id)
-        .iter()
-        .filter(|theme| !theme.is_builtin())
-    {
+    for theme in deletable_family_variants(id) {
         let path = dir.join(format!("{}.json", theme.id));
         // A variant derived from a built-in has no file until it is saved
         if path.exists() {
@@ -311,6 +463,12 @@ pub async fn delete_theme(id: &str) -> anyhow::Result<()> {
     }
     reload();
     Ok(())
+}
+
+fn deletable_family_variants(id: &str) -> impl Iterator<Item = Rc<Theme>> + '_ {
+    family_variants(id).into_iter().filter(move |theme| {
+        !theme.is_builtin() && (theme.id == id || counterpart(&theme.id).as_deref() == Some(id))
+    })
 }
 
 fn reload() {
@@ -398,20 +556,45 @@ fn fill_missing_variants(themes: &mut Vec<Theme>) {
     let mut index = 0;
     while index < themes.len() {
         let theme = &themes[index];
-        let family = family_name(&theme.name);
-        let paired = themes.iter().any(|other| {
-            other.colors.light != theme.colors.light && family_name(&other.name) == family
-        });
+        // the same pairing rules the picker uses, so a theme that can't pair gets its own variant
+        // instead of disappearing from the picker
+        let paired = counterpart_in(themes.iter(), &theme.id).is_some();
         if !theme.is_builtin() && !paired {
             let base = builtin_colors(themes.iter(), !theme.colors.light);
-            let derived = derived_variant(theme, base, |id| themes.iter().any(|t| t.id == id));
+            let mut derived = derived_variant(theme, base, |id| themes.iter().any(|t| t.id == id));
+            let original_id = theme.id.clone();
+            let legacy_id = unique(&legacy_variant_base(theme), '-', |id| {
+                themes.iter().any(|theme| theme.id == id)
+            });
+            let family = family_name(&theme.name);
+            let existing: Vec<_> = themes
+                .iter()
+                .filter(|other| {
+                    other.is_builtin() == theme.is_builtin() && family_name(&other.name) == family
+                })
+                .filter_map(|theme| {
+                    counterpart_in(themes.iter(), &theme.id).map(|other| (theme.id.clone(), other))
+                })
+                .collect();
+            let mut candidate = derived.clone();
+            candidate.id = legacy_id.clone();
+            themes.push(candidate);
+            let safe = counterpart_in(themes.iter(), &original_id).as_deref()
+                == Some(legacy_id.as_str())
+                && existing.iter().all(|(id, other)| {
+                    counterpart_in(themes.iter(), id).as_deref() == Some(other.as_str())
+                });
+            themes.pop();
+            if safe {
+                derived.id = legacy_id;
+            }
             themes.push(derived);
         }
         index += 1;
     }
 }
 
-/// The first built-in palette for the light or dark side (PolyGlass)
+/// The first built-in palette for the light or dark side (Polyfrost)
 fn builtin_colors<'a>(mut themes: impl Iterator<Item = &'a Theme>, light: bool) -> Palette {
     themes
         .find(|theme| theme.is_builtin() && theme.colors.light == light)
@@ -422,13 +605,9 @@ fn builtin_colors<'a>(mut themes: impl Iterator<Item = &'a Theme>, light: bool) 
 /// The other variant of `theme`: its fonts and corners with the `base` colors
 fn derived_variant(theme: &Theme, base: Palette, taken: impl Fn(&str) -> bool) -> Theme {
     let light = base.light;
-    let stem = ["-dark", "-light"]
-        .iter()
-        .find_map(|suffix| theme.id.strip_suffix(suffix))
-        .unwrap_or(&theme.id);
     let suffix = if light { "light" } else { "dark" };
     Theme {
-        id: unique(&format!("{stem}-{suffix}"), '-', taken),
+        id: unique(&format!("{}--derived-{suffix}", theme.id), '-', taken),
         name: variant_name(&family_name(&theme.name), light),
         colors: base,
         ..theme.clone()
@@ -487,15 +666,14 @@ pub fn wordmark(width: f32, height: f32, color: Color) -> Element {
             .color(color)
             .into_element();
     }
-    SvgViewer::new((
-        "logo.svg",
-        AppAssets::get_bytes("logo.svg").unwrap_or_default(),
-    ))
-    .show_loader(false)
-    .width(Size::px(width))
-    .height(Size::px(height))
-    .color(color)
-    .into_element()
+    static LOGO: OnceLock<Bytes> = OnceLock::new();
+    let bytes = LOGO.get_or_init(|| AppAssets::get_bytes("logo.svg").unwrap_or_default());
+    SvgViewer::new(("logo.svg", bytes.clone()))
+        .show_loader(false)
+        .width(Size::px(width))
+        .height(Size::px(height))
+        .color(color)
+        .into_element()
 }
 
 pub fn rounded_px(radius: f32) -> f32 {

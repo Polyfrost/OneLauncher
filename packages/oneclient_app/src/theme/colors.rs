@@ -16,6 +16,8 @@ thread_local! {
     static ACTIVE: RefCell<Option<Rc<Theme>>> = const { RefCell::new(None) };
     static PREVIEW: RefCell<Option<Rc<Theme>>> = const { RefCell::new(None) };
     static ACCENT: Cell<Option<Rgb>> = const { Cell::new(None) };
+    /// The other variant's text once looked up, until the theme changes
+    static OTHER_TEXT: Cell<Option<Option<Rgb>>> = const { Cell::new(None) };
 }
 
 type Rgb = (u8, u8, u8);
@@ -92,11 +94,25 @@ fn color((r, g, b): Rgb) -> Color {
     Color::from_rgb(r, g, b)
 }
 
+fn blend(from: u8, to: u8, amount: f32) -> u8 {
+    (f32::from(from) + (f32::from(to) - f32::from(from)) * amount).round() as u8
+}
+
+pub(crate) fn interpolate(from: Color, to: Color, amount: f32) -> Color {
+    Color::from_argb(
+        blend(from.a(), to.a(), amount),
+        blend(from.r(), to.r(), amount),
+        blend(from.g(), to.g(), amount),
+        blend(from.b(), to.b(), amount),
+    )
+}
+
 fn mix((ar, ag, ab): Rgb, (br, bg, bb): Rgb, amount: f32) -> Rgb {
-    let blend = |from: u8, to: u8| {
-        (f32::from(from) + (f32::from(to) - f32::from(from)) * amount).round() as u8
-    };
-    (blend(ar, br), blend(ag, bg), blend(ab, bb))
+    (
+        blend(ar, br, amount),
+        blend(ag, bg, amount),
+        blend(ab, bb, amount),
+    )
 }
 
 pub fn bind_revision(revision: State<u32>) {
@@ -113,16 +129,19 @@ fn bump_revision() {
 
 pub fn apply(theme: &str, accent: Option<&str>) {
     ACTIVE.set(Some(resolve_theme(theme)));
+    OTHER_TEXT.set(None);
     ACCENT.set(accent.and_then(parse_hex));
 }
 
 pub(super) fn refresh_active() {
     ACTIVE.set(ACTIVE.with_borrow(|theme| theme.as_ref().map(|theme| resolve_theme(&theme.id))));
+    OTHER_TEXT.set(None);
     bump_revision();
 }
 
 pub fn preview(theme: Option<Theme>) {
     PREVIEW.set(theme.map(Rc::new));
+    OTHER_TEXT.set(None);
     bump_revision();
 }
 
@@ -206,10 +225,17 @@ fn variant_text(light: bool, fallback: Rgb) -> Rgb {
     if theme.colors.light == light {
         return theme.colors.text.rgb();
     }
-    counterpart(&theme.id)
-        .map(|id| resolve_theme(&id))
-        .filter(|other| other.colors.light == light)
-        .map_or(fallback, |other| other.colors.text.rgb())
+    OTHER_TEXT
+        .get()
+        .unwrap_or_else(|| {
+            let text = counterpart(&theme.id)
+                .map(|id| resolve_theme(&id))
+                .filter(|other| other.colors.light == light)
+                .map(|other| other.colors.text.rgb());
+            OTHER_TEXT.set(Some(text));
+            text
+        })
+        .unwrap_or(fallback)
 }
 
 /// Light text for dark backgrounds
@@ -270,6 +296,11 @@ fn luminance((r, g, b): Rgb) -> f32 {
 fn contrast(a: Rgb, b: Rgb) -> f32 {
     let (la, lb) = (luminance(a), luminance(b));
     (la.max(lb) + 0.05) / (la.min(lb) + 0.05)
+}
+
+pub(crate) fn contrast_ratio(a: Color, b: Color) -> f32 {
+    let rgb = |color: Color| (color.r(), color.g(), color.b());
+    contrast(rgb(a), rgb(b))
 }
 
 fn needs_dark_text(background: Rgb) -> bool {

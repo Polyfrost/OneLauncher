@@ -3,16 +3,17 @@ use freya::router::*;
 
 use crate::components::{
     AccountSwitcher, BlockedDownloadsPopup, BundleChoicesPopup, ClusterUpdatePopup, ControlCenter,
-    FlaggedInstallPopup, GenericPromptOverlay, IncompatibleInstallPopup, InviteJoinPopup, JavaPromptOverlay,
-    MicrosoftJavaPromptOverlay,
-    ModpackConfirmPopup, NotificationCenter, OptionalModsPopup, PackageUpdatePopup,
-    ReleaseMigrationPopup, SplashCurtain, StatusBar, Toasts, TooltipHost, UnpublishedImportPopup,
-    UpdatePromptOverlay, use_provide_tooltips,
+    FlaggedInstallPopup, GenericPromptOverlay, IncompatibleInstallPopup, InviteJoinPopup,
+    JavaPromptOverlay, MicrosoftJavaPromptOverlay, ModpackConfirmPopup, NotificationCenter,
+    OptionalModsPopup, PackageUpdatePopup, ReleaseMigrationPopup, SplashCurtain, StatusBar, Toasts,
+    TooltipHost, UnpublishedImportPopup, UpdatePromptOverlay, use_provide_tooltips,
 };
 use crate::hooks::{
     SplashState, use_provide_overlay_claims, use_provide_search_targets, use_provide_splash,
 };
-use crate::layout::{HomeArtPrefetch, PendingLaunchDriver, use_ipc_commands, use_provide_back_trail};
+use crate::layout::{
+    HomeArtPrefetch, PendingLaunchDriver, use_ipc_commands, use_provide_back_trail,
+};
 use crate::motion::AnimationClockDriver;
 use crate::routes::Route;
 use crate::theme::colors;
@@ -30,11 +31,12 @@ impl Component for RootLayout {
         use_provide_tooltips();
         use_ipc_commands();
         use_provide_back_trail();
+        super::workspace_dialog::use_provide_app_page();
 
         rect()
+            .background(colors::page())
             .width(Size::fill())
             .height(Size::fill())
-            .background(colors::page())
             .color(colors::fg_primary())
             .overflow(Overflow::Clip)
             .child(
@@ -47,7 +49,6 @@ impl Component for RootLayout {
             .child(NotificationCenter)
             .child(AccountSwitcher)
             .child(ControlCenter)
-            .child(Toasts)
             .child(UpdatePromptOverlay)
             .child(JavaPromptOverlay)
             .child(MicrosoftJavaPromptOverlay)
@@ -65,6 +66,7 @@ impl Component for RootLayout {
             .child(ReleaseMigrationPopup)
             .child(InviteJoinPopup)
             .child(StatusBar)
+            .child(Toasts)
             .child(TooltipHost)
             .child(SplashCurtain)
             .child(AnimationClockDriver)

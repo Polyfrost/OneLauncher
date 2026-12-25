@@ -290,30 +290,39 @@ fn scheme_is_dark(value: &zbus::zvariant::Value<'_>) -> Option<bool> {
     }
 }
 
-pub fn copy_image_to_clipboard(path: std::path::PathBuf) {
-    std::thread::spawn(move || {
-        let img = match image::open(&path) {
-            Ok(img) => img.into_rgba8(),
-            Err(err) => {
-                tracing::warn!("failed to decode {} for clipboard: {err}", path.display());
-                return;
-            }
+pub async fn copy_image_to_clipboard(path: std::path::PathBuf) -> Result<(), String> {
+    crate::launcher::off_ui_blocking(move || write_clipboard_image(&path)).await
+}
+
+fn write_clipboard_image(path: &std::path::Path) -> Result<(), String> {
+    let img = image::open(path)
+        .map_err(|err| format!("could not decode screenshot: {err}"))?
+        .into_rgba8();
+    let data = arboard::ImageData {
+        width: img.width() as usize,
+        height: img.height() as usize,
+        bytes: std::borrow::Cow::Owned(img.into_raw()),
+    };
+
+    #[cfg(target_os = "linux")]
+    {
+        // X11 and Wayland can stop serving the image when the clipboard handle is dropped.
+        static CLIPBOARD: std::sync::Mutex<Option<arboard::Clipboard>> =
+            std::sync::Mutex::new(None);
+        let mut stored = CLIPBOARD.lock().map_err(|err| err.to_string())?;
+        let clipboard = match stored.as_mut() {
+            Some(clipboard) => clipboard,
+            None => stored.insert(arboard::Clipboard::new().map_err(|err| err.to_string())?),
         };
-        let (width, height) = (img.width() as usize, img.height() as usize);
-        let data = arboard::ImageData {
-            width,
-            height,
-            bytes: std::borrow::Cow::Owned(img.into_raw()),
-        };
-        match arboard::Clipboard::new() {
-            Ok(mut clip) => {
-                if let Err(err) = clip.set_image(data) {
-                    tracing::warn!("failed to copy image to clipboard: {err}");
-                }
-            }
-            Err(err) => tracing::warn!("failed to open clipboard: {err}"),
-        }
-    });
+        clipboard.set_image(data).map_err(|err| err.to_string())
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    {
+        arboard::Clipboard::new()
+            .and_then(|mut clipboard| clipboard.set_image(data))
+            .map_err(|err| err.to_string())
+    }
 }
 
 pub mod tray {
@@ -525,6 +534,7 @@ impl freya_winit::plugins::FreyaPlugin for MaximizeOnShowPlugin {
 pub mod frame {
     use std::sync::atomic::{AtomicBool, Ordering};
 
+    use freya::prelude::{Platform, Size2D, State};
     use freya::winit::platform::windows::{CornerPreference, WindowExtWindows};
     use freya::winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
     use freya::winit::window::Window;
@@ -540,7 +550,7 @@ pub mod frame {
         DefWindowProcW, GWL_STYLE, GetWindowLongPtrW, HTBOTTOMRIGHT, HTLEFT, IsZoomed, MINMAXINFO,
         STYLESTRUCT, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
         SetWindowLongPtrW, SetWindowPos, WM_GETMINMAXINFO, WM_NCCALCSIZE, WM_NCDESTROY,
-        WM_NCLBUTTONDOWN, WM_STYLECHANGING, WS_CAPTION, WS_THICKFRAME,
+        WM_NCLBUTTONDOWN, WM_SIZE, WM_STYLECHANGING, WS_CAPTION, WS_THICKFRAME,
     };
 
     static RESIZING: AtomicBool = AtomicBool::new(false);
@@ -558,6 +568,7 @@ pub mod frame {
                 window,
                 graphics_driver,
                 gpu_name,
+                runner,
                 ..
             } = event
             else {
@@ -570,6 +581,15 @@ pub mod frame {
             let Some(hwnd) = hwnd(window) else {
                 return;
             };
+
+            if super::main_window() == Some(window.id()) {
+                let platform = runner.run_in(|| Platform::get().current_window());
+                if unsafe { SetWindowSubclass(hwnd, Some(resize), 1, 0) }.as_bool() {
+                    MAIN_SIZE.set(Some((hwnd, platform.root_size, platform.scale_factor)));
+                } else {
+                    tracing::warn!("failed to register the main window resize handler");
+                }
+            }
 
             let gpu = gpu_name.unwrap_or("an unknown GPU");
             let composes_frame = *graphics_driver != "OpenGL"
@@ -584,6 +604,49 @@ pub mod frame {
                 None => {}
             }
         }
+    }
+
+    type WindowSizeState = (HWND, State<Size2D>, State<f64>);
+
+    // Freya 0.5.4 normally publishes root_size after measuring the resized
+    // window. Notify the layout subscribers before winit queues the redraw so
+    // fixed-size panels and the new client area change on the same frame.
+    thread_local! {
+        static MAIN_SIZE: std::cell::Cell<Option<WindowSizeState>> = const { std::cell::Cell::new(None) };
+    }
+
+    fn logical_size(packed: u32, scale: f32) -> Option<Size2D> {
+        let width = packed & 0xffff;
+        let height = packed >> 16;
+        (width != 0 && height != 0 && scale > 0. && scale.is_finite())
+            .then(|| Size2D::new(width as f32, height as f32) / scale)
+    }
+
+    unsafe extern "system" fn resize(
+        hwnd: HWND,
+        msg: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+        id: usize,
+        _data: usize,
+    ) -> LRESULT {
+        if msg == WM_SIZE {
+            if let Some((owner, mut size, scale)) = MAIN_SIZE.get()
+                && owner == hwnd
+                && let Some(scale) = scale.try_peek()
+                && let Some(next) = logical_size(lparam.0 as u32, *scale as f32)
+                && size.try_peek().is_some_and(|current| *current != next)
+                && let Some(mut current) = size.try_write()
+            {
+                *current = next;
+            }
+        } else if msg == WM_NCDESTROY {
+            if MAIN_SIZE.get().is_some_and(|(owner, ..)| owner == hwnd) {
+                MAIN_SIZE.set(None);
+            }
+            let _ = unsafe { RemoveWindowSubclass(hwnd, Some(resize), id) };
+        }
+        unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) }
     }
 
     fn hwnd(window: &Window) -> Option<HWND> {

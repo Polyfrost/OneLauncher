@@ -108,6 +108,10 @@ impl<K: Clone + Eq + Hash + 'static> Selection<K> {
     }
 
     pub fn toggle_all(mut self, order: &[K]) {
+        // A search without matches must not drop what was picked before it
+        if order.is_empty() {
+            return;
+        }
         let all = order.iter().all(|k| self.keys.peek().contains(k));
         if all {
             self.clear();

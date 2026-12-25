@@ -9,25 +9,27 @@ use crate::components::{
     BundledInstallWarning, PendingBundledInstall, ScrollArea, use_shared_delete,
 };
 use crate::hooks::{
-    ALL_VERSIONS, VERSIONS_PAGE_SIZE, bundle_overrides_map, bundles_with_status_items,
-    cluster_content_items, content_type_for_slug, package_meta_batch, project_detail,
-    use_bundle_overrides, use_bundles_with_status, use_cluster_content, use_dispatch,
-    use_installs_snapshot, use_link_confirm, use_package_meta_batch, use_package_project,
-    use_package_versions_when, version_list, versions_total,
+    ALL_VERSIONS, VERSIONS_PAGE_SIZE, content_type_for_slug, package_meta_batch, project_detail,
+    use_dispatch, use_installs_snapshot, use_link_confirm, use_package_meta_batch,
+    use_package_project, use_package_versions_when, version_list, versions_total,
 };
-use crate::hooks::{query_error, query_is_loading, settled_or_loading, use_cluster, use_clusters};
-use crate::i18n::tf;
+use crate::hooks::{
+    query_error, query_is_busy, query_is_loading, settled_or_loading, use_cluster, use_clusters,
+};
+use crate::i18n::{t, tf};
 use crate::install::IncompatibleMode;
 use crate::theme::{colors, rounded, text_size};
 use crate::ui::border_all_color;
 
 use super::index::override_summary;
+use super::install_target::{BrowseInstallPicker, InstallRequest};
 use super::{
-    EnableButton, EnableVariant, Installed, InstalledVersion, ModpackInstancePrompt,
+    EnableButton, EnableVariant, Installed, InstalledVersion, ListStatus, ModpackInstancePrompt,
     ModpackLoaderPrompt, ModpackVersionPrompt, PackageBanner, Thumbnail, WorldInstallPrompt,
     activity_badge, cluster_version, cluster_versions, installed_badge, installed_map,
-    instance_choices, loader_options, minecraft_choices, preferred_version, use_saved_override,
-    use_version_filter, uses_loader, versions_request,
+    instance_choices, loader_options, minecraft_choices, ownership_ready, preferred_version,
+    settled_page, use_ownership_queries, use_saved_override, use_version_filter, uses_loader,
+    versions_request,
 };
 use crate::utils::abbreviate_number;
 
@@ -35,11 +37,14 @@ mod gallery;
 mod panels;
 mod sidebar;
 use gallery::gallery_panel;
-use panels::{about_panel, loading_body, tabs, versions_panel};
+use panels::{about_panel, failed_body, loading_body, tabs, versions_panel};
 use sidebar::sidebar;
 
 const SIDEBAR_W: f32 = 280.;
 const SCROLLBAR_GUTTER: f32 = 18.;
+/// The sidebar scrolls on its own, its thumb in the gap to the tabs
+const SIDEBAR_GUTTER: f32 = 12.;
+const COLUMN_GAP: f32 = 24.;
 
 #[derive(Clone)]
 struct Installer {
@@ -48,6 +53,8 @@ struct Installer {
     provider: ProviderId,
     world_prompt: Option<State<Option<String>>>,
     modpack: bool,
+    datapack: bool,
+    ownership_ready: bool,
     installed: Option<Installed>,
     project_name: String,
     bundled_warning: State<Option<PendingBundledInstall>>,
@@ -57,10 +64,27 @@ struct Installer {
     add_to_cluster: bool,
     cluster_name: Option<String>,
     incompatible: IncompatibleMode,
+    browse_request: Option<State<Option<InstallRequest>>>,
 }
 
 impl Installer {
     fn install_latest(&self, project_id: String, version_id: String, version_label: String) {
+        if !self.ownership_ready {
+            return;
+        }
+        if let Some(mut request) = self.browse_request {
+            request.set(Some(InstallRequest {
+                project_id,
+                project_name: self.project_name.clone(),
+                version: None,
+                keep_installed: false,
+            }));
+            return;
+        }
+        if let Some(mut prompt) = self.world_prompt {
+            prompt.set(Some(version_id));
+            return;
+        }
         if let Some(mut prompt) = self.loader_prompt {
             prompt.set(true);
             return;
@@ -72,6 +96,18 @@ impl Installer {
     }
 
     fn install(&self, project_id: String, version_id: String, version_label: String) {
+        if !self.ownership_ready {
+            return;
+        }
+        if let Some(mut request) = self.browse_request {
+            request.set(Some(InstallRequest {
+                project_id,
+                project_name: self.project_name.clone(),
+                version: Some((version_id, version_label)),
+                keep_installed: false,
+            }));
+            return;
+        }
         if let Some(installed) = self
             .installed
             .as_ref()
@@ -194,6 +230,7 @@ pub struct BrowserPackage {
     pub package_type: String,
     pub package_id: String,
     pub add_to_cluster: bool,
+    pub in_instance: bool,
 }
 
 impl Component for BrowserPackage {
@@ -212,6 +249,7 @@ impl Component for BrowserPackage {
         let loader_prompt = use_state(|| false);
         let chosen_loader = use_state(|| None::<GameLoader>);
         let import_prompt = use_state(|| false);
+        let mut browse_request = use_state(|| None::<InstallRequest>);
         let clusters = settled_or_loading(&use_clusters()).unwrap_or_default();
         let is_datapack = content_type == ContentType::DataPack;
         let add_to_cluster = self.add_to_cluster && content_type == ContentType::Modpack;
@@ -250,12 +288,23 @@ impl Component for BrowserPackage {
             !is_modpack || paged_modpack,
             provider,
             project_id.clone(),
-            game_version,
+            game_version.clone(),
             loader,
             *versions_page.read(),
             VERSIONS_PAGE_SIZE,
         );
-        let project_versions = version_list(&use_package_versions_when(
+        // "Install latest" and its badge read the newest page whichever page of history is open; on
+        // the first page this is the same cached query
+        let newest_query = use_package_versions_when(
+            !is_modpack,
+            provider,
+            project_id.clone(),
+            game_version,
+            loader,
+            0,
+            project_limit,
+        );
+        let project_versions_query = use_package_versions_when(
             is_modpack && (!add_to_cluster || cluster.is_some()),
             provider,
             project_id.clone(),
@@ -263,7 +312,8 @@ impl Component for BrowserPackage {
             project_loader,
             0,
             project_limit,
-        ));
+        );
+        let project_versions = version_list(&project_versions_query);
         let instance_versions_query = use_package_versions_when(
             *import_prompt.read(),
             provider,
@@ -293,13 +343,28 @@ impl Component for BrowserPackage {
             &project_id,
         );
 
-        let installed = installed_map(
-            cluster_content_items(&use_cluster_content(cluster_id, content_type)),
-            &bundles_with_status_items(&use_bundles_with_status(cluster_id)),
-            &bundle_overrides_map(&use_bundle_overrides(cluster_id)),
-        )
-        .remove(&(provider, project_id.clone()))
-        .filter(|_| !is_datapack);
+        let ownership = use_ownership_queries(cluster_id, content_type);
+        let needs_ownership = cluster_id != 0 && !is_datapack && !is_modpack;
+        let ownership_error = needs_ownership.then(|| ownership.error()).flatten();
+        // A retry in flight reports no error and holds nothing yet
+        let owned = needs_ownership
+            .then(|| {
+                Some((
+                    settled_or_loading(&ownership.content)?,
+                    settled_or_loading(&ownership.bundles)?,
+                    settled_or_loading(&ownership.overrides)?,
+                ))
+            })
+            .flatten();
+        let ownership_ready =
+            ownership_ready(needs_ownership, owned.is_none(), ownership_error.is_some());
+        let installed =
+            owned
+                .filter(|_| ownership_ready)
+                .and_then(|(content, bundles, overrides)| {
+                    installed_map(content, &bundles, &overrides)
+                        .remove(&(provider, project_id.clone()))
+                });
 
         let project = project_detail(&project_query);
 
@@ -309,6 +374,8 @@ impl Component for BrowserPackage {
             provider,
             world_prompt: is_datapack.then_some(world_prompt),
             modpack: content_type == ContentType::Modpack,
+            datapack: is_datapack,
+            ownership_ready,
             installed: installed.clone(),
             project_name: project.as_ref().map(|p| p.name.clone()).unwrap_or_default(),
             bundled_warning,
@@ -319,6 +386,7 @@ impl Component for BrowserPackage {
             add_to_cluster,
             cluster_name: cluster.as_ref().map(|c| c.name.clone()),
             incompatible,
+            browse_request: (cluster_id == 0 && !is_modpack).then_some(browse_request),
         };
 
         let remove_id = project.as_ref().map(|p| p.id.clone());
@@ -349,6 +417,23 @@ impl Component for BrowserPackage {
                 versions_total(&versions_query),
             )
         };
+        let shown_query = if is_modpack && !paged_modpack {
+            project_versions_query
+        } else {
+            versions_query
+        };
+        let settled = !query_is_busy(&shown_query)
+            && query_error(&shown_query).is_none()
+            && shown_query.read().state().ok().is_some();
+        let clamped = settled_page(
+            *versions_page_state.peek(),
+            total_versions,
+            VERSIONS_PAGE_SIZE,
+            settled,
+        );
+        if *versions_page_state.peek() != clamped {
+            versions_page_state.set(clamped);
+        }
         let dependency_ids: Vec<String> = versions
             .iter()
             .flat_map(|v| &v.dependencies)
@@ -360,7 +445,8 @@ impl Component for BrowserPackage {
                 .into_iter()
                 .map(|(id, meta)| (id, meta.name))
                 .collect();
-        let latest_source = if is_modpack { &all_versions } else { &versions };
+        let newest = version_list(&newest_query);
+        let latest_source = latest_candidates(is_modpack, &all_versions, &newest);
         let latest_version = if add_to_cluster {
             cluster
                 .as_ref()
@@ -369,6 +455,43 @@ impl Component for BrowserPackage {
             preferred_version(latest_source, content_type, installed.as_ref())
         }
         .cloned();
+        let latest_query = if is_modpack {
+            project_versions_query
+        } else {
+            newest_query
+        };
+        let latest = match ListStatus::of(
+            latest_version.is_some(),
+            query_is_busy(&latest_query),
+            query_error(&latest_query).is_some(),
+        ) {
+            ListStatus::Ready => Ok(latest_version),
+            ListStatus::Loading => Err(rect()
+                .width(Size::fill())
+                .center()
+                .padding(Gaps::new_all(12.))
+                .child(
+                    label()
+                        .text(t("oneclient.browser.package.versions.loading"))
+                        .font_size(text_size(13.))
+                        .color(colors::fg_secondary()),
+                )
+                .into_element()),
+            ListStatus::Failed => Err(failed_body(
+                "oneclient.browser.package.versions.load_failed",
+                move |()| latest_query.invalidate(),
+            )),
+        };
+        let latest = if ownership_error.is_some() {
+            Err(super::load_failed(
+                t("oneclient.browser.package.load_failed"),
+                move |()| ownership.retry(),
+            ))
+        } else if !ownership_ready {
+            Err(loading_body().into_element())
+        } else {
+            latest
+        };
         let loaders = if is_modpack && !add_to_cluster && loader.is_none() {
             loader_options(&all_versions, target_version.as_deref())
         } else {
@@ -395,7 +518,19 @@ impl Component for BrowserPackage {
         let max_tab = if has_gallery { 2 } else { 1 };
         let current = (*active_tab.read()).min(max_tab);
 
+        let versions_status = ListStatus::of(
+            !versions.is_empty(),
+            query_is_loading(&shown_query),
+            query_error(&shown_query).is_some(),
+        );
+        let project_failed = project.is_none() && query_error(&project_query).is_some();
+
         let body = match (&project, current) {
+            (None, _) if project_failed => {
+                failed_body("oneclient.browser.package.load_failed", move |()| {
+                    project_query.invalidate()
+                })
+            }
             (None, _) => loading_body().into_element(),
             (Some(project), 0) => about_panel(project).into_element(),
             (Some(project), 1) => versions_panel(
@@ -407,43 +542,73 @@ impl Component for BrowserPackage {
                 installer.clone(),
                 on_remove,
                 installed.clone(),
-                installing || waiting,
+                installing || waiting || !ownership_ready,
+                versions_status,
+                move |()| shown_query.invalidate(),
             )
             .into_element(),
             (Some(_), _) => gallery_panel(gallery).into_element(),
         };
 
+        // Both columns end in the surface's fade rather than a hard cut; glass has no solid surface
+        let fade = if self.in_instance {
+            (!colors::active_theme().liquid_glass).then(colors::page_elevated)
+        } else {
+            Some(colors::page())
+        };
+        let faded = move |area: ScrollArea| match fade {
+            Some(surface) => area.bottom_fade(surface),
+            None => area,
+        };
+
+        // The sidebar (with Install) and the tabs stay put; only the tab's content scrolls under them
         let row = rect()
             .horizontal()
             .width(Size::fill())
-            .cross_align(Alignment::Start)
-            .spacing(24.)
+            .height(Size::fill())
+            .spacing(COLUMN_GAP - SIDEBAR_GUTTER)
             .content(Content::Flex)
-            .child(sidebar(
-                project,
-                latest_version,
-                installer,
-                confirm,
-                installed,
-                installing,
-                waiting,
-            ))
+            .child(
+                faded(ScrollArea::new())
+                    .width(Size::px(SIDEBAR_W + SIDEBAR_GUTTER))
+                    .height(Size::fill())
+                    .auto_hide_scrollbar()
+                    .padding(Gaps::new(0., SIDEBAR_GUTTER, 0., 0.))
+                    .children([sidebar(
+                        project, latest, installer, confirm, installed, installing, waiting,
+                    )
+                    .into_element()]),
+            )
             .child(
                 rect()
                     .vertical()
                     .width(Size::flex(1.0))
+                    .height(Size::fill())
                     .spacing(12.)
+                    .content(Content::Flex)
                     .child(tabs(active_tab, has_gallery))
                     .maybe_child(search_override.map(|o| {
                         label()
                             .text(tf(
-                                "oneclient.browser.package.override_active",
+                                // With no instance yet, Install latest resolves for the one picked then
+                                if cluster_id == 0 && !is_modpack {
+                                    "oneclient.browser.package.override_active_global"
+                                } else {
+                                    "oneclient.browser.package.override_active"
+                                },
                                 &[&override_summary(&o, uses_loader(content_type))],
                             ))
                             .font_size(text_size(12.))
                             .color(colors::fg_secondary())
                     }))
-                    .child(body),
+                    .child(
+                        faded(ScrollArea::new())
+                            .width(Size::fill())
+                            .height(Size::flex(1.))
+                            .reset_key(current as u64)
+                            .padding(Gaps::new(0., SCROLLBAR_GUTTER, 0., 0.))
+                            .children([body]),
+                    ),
             )
             .into_element();
 
@@ -451,22 +616,30 @@ impl Component for BrowserPackage {
             .width(Size::fill())
             .height(Size::fill())
             .overflow(Overflow::Clip)
-            .padding(Gaps::new(0., 40., 40., 40.))
-            .child(
-                ScrollArea::new()
-                    .width(Size::fill())
-                    .height(Size::fill())
-                    .reset_key(current as u64)
-                    .padding(Gaps::new(0., SCROLLBAR_GUTTER, 0., 0.))
-                    .children([row]),
-            )
+            .padding(if self.in_instance {
+                Gaps::new(16., 18., 14., 18.)
+            } else {
+                Gaps::new(0., 40., 40., 40.)
+            })
+            .child(row)
             .maybe_child(remove_dialog)
+            .maybe_child(
+                browse_request
+                    .read()
+                    .clone()
+                    .map(|install| BrowseInstallPicker {
+                        provider,
+                        content_type,
+                        package_type: self.package_type.clone(),
+                        install,
+                        on_close: (move |()| browse_request.set(None)).into(),
+                    }),
+            )
             .maybe_child(world_prompt.read().is_some().then(|| WorldInstallPrompt {
                 cluster_id,
                 provider,
                 project_id: project_id.clone(),
                 pending: world_prompt,
-                incompatible,
             }))
             .maybe_child(loader_prompt.read().then(|| ModpackLoaderPrompt {
                 options: loaders.clone(),
@@ -491,5 +664,18 @@ impl Component for BrowserPackage {
                 open: import_prompt,
             }))
             .into_element()
+    }
+}
+
+/// "Install latest" never reads the page of history that happens to be open
+fn latest_candidates<'a>(
+    is_modpack: bool,
+    all_versions: &'a [oneclient_content::packages::types::VersionSummary],
+    newest_page: &'a [oneclient_content::packages::types::VersionSummary],
+) -> &'a [oneclient_content::packages::types::VersionSummary] {
+    if is_modpack {
+        all_versions
+    } else {
+        newest_page
     }
 }

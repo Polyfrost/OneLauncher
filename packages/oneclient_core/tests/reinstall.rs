@@ -46,7 +46,28 @@ async fn reinstalling_a_disabled_mod_switches_it_on() {
         }],
         dependencies: Vec::new(),
     };
-    PackageStore::install_to_cluster(
+    // Bundle installs already hold a read guard. A queued Undo must not block
+    // the cached link by making it acquire a second read guard.
+    let mutation = oneclient_content::packages::package_mutation_guard().await;
+    let mut undo = Box::pin(oneclient_content::packages::exclusive_package_mutation_guard());
+    assert!(futures_util::poll!(&mut undo).is_pending());
+    let link = PackageStore::install_to_cluster(
+        ProviderId::Modrinth,
+        &project,
+        &version,
+        cluster.id,
+        true,
+        false,
+        None,
+        &ctx,
+    );
+    tokio::time::timeout(std::time::Duration::from_secs(5), link)
+        .await
+        .expect("managed bundle linking blocked by queued Undo")
+        .unwrap();
+    drop(mutation);
+    drop(undo.await);
+    let (_, _, added_at) = PackageStore::install_to_cluster_recording_undo(
         ProviderId::Modrinth,
         &project,
         &version,
@@ -58,6 +79,11 @@ async fn reinstalling_a_disabled_mod_switches_it_on() {
     )
     .await
     .unwrap();
+    assert!(
+        added_at.is_none(),
+        "Undo must not claim a pre-existing link"
+    );
+
     oneclient_content::bundles::set_artifact_enabled_to(cluster.id, &hash, true, &ctx)
         .await
         .unwrap();
@@ -67,4 +93,36 @@ async fn reinstalling_a_disabled_mod_switches_it_on() {
         .unwrap()
         .unwrap();
     assert_eq!(link.enabled, 1, "an explicit reinstall switches it back on");
+
+    let newer_bytes = b"PK\x05\x06newer".to_vec();
+    let newer = polyio::sha1_bytes(&newer_bytes);
+    common::link_modrinth_cached_jar(&state, cluster.id, "Newer", &newer_bytes, &newer).await;
+    artifact_dao::unlink_cluster_artifact(&state.services.db, cluster.id, &newer)
+        .await
+        .unwrap();
+    let mut update = version;
+    update.version_id = "Newer".into();
+    update.files[0].sha1.clone_from(&newer);
+    let (_, _, added_at) = PackageStore::install_to_cluster_recording_undo(
+        ProviderId::Modrinth,
+        &project,
+        &update,
+        cluster.id,
+        true,
+        false,
+        None,
+        &ctx,
+    )
+    .await
+    .unwrap();
+    assert!(
+        added_at.is_none(),
+        "undoing a replacement would leave neither version"
+    );
+    assert!(
+        artifact_dao::get_cluster_artifact(&state.services.db, cluster.id, &hash)
+            .await
+            .unwrap()
+            .is_none()
+    );
 }

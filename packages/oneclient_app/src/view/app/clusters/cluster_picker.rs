@@ -2,16 +2,16 @@ use freya::prelude::*;
 use oneclient_core::clusters::Cluster;
 
 use super::page::{
-    Filter, Sort, cluster_matches, filter_menu, loader_options, recent_line_heads, search_input,
-    section_header, shown, toolbar,
+    Filter, Sort, card_width_for, cluster_matches, filter_menu, loader_options, recent_line_heads,
+    search_input, section_header, shown, toolbar,
 };
 use crate::components::{
-    Button, Icon, IconType, LazySection, OVERLAY_BASE_LEVEL, OverlayPopup, ScrollArea, TabItem,
-    VersionCard, centered_spinner,
+    Button, Dropdown, Icon, IconType, LazySection, OVERLAY_BASE_LEVEL, OverlayPopup, ScrollArea,
+    TabItem, VersionCard, centered_spinner, reset_key_for,
 };
-use crate::hooks::{settled_or_loading, use_clusters};
+use crate::hooks::{query_error, settled_or_loading, use_clusters};
 use crate::i18n::t;
-use crate::theme::{colors, rounded, text_size};
+use crate::theme::{colors, text_size};
 use crate::ui::border_all_color;
 use crate::utils::{ReleaseLine, sort_clusters_for_home, split_clusters};
 
@@ -20,9 +20,46 @@ const DIALOG_PADDING_X: f32 = 22.;
 const INLINE_SEARCH_MIN_W: f32 = 640.;
 const MAX_COLUMNS: usize = 3;
 const CARD_MIN_W: f32 = 200.;
-const CARD_H: f32 = 150.;
-const CARD_GAP: f32 = 10.;
+const CARD_GAP: f32 = 16.;
 const HEADER_H: f32 = 30.;
+
+/// Why the picker shows no cards, each with its own message
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PickerState {
+    Loading,
+    Failed,
+    /// No instance at all, or none that can take this content
+    NoneEligible {
+        filtered: bool,
+    },
+    /// Instances exist but the search or filters hide them all
+    NoMatches,
+    Cards,
+}
+
+fn picker_state(
+    loaded: bool,
+    failed: bool,
+    eligible: usize,
+    filtered_by_target: bool,
+    shown: usize,
+) -> PickerState {
+    if !loaded {
+        if failed {
+            PickerState::Failed
+        } else {
+            PickerState::Loading
+        }
+    } else if eligible == 0 {
+        PickerState::NoneEligible {
+            filtered: filtered_by_target,
+        }
+    } else if shown == 0 {
+        PickerState::NoMatches
+    } else {
+        PickerState::Cards
+    }
+}
 
 #[derive(PartialEq)]
 pub struct ClusterPickerButton {
@@ -47,51 +84,28 @@ impl Component for ClusterPickerButton {
         rect()
             .width(self.width.clone())
             .child(
-                rect()
-                    .horizontal()
-                    .width(Size::fill())
-                    .content(Content::Flex)
-                    .cross_align(Alignment::Center)
-                    .height(Size::px(self.height))
-                    .spacing(8.)
-                    .padding(Gaps::new_symmetric(0., 10.))
-                    .corner_radius(rounded(6.))
-                    .background(if *hovered.read() {
-                        colors::ghost_overlay_hover()
-                    } else {
-                        colors::ghost_overlay()
-                    })
-                    .maybe(focus().is_focused(), |el| {
-                        el.border(border_all_color(1., colors::brand()))
-                    })
-                    .cursor(if disabled {
-                        CursorIcon::NotAllowed
-                    } else {
-                        CursorIcon::Pointer
-                    })
-                    .a11y_id(a11y_id)
-                    .a11y_focusable(!disabled)
-                    .a11y_role(AccessibilityRole::Button)
-                    .maybe(disabled, |el| el.opacity(colors::disabled_opacity()))
-                    .maybe(!disabled, |el| {
-                        el.on_pointer_enter(move |_| hovered.set(true))
-                            .on_pointer_leave(move |_| hovered.set(false))
-                            .on_press(move |_| open.set(true))
-                    })
-                    .child(
-                        label()
-                            .text(self.label.clone())
-                            .font_size(text_size(12.))
-                            .width(Size::flex(1.))
-                            .max_lines(1)
-                            .text_overflow(TextOverflow::Ellipsis)
-                            .color(colors::fg_primary()),
-                    )
-                    .child(
-                        Icon::new(IconType::ChevronDown)
-                            .size(13.)
-                            .color(colors::fg_secondary()),
-                    ),
+                Dropdown::trigger(
+                    Size::px(self.height),
+                    self.label.clone(),
+                    None,
+                    hovered(),
+                    focus().is_focused(),
+                )
+                .a11y_alt(self.label.clone())
+                .cursor(if disabled {
+                    CursorIcon::NotAllowed
+                } else {
+                    CursorIcon::Pointer
+                })
+                .a11y_id(a11y_id)
+                .a11y_focusable(!disabled)
+                .a11y_role(AccessibilityRole::Button)
+                .maybe(disabled, |el| el.opacity(colors::disabled_opacity()))
+                .maybe(!disabled, |el| {
+                    el.on_pointer_enter(move |_| hovered.set(true))
+                        .on_pointer_leave(move |_| hovered.set(false))
+                        .on_press(move |_| open.set(true))
+                }),
             )
             .maybe_child(open.read().then(|| {
                 ClusterPickerModal {
@@ -119,8 +133,10 @@ pub struct ClusterPickerModal {
 
 impl Component for ClusterPickerModal {
     fn render(&self) -> impl IntoElement {
-        let loaded = settled_or_loading(&use_clusters());
-        let loading = loaded.is_none();
+        let clusters_query = use_clusters();
+        let loaded = settled_or_loading(&clusters_query);
+        let load_failed = query_error(&clusters_query).is_some();
+        let is_loaded = loaded.is_some();
         let mut clusters = sort_clusters_for_home(loaded.unwrap_or_default());
         if let Some(only) = &self.only {
             clusters.retain(|c| only.contains(&c.id));
@@ -190,21 +206,71 @@ impl Component for ClusterPickerModal {
 
         let selected = self.selected;
         let on_pick = self.on_pick.clone();
-        let body = if loading {
-            centered_spinner(t("oneclient.clusters.picker.loading"))
-        } else if sections.is_empty() {
-            label()
-                .text(t("oneclient.clusters.picker.empty"))
-                .font_size(text_size(13.))
-                .color(colors::fg_secondary())
-                .into_element()
-        } else {
-            ScrollArea::new()
+        let width = *content_w.read();
+        let columns = crate::ui::columns_for(width, CARD_MIN_W, MAX_COLUMNS, CARD_GAP);
+        let card_height = VersionCard::height_for_width(card_width_for(width, columns, CARD_GAP));
+        let state = picker_state(
+            is_loaded,
+            load_failed,
+            clusters.len(),
+            self.only.is_some(),
+            sections.len(),
+        );
+        let notice = |text: &'static str| {
+            rect()
                 .width(Size::fill())
                 .height(Size::fill())
+                .center()
+                .child(
+                    label()
+                        .text(text)
+                        .width(Size::fill())
+                        .text_align(TextAlign::Center)
+                        .font_size(text_size(13.))
+                        .color(colors::fg_secondary()),
+                )
+                .into_element()
+        };
+        let body = match state {
+            PickerState::Loading => centered_spinner(t("oneclient.clusters.picker.loading")),
+            PickerState::Failed => rect()
+                .vertical()
+                .width(Size::fill())
+                .height(Size::fill())
+                .center()
+                .spacing(10.)
+                .child(
+                    label()
+                        .text(t("oneclient.clusters.picker.load_failed"))
+                        .width(Size::fill())
+                        .text_align(TextAlign::Center)
+                        .font_size(text_size(13.))
+                        .color(colors::fg_primary()),
+                )
+                .child(
+                    Button::new()
+                        .secondary()
+                        .small()
+                        .on_press(move |_| clusters_query.invalidate())
+                        .child(Icon::new(IconType::RefreshCw01).size(13.))
+                        .text(t("oneclient.common.retry")),
+                )
+                .into_element(),
+            PickerState::NoneEligible { filtered: true } => {
+                notice(t("oneclient.clusters.picker.none_eligible"))
+            }
+            PickerState::NoneEligible { filtered: false } => {
+                notice(t("oneclient.clusters.picker.no_instances"))
+            }
+            PickerState::NoMatches => notice(t("oneclient.clusters.picker.empty")),
+            PickerState::Cards => ScrollArea::new()
+                .reset_key(reset_key_for(&needle))
+                .width(Size::fill())
+                .height(Size::fill())
+                .auto_hide_scrollbar()
                 .lazy_sections(
                     sections,
-                    CARD_H,
+                    card_height,
                     CARD_GAP,
                     CARD_MIN_W,
                     MAX_COLUMNS,
@@ -218,6 +284,8 @@ impl Component for ClusterPickerModal {
                             Some(cluster.id) == selected,
                             move |_| on_pick.call(picked.clone()),
                         )
+                        .selection_only(cluster)
+                        .height(card_height)
                         .into_element()
                     },
                     move |s| {
@@ -230,7 +298,7 @@ impl Component for ClusterPickerModal {
                             .into_element()
                     },
                 )
-                .into_element()
+                .into_element(),
         };
 
         let close = self.on_close.clone();
@@ -268,7 +336,7 @@ impl Component for ClusterPickerModal {
                         outside.call(());
                     })
                     .child(
-                        rect()
+                        crate::theme::glass::popup_panel(rect(), 16., colors::page())
                             .vertical()
                             .width(Size::px(DIALOG_W))
                             .height(Size::Inner)
@@ -276,8 +344,6 @@ impl Component for ClusterPickerModal {
                             .max_height(Size::window_percent(85.))
                             .padding(Gaps::new(8., DIALOG_PADDING_X, 22., DIALOG_PADDING_X))
                             .spacing(14.)
-                            .corner_radius(rounded(16.))
-                            .background(colors::page())
                             .border(border_all_color(1., colors::component_border()))
                             .on_press(|e: Event<PressEventData>| e.stop_propagation())
                             .on_sized(move |e: Event<SizedEventData>| {
@@ -286,11 +352,14 @@ impl Component for ClusterPickerModal {
                                     *content_w.write() = w;
                                 }
                             })
-                            .child(toolbar(
-                                tabs,
-                                query,
-                                inline_search.then_some(filters.clone()),
-                            ))
+                            .child(
+                                toolbar(tabs, query, inline_search.then_some(filters.clone()))
+                                    .child(crate::ui::edge_line(
+                                        crate::ui::Edge::Bottom,
+                                        colors::component_border(),
+                                        Gaps::default(),
+                                    )),
+                            )
                             .maybe_child((!inline_search).then(|| {
                                 rect()
                                     .horizontal()

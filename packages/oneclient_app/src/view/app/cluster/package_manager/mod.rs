@@ -1,4 +1,5 @@
 use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
 
 use freya::prelude::*;
 use oneclient_common::search::{MatchScore, SearchQuery};
@@ -11,8 +12,8 @@ use oneclient_core::{
 use oneclient_db::models::OverrideType;
 
 use crate::components::{
-    CARD_GRID_H, CardLayout, GRID_GAP, GRID_MIN_W, PackageEntry, bundled_delete_action,
-    disable_request, guard_disable, run_guarded, toggle_action,
+    CARD_H, CardLayout, PackageEntry, bundled_delete_action, disable_request, guard_disable,
+    reset_key_for, run_guarded, toggle_action,
 };
 use crate::hooks::{
     ClusterAction, EssentialGuardKind, PackageCheck, disable_warnings, package_meta_batch,
@@ -21,17 +22,16 @@ use crate::hooks::{
 };
 use crate::i18n::{t, tf};
 
-use super::folder_list::confirm_dialog;
+use super::folder_list::{confirm_dialog, use_content_view};
 
 mod views;
 use views::{
-    AdvancedSection, Bulk, ContentBox, ContentKind, EnabledFilter, HiddenFilter, SortMode,
+    AdvancedSection, Bulk, ContentBox, ContentKind, EnabledFilter, HiddenFilter, Scope, SortMode,
     toolbar_bar,
 };
-pub(super) use views::{copy_list_button, empty_hint, empty_shell, empty_title, notice_bar};
+pub(super) use views::{copy_list_button, notice_bar};
 
-const CARD_H: f32 = 84.;
-pub(super) const CARD_SPACING: f32 = 8.;
+const CARD_SPACING: f32 = 8.;
 pub(super) const GRID_MAX_COLS: usize = 5;
 
 pub type PackageMetaMap = HashMap<(ProviderId, String), CachedPackageMeta>;
@@ -147,24 +147,7 @@ pub fn bundle_packages(
         }
     }
 
-    let declined: HashSet<&str> = bundles
-        .iter()
-        .filter(|b| !b.taken)
-        .map(|b| b.archive.manifest.name.as_str())
-        .collect();
-    let pids_with = |wanted: OverrideType| -> HashSet<&str> {
-        overrides
-            .iter()
-            .filter(|((bundle, _), _)| !declined.contains(bundle.as_str()))
-            .filter(|(_, ty)| OverrideType::parse(ty) == Some(wanted))
-            .map(|((_, pid), _)| pid.as_str())
-            .collect()
-    };
-    let disabled = pids_with(OverrideType::Disabled);
-    let removed: HashSet<&str> = pids_with(OverrideType::Removed)
-        .into_iter()
-        .filter(|pid| !disabled.contains(pid))
-        .collect();
+    let elsewhere = crate::view::app::browser::package_overrides(bundles, overrides);
 
     let mut ordered: Vec<&BundleWithUpdateStatus> = bundles.iter().collect();
     ordered.sort_by_key(|b| (!b.opted_in_types.contains(&content_type), !b.taken));
@@ -206,18 +189,11 @@ pub fn bundle_packages(
                 }
             }
             .copied();
+            let others = elsewhere.get(pid.as_str()).copied();
             let ov = overrides
                 .get(&(bundle_name.clone(), pid.clone()))
                 .and_then(|ty| OverrideType::parse(ty))
-                .or_else(|| {
-                    if removed.contains(pid.as_str()) {
-                        Some(OverrideType::Removed)
-                    } else if disabled.contains(pid.as_str()) {
-                        Some(OverrideType::Disabled)
-                    } else {
-                        None
-                    }
-                });
+                .or(others);
             let enabled = match installed_info {
                 Some(info) => info.enabled,
                 None => {
@@ -260,8 +236,8 @@ pub fn bundle_packages(
             row.advanced = advanced;
             row.deleted = opted_in
                 && !enabled
-                && (ov == Some(OverrideType::Removed) || removed.contains(row.package_id.as_str()))
-                && !disabled.contains(row.package_id.as_str());
+                && others != Some(OverrideType::Disabled)
+                && [ov, others].contains(&Some(OverrideType::Removed));
             row.github_url = file.github_repo_url();
             rows.push(row);
         }
@@ -411,6 +387,24 @@ pub(crate) fn make_row(
     }
 }
 
+/// The folder the toolbar's "Open folder" opens for this content type
+///
+/// Shader and resource packs are read from the game folder, and so are mods unless the loader can
+/// be pointed at the instance's own mods folder.
+fn content_folder(cluster: &Cluster, content_type: ContentType) -> Option<PathBuf> {
+    if content_type == ContentType::Mod && loads_own_mods_folder(cluster) {
+        return oneclient_common::paths::cluster_mods_dir(&cluster.folder_name).ok();
+    }
+    super::available_game_dir(cluster).map(|dir| dir.join(content_type.folder_name()))
+}
+
+fn loads_own_mods_folder(cluster: &Cluster) -> bool {
+    // An unset loader version means the newest. Launch arguments that move the folder are rare
+    // enough to leave to whoever set them
+    let version = cluster.mc_loader_version.as_deref().unwrap_or("999.0.0");
+    oneclient_core::game::uses_cluster_mods_folder(cluster.mc_loader, Some(version), "")
+}
+
 pub(super) fn noun_one(content_type: ContentType) -> &'static str {
     match content_type {
         ContentType::Shader => t("oneclient.cluster.package_manager.noun.shader.one"),
@@ -515,7 +509,7 @@ fn package_list_text(
     }
 }
 
-#[derive(Clone)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(super) enum Tab {
     All,
     Category(String),
@@ -565,14 +559,14 @@ fn search_hidden_filter(saved: HiddenFilter, query: &SearchQuery) -> HiddenFilte
 /// `Tab::All` searches the whole cluster
 fn visible_packages(
     items: &[PackageEntry],
-    tab: Option<&Tab>,
+    tab: &Tab,
     query: &SearchQuery,
     show: EnabledFilter,
     hidden: HiddenFilter,
 ) -> Vec<PackageEntry> {
     items
         .iter()
-        .filter(|p| tab.is_none_or(|t| t.matches(p)) && query_score(p, query).is_some())
+        .filter(|p| tab.matches(p) && query_score(p, query).is_some())
         .filter(|p| show.keep(p) && hidden.keep(p))
         .cloned()
         .collect()
@@ -594,8 +588,14 @@ pub fn bundle_categories(bundles: &[BundleWithUpdateStatus]) -> Vec<String> {
     cats
 }
 
-/// `hidden` applies here too so a category of only hidden dependencies offers no tab
-fn build_tabs(categories: &[String], items: &[PackageEntry], hidden: HiddenFilter) -> Vec<Tab> {
+/// A category of only hidden dependencies is available whenever search reveals those rows.
+fn build_tabs(
+    categories: &[String],
+    items: &[PackageEntry],
+    saved_hidden: HiddenFilter,
+    query: &SearchQuery,
+) -> Vec<Tab> {
+    let hidden = search_hidden_filter(saved_hidden, query);
     let mut cats: Vec<String> = categories.to_vec();
     for item in items.iter().filter(|p| hidden.keep(p)) {
         for c in &item.categories {
@@ -619,6 +619,12 @@ fn build_tabs(categories: &[String], items: &[PackageEntry], hidden: HiddenFilte
         tabs.push(Tab::Deleted);
     }
     tabs
+}
+
+fn active_tab<'a>(tabs: &'a [Tab], selected: &Tab) -> &'a Tab {
+    tabs.iter()
+        .find(|tab| *tab == selected)
+        .unwrap_or(&Tab::All)
 }
 
 /// Records the dependency lists of anything installed before the launcher kept
@@ -654,6 +660,7 @@ pub struct PackageManager {
     items: Vec<PackageEntry>,
     categories: Vec<String>,
     bisecting: bool,
+    loading: bool,
 }
 
 impl PackageManager {
@@ -675,12 +682,27 @@ impl PackageManager {
             items,
             categories,
             bisecting: false,
+            loading: false,
         }
     }
 
     pub fn bisecting(mut self, active: bool) -> Self {
         self.bisecting = active;
         self
+    }
+
+    /// The installed content is still being read, so an empty list shows the loading state
+    pub fn loading(mut self, loading: bool) -> Self {
+        self.loading = loading;
+        self
+    }
+}
+
+fn package_preferences_key(content_type: ContentType) -> &'static str {
+    match content_type {
+        ContentType::Shader => "cluster.shaders",
+        ContentType::ResourcePack => "cluster.textures",
+        _ => "cluster.mods",
     }
 }
 
@@ -722,11 +744,10 @@ impl Component for PackageManager {
         let shares_content = cluster
             .as_ref()
             .map(|cluster| cluster.shares_content(content_type));
-        let active = use_state(|| 0usize);
+        let active = use_state(|| Tab::All);
 
         let search = use_state(String::new);
         let advanced_open = use_state(|| false);
-        let toolbar_width = use_state(|| 0f32);
         let selection = use_selection::<String>();
         let mutation = use_cluster_mutation();
         let dispatch = use_dispatch();
@@ -734,12 +755,12 @@ impl Component for PackageManager {
         let warnings_query = use_disable_warnings();
         let pending_disable = use_disable_confirm();
         let mut confirm_delete = use_state(|| false);
-        let view = use_view_state("cluster.packages");
+        let view = use_view_state(package_preferences_key(content_type));
         let sort = view.sort;
-        let layout = view.layout;
+        let filters = view.filters;
+        let layout = use_content_view().layout;
         let query = SearchQuery::new(&search.read());
 
-        let filters = view.filters;
         let sort_mode = sort
             .read()
             .as_deref()
@@ -767,9 +788,8 @@ impl Component for PackageManager {
             .filter_map(|package| package.essential.map(|essential| essential.name))
             .collect();
 
-        let tabs = build_tabs(&self.categories, &items, hidden);
-        let active_idx = (*active.read()).min(tabs.len().saturating_sub(1));
-        let tab_filter = tabs.get(active_idx);
+        let tabs = build_tabs(&self.categories, &items, saved_hidden, &query);
+        let tab_filter = active_tab(&tabs, &active.read());
 
         let mut filtered = visible_packages(&items, tab_filter, &query, show, hidden);
         sort_mode.sort(&mut filtered);
@@ -778,32 +798,35 @@ impl Component for PackageManager {
             rank_by_query(&mut filtered, &query);
         }
 
-        // Coming up empty during a search is about the query not the tab so it gets its own empty state
-        let content_kind = if filtered.is_empty() && !query.is_empty() {
+        let content_kind = if !query.is_empty() {
             ContentKind::NoMatches {
                 scope: match tab_filter {
-                    Some(Tab::All) | None => None,
-                    Some(tab) => Some(tab.label()),
+                    Tab::All => None,
+                    tab => Some(tab.label()),
                 },
             }
+        } else if show != EnabledFilter::All {
+            ContentKind::Filtered(filters)
         } else {
             match tab_filter {
-                Some(Tab::Browser) => ContentKind::Browser,
-                Some(Tab::Local) => ContentKind::Local,
+                Tab::Browser => ContentKind::Browser,
+                Tab::Local => ContentKind::Local,
                 _ => ContentKind::Other,
             }
         };
 
-        let mut notices = Vec::new();
-        if content_type.is_global()
-            && let Some(shares_content) = shares_content
-        {
-            notices.push(if shares_content {
-                views::global_notice(noun_plural)
+        let scope = cluster.as_ref().map(|cluster| Scope {
+            shared: if content_type == ContentType::Mod {
+                !cluster.uses_dedicated_dir() && !loads_own_mods_folder(cluster)
             } else {
-                views::instance_only_notice(noun_plural)
-            });
-        }
+                cluster.shares_content(content_type)
+            },
+        });
+        let folder = cluster
+            .as_ref()
+            .and_then(|cluster| content_folder(cluster, content_type));
+
+        let mut notices = Vec::new();
         if session_live {
             notices.push(views::running_notice(noun_plural, content_type));
         }
@@ -1010,7 +1033,7 @@ impl Component for PackageManager {
             .height(Size::fill())
             .child(toolbar_bar(
                 &tabs,
-                active_idx,
+                tab_filter,
                 active,
                 search,
                 sort,
@@ -1023,11 +1046,12 @@ impl Component for PackageManager {
                 package_type,
                 content_type,
                 dispatch,
-                toolbar_width,
                 &bulk,
                 noun_plural,
                 export_rows(&items, hidden),
                 cluster.as_ref().map(list_header),
+                folder.clone(),
+                scope,
             ))
             .child(
                 ContentBox::new(
@@ -1042,7 +1066,10 @@ impl Component for PackageManager {
                     card_layout,
                     bulk,
                 )
-                .notices(notices),
+                .notices(notices)
+                .reset_key(reset_key_for((search.read().trim(), tab_filter)))
+                .loading(self.loading && self.items.is_empty())
+                .folder(folder),
             )
             .maybe_child(delete_dialog)
     }
@@ -1051,6 +1078,7 @@ impl Component for PackageManager {
 #[cfg(test)]
 mod tests {
     use super::*;
+
     use crate::view::onboarding::test_support::{archive, file};
     use oneclient_core::{BundleFile, FileUpdateStatus};
 
@@ -1208,7 +1236,10 @@ mod tests {
             ),
             ((name(&declined), "held".to_string()), "removed".to_string()),
             ((name(&taken), "masked".to_string()), "enabled".to_string()),
-            (("Old".to_string(), "masked".to_string()), "removed".to_string()),
+            (
+                ("Old".to_string(), "masked".to_string()),
+                "removed".to_string(),
+            ),
         ]);
         let rows = bundle_packages(
             vec![

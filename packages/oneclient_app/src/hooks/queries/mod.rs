@@ -57,7 +57,8 @@ pub use auth::{
 };
 pub use bisect::{BisectAction, BisectMutation, bisect_report, use_bisect, use_bisect_mutation};
 pub use bundles::{
-    AvailableBundlesQuery, ClusterBundles, OnboardingBundlesQuery, available_bundles,
+    AvailableBundlesQuery, BundleOverridesQuery, BundlesWithStatusQuery, ClusterBundles,
+    OnboardingBundlesQuery, available_bundles,
     bundle_overrides_map, bundles_with_status_items, imported_modpacks_list, modpack_sources_map,
     onboarding_bundles_items, use_available_bundles, use_bundle_overrides, use_bundle_updates,
     use_bundles_with_status, use_imported_modpacks, use_modpack_sources, use_onboarding_bundles,
@@ -70,7 +71,8 @@ pub use changelog::{
     use_changelog,
 };
 pub use cluster_content::{
-    cluster_content_items, use_cluster_content, use_folder_packs, use_is_migration_source,
+    ClusterContentQuery, cluster_content_items, use_cluster_content, use_folder_packs,
+    use_is_migration_source,
     use_migratable_routes, use_mods_folder_sync, use_packs_folder_watch, use_shadowed_mods,
 };
 pub use clusters::{

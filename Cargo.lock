@@ -4724,6 +4724,7 @@ dependencies = [
  "accesskit",
  "anyhow",
  "arboard",
+ "async_zip",
  "base64 0.23.1",
  "bytes 1.12.1",
  "cargo-packager-updater",

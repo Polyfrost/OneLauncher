@@ -1,15 +1,56 @@
 use std::collections::BTreeMap;
+use std::path::Path;
 
 use chrono::{Datelike, NaiveDate};
 use oneclient_common::domain::GameLoader;
 use oneclient_common::{ParsedMcVersion, VersionKey, format_mc_version, parse_mc_version};
-use oneclient_core::clusters::Cluster;
+use oneclient_core::clusters::{Cluster, ClusterKind};
 
 pub use oneclient_common::total_ram_mb;
 
 use crate::i18n::{format_placeholders, t, tf};
 
+/// Watching or opening a content folder must never recreate a renamed shared group.
+pub(crate) fn create_content_dir(path: &Path) -> std::io::Result<()> {
+    let shared = oneclient_common::paths::shared_groups_dir().map_err(std::io::Error::other)?;
+    create_content_dir_under(path, &shared)
+}
+
+fn create_content_dir_under(path: &Path, shared: &Path) -> std::io::Result<()> {
+    let Ok(relative) = path.strip_prefix(shared) else {
+        return std::fs::create_dir_all(path);
+    };
+    let mut parts = relative.iter();
+    let Some(group) = parts.next() else {
+        return std::fs::read_dir(shared).map(drop);
+    };
+    let mut dir = shared.join(group);
+    if !dir.is_dir() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            "The shared game folder is missing",
+        ));
+    }
+    // Create descendants one at a time so a concurrent rename cannot
+    // cause create_dir_all to recreate the group after the check.
+    for part in parts {
+        dir.push(part);
+        if let Err(err) = std::fs::create_dir(&dir)
+            && !(err.kind() == std::io::ErrorKind::AlreadyExists && dir.is_dir())
+        {
+            return Err(err);
+        }
+    }
+    Ok(())
+}
+
 pub type ClusterGroups = BTreeMap<ReleaseLine, Vec<Cluster>>;
+
+/// Default display title for built-in OneClient versions that have not been renamed.
+pub fn builtin_oneclient_title(cluster: &Cluster) -> Option<String> {
+    (cluster.kind == ClusterKind::OneClient && !cluster.has_own_name())
+        .then(|| format!("{} OneClient", cluster.mc_version))
+}
 
 /// The modern scheme puts a full release in the first two components (`26.1`) so each
 /// minor is its own line. `1.21.x` is split the same way (`1.21.5`) since it spans many

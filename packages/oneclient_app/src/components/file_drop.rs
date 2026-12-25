@@ -228,15 +228,13 @@ impl Component for DropVeil {
             .opacity(progress)
             .background(Color::from_argb(190, 10, 14, 20))
             .child(
-                rect()
+                crate::theme::glass::popup_panel(rect(), 16., colors::card())
                     .vertical()
                     .center()
                     .spacing(10.)
                     .padding(Gaps::new_symmetric(22., 28.))
                     .max_width(Size::px(360.))
                     .offset_y((1. - progress) * 12.)
-                    .corner_radius(rounded(16.))
-                    .background(colors::card())
                     .border(border_all_color(1., colors::brand().with_a(120)))
                     .shadow(Shadow::from((
                         0.,
@@ -335,14 +333,12 @@ impl Component for DropPrompt {
                     .height(Size::window_percent(100.))
                     .center()
                     .child(
-                        rect()
+                        crate::theme::glass::popup_panel(rect(), 16., colors::card())
                             .vertical()
                             .width(Size::px(DIALOG_W))
                             .max_width(Size::window_percent(94.))
                             .padding(Gaps::new_all(22.))
                             .spacing(16.)
-                            .corner_radius(rounded(16.))
-                            .background(colors::card())
                             .border(border_all_color(1., colors::component_border()))
                             .shadow(Shadow::from((
                                 0.,

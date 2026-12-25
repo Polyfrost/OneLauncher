@@ -9,7 +9,7 @@ use oneclient_common::domain::{ContentType, GameLoader, ProviderId};
 use oneclient_db::dao::artifact as artifact_dao;
 use oneclient_db::dao::cluster_bundle as bundle_dao;
 use oneclient_db::dao::release_migration_waitlist as waitlist_dao;
-use oneclient_db::models::{ClusterRow, ReleaseMigrationWaitlistRow, SeenStatus};
+use oneclient_db::models::{ClusterRow, SeenStatus};
 use oneclient_events::GroupedProgressChild;
 
 use crate::bundles::{BundlesManager, enabled_bundle_projects};
@@ -552,27 +552,42 @@ async fn evaluate_candidates(
     resolve_migration_packages(offered, target, present, cache, ctx, evaluation).await
 }
 
-/// Re-resolves the selected packages against current links. The caller holds
-/// the package mutation guard from this check through application of the plan.
-pub async fn revalidate_release_migration(
+/// What is left to install of a reviewed plan: the chosen packages and the dependencies they
+/// need, without anything the instance gained since. Nothing is resolved again, so the user
+/// gets the builds the dialog listed. The caller holds the instance and package mutation
+/// guards from here through the installs.
+pub async fn pending_release_migration(
     cluster_id: i64,
-    packages: Vec<ReleaseMigrationPackage>,
+    mut packages: Vec<ReleaseMigrationPackage>,
+    planned: &[ReleaseMigrationDependency],
     bundles: &BundlesManager,
     ctx: &ContentCtx,
-) -> ContentResult<(Vec<ReleaseMigrationPackage>, Vec<ReleaseMigrationDependency>)> {
-    let target = PackageStore::get_cluster(cluster_id, ctx).await?;
+) -> ContentResult<(
+    Vec<ReleaseMigrationPackage>,
+    Vec<ReleaseMigrationDependency>,
+)> {
     let present = target_projects(cluster_id, bundles, ctx).await?;
-    let evaluation = resolve_migration_packages(
-        packages, &target, &present, &DependencyCache::new(), ctx, Evaluation::default(),
-    ).await;
+    packages.retain(|package| !present.contains(&package.project_id));
+    let dependencies = needed_dependencies(planned, &packages, &present);
+    Ok((packages, dependencies))
+}
 
-    if evaluation.unreachable || !evaluation.unavailable.is_empty() {
-        return Err(crate::error::ContentError::InvalidData {
-            reason: "Could not verify all selected packages' current dependencies".into(),
-        });
-    }
-
-    Ok((evaluation.packages, evaluation.dependencies))
+fn needed_dependencies(
+    planned: &[ReleaseMigrationDependency],
+    packages: &[ReleaseMigrationPackage],
+    present: &HashSet<String>,
+) -> Vec<ReleaseMigrationDependency> {
+    let chosen = packages
+        .iter()
+        .map(|package| package.source_hash.clone())
+        .collect();
+    planned
+        .iter()
+        .filter(|dependency| {
+            !present.contains(&dependency.project.id) && dependency.is_needed_by(&chosen)
+        })
+        .cloned()
+        .collect()
 }
 
 async fn resolve_migration_packages(
@@ -718,8 +733,7 @@ pub async fn process_waitlist(
         );
     }
 
-    let mut by_cluster: std::collections::BTreeMap<i64, Vec<ReleaseMigrationWaitlistRow>> =
-        std::collections::BTreeMap::new();
+    let mut waiting = std::collections::BTreeMap::<i64, usize>::new();
     let rows = waitlist_dao::list_all(&ctx.db).await?;
     tracing::info!(
         entries = rows.len(),
@@ -727,25 +741,30 @@ pub async fn process_waitlist(
         "checking the release migration waitlist for new builds"
     );
     for row in rows {
-        by_cluster
-            .entry(row.target_cluster_id)
-            .or_default()
-            .push(row);
+        *waiting.entry(row.target_cluster_id).or_default() += 1;
     }
 
     let cache = DependencyCache::new();
     let mut installs = Vec::new();
 
-    for (cluster_id, rows) in by_cluster {
+    for (cluster_id, waiting) in waiting {
         if is_running(cluster_id) {
             tracing::info!(
                 cluster_id,
-                waiting = rows.len(),
+                waiting,
                 "skipping the waitlist check for a running cluster"
             );
             continue;
         }
+        let _instance = crate::packages::instance_package_guard(cluster_id).await;
         let _mutation = crate::packages::package_mutation_guard().await;
+        // An install may have kept us queued while the user launched the game, or a reset while
+        // it cleared this list.
+        if is_running(cluster_id) {
+            continue;
+        }
+        let mut rows = waitlist_dao::list_all(&ctx.db).await?;
+        rows.retain(|row| row.target_cluster_id == cluster_id);
         let target = match PackageStore::get_cluster(cluster_id, ctx).await {
             Ok(target) => target,
             Err(err) => {
@@ -844,6 +863,10 @@ pub async fn process_waitlist(
             target.mc_version
         );
 
+        // Provider lookups can also outlive a launch.
+        if is_running(cluster_id) {
+            continue;
+        }
         let mut names = Vec::new();
         let mut blocked: HashSet<String> = HashSet::new();
 

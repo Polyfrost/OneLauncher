@@ -1,36 +1,150 @@
 #![allow(dead_code)]
+use std::time::{Duration, Instant};
+use std::{
+    cell::{Cell, RefCell},
+    collections::HashMap,
+    rc::Rc,
+};
+
 use freya::prelude::*;
 use freya::torin::geometry::Point2D;
 
-use super::home_stack::{EDGE_SETTLE, WheelEdgeChain};
+use super::home_stack::{EDGE_SETTLE, WheelEdgeChain, page_key_is_down};
 use crate::theme::{colors, rounded};
 
+/// A [`ScrollArea::reset_key`] that starts a list over when its search or filter changes
+pub fn reset_key_for(shown: impl std::hash::Hash) -> u64 {
+    use std::hash::{DefaultHasher, Hasher};
+
+    let mut hasher = DefaultHasher::new();
+    shown.hash(&mut hasher);
+    hasher.finish()
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub enum PrimaryList {
+    Browse,
+    Wardrobe,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+struct PageWheel {
+    list: PrimaryList,
+    delta: f32,
+    smooth: bool,
+}
+
+#[derive(Clone, Copy)]
+pub struct PageWheelInput(State<Option<PageWheel>>);
+
+impl PageWheelInput {
+    pub fn provide() -> Self {
+        let input = Self(use_state(|| None));
+        use_hook(|| provide_context(input));
+        input
+    }
+
+    pub fn clear(mut self) {
+        self.0.set_if_modified(None);
+    }
+
+    pub fn forward(mut self, list: PrimaryList, delta: f32, smooth: bool) {
+        if delta != 0. {
+            let queued = self
+                .0
+                .peek()
+                .filter(|event| event.list == list)
+                .map_or(0., |event| event.delta);
+            self.0.set(Some(PageWheel {
+                list,
+                delta: queued + delta,
+                smooth,
+            }));
+        }
+    }
+}
+
 const LAZY_OVERSCAN: i64 = 3;
-const SCROLLBAR_GUTTER: f32 = 14.;
+pub(crate) const SCROLLBAR_GUTTER: f32 = 14.;
 const BOTTOM_SLOP: f32 = 2.;
+const DEFAULT_FADE_HEIGHT: f32 = 18.;
 
-pub(crate) fn normalize_wheel_delta(delta: f64, scale_factor: f64) -> f32 {
-    if delta == 0.0 {
-        return 0.0;
+const AUTOSCROLL_MAX_DT: Duration = Duration::from_millis(50);
+
+#[derive(Clone, Copy)]
+struct AutoScroll {
+    id: u64,
+    anchor_y: f64,
+}
+
+fn autoscroll_step(offset: f64, elapsed: Duration) -> f32 {
+    let displacement = offset as f32;
+    let distance = (displacement.abs() - 8.).max(0.);
+    let speed = (distance * (0.17 / 0.016)).min(42. / 0.016);
+    -displacement.signum() * speed * elapsed.min(AUTOSCROLL_MAX_DT).as_secs_f32()
+}
+
+pub(crate) fn normalize_wheel_delta(delta: f64, source: WheelSource, scale_factor: f64) -> f32 {
+    let scale = if scale_factor > 0. { scale_factor } else { 1. };
+    (match source {
+        // Winit already converts each line to a 53-logical-pixel step.
+        WheelSource::Line => delta,
+        // Winit applies a 2x gain to physical touchpad pixel deltas.
+        WheelSource::Pixel => delta / (2. * scale),
+        // Freya's accessibility tree computes this from measured physical
+        // layout geometry, without the touchpad gain.
+        WheelSource::Custom => delta / scale,
+    }) as f32
+}
+
+#[derive(Clone, Copy, Default)]
+struct WheelRemainder {
+    target: i32,
+    fraction: f32,
+    source: Option<WheelSource>,
+    bounds: (f32, f32),
+}
+
+impl WheelRemainder {
+    fn advance(
+        &mut self,
+        delta: f32,
+        inner: f32,
+        viewport: f32,
+        current: i32,
+        source: WheelSource,
+    ) -> i32 {
+        let current = corrected_scroll(inner, viewport, current as f32) as i32;
+        // A Custom delta is a correction calculated from layout geometry. A
+        // correction in the opposite direction supersedes any residual debt.
+        let same_direction = source != WheelSource::Custom || self.fraction * delta > 0.;
+        let fraction = if current == self.target
+            && self.source == Some(source)
+            && self.bounds == (inner, viewport)
+            && same_direction
+        {
+            self.fraction
+        } else {
+            0.
+        };
+        let bottom = -(inner - viewport).max(0.).ceil();
+        let requested = (current as f32 + fraction + delta).clamp(bottom, 0.);
+        let target = current + (requested - current as f32).trunc() as i32;
+        self.target = target;
+        self.fraction = requested - target as f32;
+        self.source = Some(source);
+        self.bounds = (inner, viewport);
+        target
     }
+}
 
-    const FREYA_LINE_SPEED: f64 = 53.0;
-    const FREYA_PIXEL_SPEED: f64 = 2.0;
-    const LINE_DELTA_TOLERANCE: f64 = 1e-6;
-    const LINE_SCROLL: f64 = 53.0;
-    const PIXEL_SCROLL: f64 = 1.0;
-
-    let lines = (delta / FREYA_LINE_SPEED).round();
-    if lines != 0.0 && (delta - lines * FREYA_LINE_SPEED).abs() <= LINE_DELTA_TOLERANCE {
-        return (lines * LINE_SCROLL) as f32;
-    }
-
-    let scale_factor = if scale_factor > 0.0 {
-        scale_factor
+fn wheel_is_pinned(delta: f32, inner: f32, viewport: f32, target: i32, displayed: f32) -> bool {
+    if delta > 0. {
+        target >= 0 && displayed >= -0.5
     } else {
-        1.0
-    };
-    (delta / (FREYA_PIXEL_SPEED * scale_factor) * PIXEL_SCROLL) as f32
+        let end = -(inner - viewport).max(0.).ceil();
+        target as f32 <= end && displayed <= end + 0.5
+    }
 }
 
 pub(crate) fn scroll_pos_from_wheel(wheel: f32, inner: f32, viewport: f32, current: f32) -> i32 {
@@ -45,6 +159,14 @@ pub(crate) fn scroll_pos_from_wheel(wheel: f32, inner: f32, viewport: f32, curre
         return -(inner - viewport).ceil() as i32;
     }
     new_pos as i32
+}
+
+// Spread a bottom-edge correction over the entire resize instead of moving
+// the rows only when the growing viewport finally reaches the last one.
+fn transition_scroll(inner: f32, from: f32, to: f32, y: f32, amount: f32) -> f32 {
+    let start = corrected_scroll(inner, from, y);
+    let end = corrected_scroll(inner, to, y);
+    start + (end - start) * amount
 }
 
 pub(crate) fn corrected_scroll(inner: f32, viewport: f32, pos: f32) -> f32 {
@@ -82,6 +204,7 @@ pub(crate) fn scrollbar_pos_and_size(inner: f32, viewport: f32, scroll: f32) -> 
 pub struct ScrollAreaCtx {
     pub corrected_x: f32,
     pub corrected_y: f32,
+    pub target_y: f32,
     pub viewport_w: f32,
     pub viewport_h: f32,
     pub at_bottom: bool,
@@ -105,6 +228,12 @@ enum LazyRow {
     },
 }
 
+struct SectionRow {
+    kind: LazyRow,
+    top: f32,
+    bottom: f32,
+}
+
 pub struct ScrollArea {
     width: Size,
     height: Size,
@@ -112,13 +241,20 @@ pub struct ScrollArea {
     padding: Gaps,
     spacing: f32,
     show_scrollbar: bool,
+    auto_hide_scrollbar: bool,
     scrollbar_gutter: bool,
+    bottom_fade: Option<Color>,
+    bottom_fade_height: f32,
+    viewport_transition: Option<(f32, f32, f32)>,
     horizontal: bool,
     content_width: f32,
     stick_bottom: bool,
     anchor_key: Option<i64>,
     reset_key: Option<u64>,
+    initial_viewport: (f32, f32),
     controller: Option<ScrollController>,
+    primary_list: Option<PrimaryList>,
+    keyboard_paging: bool,
     on_user_scroll: Option<EventHandler<()>>,
     on_overscroll_bottom: Option<EventHandler<()>>,
     on_ctx: Option<EventHandler<ScrollAreaCtx>>,
@@ -141,13 +277,20 @@ impl ScrollArea {
             padding: Gaps::default(),
             spacing: 0.,
             show_scrollbar: true,
+            auto_hide_scrollbar: false,
             scrollbar_gutter: false,
+            bottom_fade: None,
+            bottom_fade_height: DEFAULT_FADE_HEIGHT,
+            viewport_transition: None,
             horizontal: false,
             content_width: 0.,
             stick_bottom: false,
             anchor_key: None,
             reset_key: None,
+            initial_viewport: (0., 0.),
             controller: None,
+            primary_list: None,
+            keyboard_paging: false,
             on_user_scroll: None,
             on_overscroll_bottom: None,
             on_ctx: None,
@@ -171,6 +314,12 @@ impl ScrollArea {
         self
     }
 
+    /// Give the virtualized builder room to fill the very first frame.
+    pub fn initial_viewport(mut self, size: (f32, f32)) -> Self {
+        self.initial_viewport = size;
+        self
+    }
+
     pub fn padding(mut self, padding: Gaps) -> Self {
         self.padding = padding;
         self
@@ -186,8 +335,33 @@ impl ScrollArea {
         self
     }
 
+    pub fn auto_hide_scrollbar(mut self) -> Self {
+        self.auto_hide_scrollbar = true;
+        self
+    }
+
+    pub fn keyboard_paging(mut self) -> Self {
+        self.keyboard_paging = true;
+        self
+    }
+
     pub fn scrollbar_gutter(mut self, gutter: bool) -> Self {
         self.scrollbar_gutter = gutter;
+        self
+    }
+
+    pub fn bottom_fade(mut self, background: Color) -> Self {
+        self.bottom_fade = Some(background);
+        self
+    }
+
+    pub(crate) fn viewport_transition(mut self, from: f32, to: f32, amount: f32) -> Self {
+        self.viewport_transition = Some((from, to, amount));
+        self
+    }
+
+    pub fn bottom_fade_height(mut self, height: f32) -> Self {
+        self.bottom_fade_height = height;
         self
     }
 
@@ -204,6 +378,11 @@ impl ScrollArea {
 
     pub fn reset_key(mut self, key: u64) -> Self {
         self.reset_key = Some(key);
+        self
+    }
+
+    pub fn primary_list(mut self, list: PrimaryList) -> Self {
+        self.primary_list = Some(list);
         self
     }
 
@@ -261,11 +440,21 @@ impl ScrollArea {
         render: impl Fn(usize) -> Element + 'static,
     ) -> Self {
         let slot = (item_height + spacing).max(1.);
+        let mounted = RefCell::new(HashMap::<usize, Element>::new());
+        let rendered = RefCell::new(None::<((usize, usize), Element)>);
         self.builder = Some(Box::new(move |ctx: ScrollAreaCtx| {
             let first =
                 (((-ctx.corrected_y) / slot).floor() as i64 - LAZY_OVERSCAN).max(0) as usize;
+            let first = first.min(count);
             let span = ((ctx.viewport_h / slot).ceil() as i64 + 2 * LAZY_OVERSCAN).max(0) as usize;
             let last = (first + span).min(count);
+
+            let mut rendered = rendered.borrow_mut();
+            if let Some(((last_first, last_end), element)) = rendered.as_ref()
+                && (*last_first, *last_end) == (first, last)
+            {
+                return element.clone();
+            }
 
             let top_pad = first as f32 * slot;
             let bottom_pad = count.saturating_sub(last) as f32 * slot;
@@ -274,25 +463,31 @@ impl ScrollArea {
             if top_pad > 0. {
                 container = container.child(rect().width(Size::fill()).height(Size::px(top_pad)));
             }
-            for i in first..last {
-                container = container.child(
+            let mut mounted = mounted.borrow_mut();
+            mounted.retain(|index, _| (first..last).contains(index));
+            for index in first..last {
+                let row = mounted.entry(index).or_insert_with(|| {
                     rect()
-                        .key(i)
+                        .key(index)
                         .width(Size::fill())
                         .height(Size::px(slot))
                         .child(
                             rect()
                                 .width(Size::fill())
                                 .height(Size::px(item_height))
-                                .child(render(i)),
-                        ),
-                );
+                                .child(render(index)),
+                        )
+                        .into_element()
+                });
+                container = container.child(row.clone());
             }
             if bottom_pad > 0. {
                 container =
                     container.child(rect().width(Size::fill()).height(Size::px(bottom_pad)));
             }
-            container.into_element()
+            let element = container.into_element();
+            *rendered = Some(((first, last), element.clone()));
+            element
         }));
         self
     }
@@ -365,60 +560,76 @@ impl ScrollArea {
         render_header: impl Fn(usize) -> Element + 'static,
     ) -> Self {
         let slot = (item_height + gap).max(1.);
-        let header_slot = header_height + gap;
+        let header_slot = (header_height + gap).max(1.);
+        let layout = RefCell::new((0, Vec::<SectionRow>::new()));
+        let mounted = RefCell::new(HashMap::<usize, Element>::new());
+        let rendered = RefCell::new(None::<((usize, usize, usize), Element)>);
         self.builder = Some(Box::new(move |ctx: ScrollAreaCtx| {
             let cols = (((ctx.viewport_w + gap) / (min_width + gap)).floor() as usize)
                 .clamp(1, max_cols.max(1));
 
-            let mut rows = Vec::new();
-            let mut offset = 0;
-            for (s, section) in sections.iter().enumerate() {
-                if section.header {
-                    rows.push(LazyRow::Header(s));
+            let mut layout = layout.borrow_mut();
+            let mut mounted = mounted.borrow_mut();
+            if layout.0 != cols {
+                mounted.clear();
+                let mut offset = 0;
+                let mut top = 0.;
+                let mut rows = Vec::new();
+                let mut push = |kind, height| {
+                    let bottom = top + height;
+                    rows.push(SectionRow { kind, top, bottom });
+                    top = bottom;
+                };
+                for (section_index, section) in sections.iter().enumerate() {
+                    if section.header {
+                        push(LazyRow::Header(section_index), header_slot);
+                    }
+                    for (row, start) in (0..section.count).step_by(cols).enumerate() {
+                        push(
+                            LazyRow::Items {
+                                section: section_index,
+                                row,
+                                start: offset + start,
+                                end: offset + (start + cols).min(section.count),
+                            },
+                            slot,
+                        );
+                    }
+                    offset += section.count;
                 }
-                for r in 0..section.count.div_ceil(cols) {
-                    let start = offset + r * cols;
-                    rows.push(LazyRow::Items {
-                        section: s,
-                        row: r,
-                        start,
-                        end: (start + cols).min(offset + section.count),
-                    });
-                }
-                offset += section.count;
+                *layout = (cols, rows);
             }
-
-            let row_slot = |row: &LazyRow| match row {
-                LazyRow::Header(_) => header_slot,
-                LazyRow::Items { .. } => slot,
-            };
+            let rows = &layout.1;
 
             let overscan = LAZY_OVERSCAN as f32 * slot;
             let visible_top = -ctx.corrected_y - overscan;
             let visible_bottom = -ctx.corrected_y + ctx.viewport_h + overscan;
+            let first = rows.partition_point(|row| row.bottom <= visible_top);
+            let last = rows
+                .partition_point(|row| row.top < visible_bottom)
+                .max(first);
+            let key = (cols, first, last);
 
-            let mut top_pad = 0.;
-            let mut bottom_pad = 0.;
-            let mut visible = Vec::new();
-            let mut y = 0.;
-            for row in &rows {
-                let h = row_slot(row);
-                if y + h <= visible_top {
-                    top_pad += h;
-                } else if y >= visible_bottom {
-                    bottom_pad += h;
-                } else {
-                    visible.push(row);
-                }
-                y += h;
+            let mut rendered = rendered.borrow_mut();
+            if let Some((prev_key, element)) = rendered.as_ref()
+                && *prev_key == key
+            {
+                return element.clone();
             }
 
-            let mut container = rect().vertical().width(Size::fill());
-            if top_pad > 0. {
-                container = container.child(rect().width(Size::fill()).height(Size::px(top_pad)));
-            }
-            for row in visible {
-                let el = match *row {
+            let total_height = rows.last().map_or(0., |row| row.bottom);
+            let top_pad = rows.get(first).map_or(total_height, |row| row.top);
+            let bottom_pad = total_height - rows.get(last).map_or(total_height, |row| row.top);
+            let mut container = rect()
+                .vertical()
+                .width(Size::fill())
+                .child(rect().width(Size::fill()).height(Size::px(top_pad)));
+
+            // Reuse rows in the intersection. Holding only the current range keeps images
+            // and event handlers bounded even after a long scroll.
+            mounted.retain(|index, _| (first..last).contains(index));
+            for (index, row) in (first..last).zip(&rows[first..last]) {
+                let element = mounted.entry(index).or_insert_with(|| match row.kind {
                     LazyRow::Header(section) => rect()
                         .key(("h", section))
                         .width(Size::fill())
@@ -428,7 +639,8 @@ impl ScrollArea {
                                 .width(Size::fill())
                                 .height(Size::px(header_height))
                                 .child(render_header(section)),
-                        ),
+                        )
+                        .into_element(),
                     LazyRow::Items {
                         section,
                         row,
@@ -450,16 +662,18 @@ impl ScrollArea {
                                 cell
                             });
                         }
-                        items
+                        items.into_element()
                     }
-                };
-                container = container.child(el);
+                });
+                container = container.child(element.clone());
             }
             if bottom_pad > 0. {
                 container =
                     container.child(rect().width(Size::fill()).height(Size::px(bottom_pad)));
             }
-            container.into_element()
+            let element = container.into_element();
+            *rendered = Some((key, element.clone()));
+            element
         }));
         self
     }
@@ -470,6 +684,7 @@ impl ScrollArea {
         let spacing = self.spacing;
         let padding = self.padding;
         let show_scrollbar = self.show_scrollbar;
+        let auto_hide_scrollbar = self.auto_hide_scrollbar;
         let scrollbar_gutter = self.scrollbar_gutter;
         let stick_bottom = self.stick_bottom;
         let anchor_key = self.anchor_key;
@@ -481,6 +696,9 @@ impl ScrollArea {
 
         let scale_factor = Platform::get().current_window().scale_factor;
         let edge_chain = use_hook(try_consume_context::<WheelEdgeChain>);
+        let wheel_claims = use_hook(crate::hooks::use_overlay_claims);
+        let mut wheel_x = use_state(WheelRemainder::default);
+        let mut wheel_y = use_state(WheelRemainder::default);
 
         let mut viewport_h = use_state(|| 0f32);
         let mut viewport_w = use_state(|| 0f32);
@@ -490,7 +708,15 @@ impl ScrollArea {
         let mut anchored = use_state(|| anchor_key);
         let mut drag_start = use_state::<Option<(f32, i32)>>(|| None);
         let mut drag_start_x = use_state::<Option<(f32, f32)>>(|| None);
+        let mut hover_tracks = use_state(|| (false, false));
         let mut shift_held = use_state(|| false);
+        let mut auto_scroll = use_state(|| None::<AutoScroll>);
+        let mut auto_scroll_id = use_state(|| 0u64);
+        let auto_cursor = use_hook(|| Rc::new(Cell::new(0.)));
+        let move_cursor = auto_cursor.clone();
+        let window = Platform::get().current_window();
+        let app_focused = window.is_app_focused;
+        let window_size = window.root_size;
 
         let reset_key = self.reset_key;
         let mut last_reset = use_state(|| reset_key);
@@ -500,6 +726,8 @@ impl ScrollArea {
             controller.stop();
             controller.scroll_to_x(0);
             controller.scroll_to_y(0);
+            wheel_x.set(WheelRemainder::default());
+            wheel_y.set(WheelRemainder::default());
             reset_fired = true;
         }
 
@@ -515,14 +743,28 @@ impl ScrollArea {
         let vp_w = *viewport_w.read();
         let ct_h = *content_h.read();
 
-        let target_y = corrected_scroll(ct_h, vp_h, scrolled_y as f32);
+        // A remounted view may receive a saved offset before its first layout.
+        let clamp_y = |y: f32| {
+            if vp_h == 0. && ct_h == 0. {
+                y.min(0.)
+            } else {
+                corrected_scroll(ct_h, vp_h, y)
+            }
+        };
+        let target_y = match self.viewport_transition {
+            Some((from, to, amount)) if ct_h > 0. => {
+                let inner = ct_h - padding.top() - padding.bottom();
+                transition_scroll(inner, from, to, scrolled_y as f32, amount)
+            }
+            _ => clamp_y(scrolled_y as f32),
+        };
         let target_x = if horizontal {
             corrected_scroll(content_w, vp_w, scrolled_x as f32)
         } else {
             0.
         };
         let animated = controller.animated_position(Point2D::new(target_x, target_y));
-        let corrected_y = corrected_scroll(ct_h, vp_h, animated.y);
+        let corrected_y = clamp_y(animated.y);
         let corrected_x = if horizontal {
             corrected_scroll(content_w, vp_w, animated.x)
         } else {
@@ -537,6 +779,7 @@ impl ScrollArea {
 
         let pressing_v = use_memo(move || drag_start.read().is_some());
         let pressing_h = use_memo(move || drag_start_x.read().is_some());
+        let (hovering_h, hovering_v) = *hover_tracks.read();
 
         let gutter = if show_v && scrollbar_gutter {
             SCROLLBAR_GUTTER
@@ -557,6 +800,7 @@ impl ScrollArea {
         let ctx = ScrollAreaCtx {
             corrected_x,
             corrected_y,
+            target_y,
             viewport_w: (vp_w - gutter).max(0.),
             viewport_h: vp_h,
             at_bottom: scrolled_to_bottom(ct_h, vp_h, target_y),
@@ -569,7 +813,15 @@ impl ScrollArea {
         }
 
         let content_el = if let Some(builder) = &self.builder {
-            let inner = builder(ctx);
+            let inner = builder(if vp_w > 0. && vp_h > 0. {
+                ctx
+            } else {
+                ScrollAreaCtx {
+                    viewport_w: self.initial_viewport.0,
+                    viewport_h: self.initial_viewport.1,
+                    ..ctx
+                }
+            });
             if padding != Gaps::default() {
                 rect()
                     .width(Size::fill())
@@ -591,17 +843,94 @@ impl ScrollArea {
 
         let us_wheel = on_user_scroll.clone();
         let us_thumb = on_user_scroll.clone();
-        let us_h_thumb = on_user_scroll;
+        let us_h_thumb = on_user_scroll.clone();
+        let us_key = on_user_scroll.clone();
+        let us_auto = on_user_scroll;
+
+        let input = use_hook(|| {
+            let input = try_consume_context::<PageWheelInput>();
+            // Ignore wheel events sent while the grid was absent (e.g. Wardrobe loading).
+            if let (Some(list), Some(input)) = (self.primary_list, input) {
+                let queued = *input.0.peek();
+                if queued.is_some_and(|event| event.list == list) {
+                    input.clear();
+                }
+            }
+            input
+        });
+        let pending = self.primary_list.and_then(|list| {
+            input.and_then(|input| (*input.0.read()).filter(|wheel| wheel.list == list))
+        });
+        let ready = vp_h > 0. && ct_h > 0.;
+        let forwarded_scroll = us_wheel.clone();
+        use_side_effect_with_deps(&(pending, ready), move |&(pending, ready)| {
+            let (Some(input), Some(event), true) = (input, pending, ready) else {
+                return;
+            };
+            if *input.0.peek() != Some(event) {
+                return;
+            }
+            input.clear();
+            // The effect outlives its first render, when neither area has a height yet.
+            let vp_h = *viewport_h.peek();
+            let ct_h = *content_h.peek();
+            let source = if event.smooth {
+                WheelSource::Line
+            } else {
+                controller.stop();
+                WheelSource::Pixel
+            };
+            let (x, y) = controller.into();
+            let current = corrected_scroll(ct_h, vp_h, y as f32);
+            let next = wheel_y.write().advance(event.delta, ct_h, vp_h, y, source);
+            if next == y {
+                return;
+            }
+            if let Some(cb) = &forwarded_scroll {
+                cb.call(());
+            }
+            if event.smooth {
+                let position = controller.animated_position(Point2D::new(x as f32, current));
+                controller.animate_from(position);
+            }
+            controller.scroll_to_y(next);
+        });
 
         let can_scroll_v = vp_h > 0. && vp_h < ct_h;
         let can_scroll_h = horizontal && vp_w > 0. && vp_w < content_w;
+        let page_key_claims = wheel_claims.clone();
+        let on_page_key = move |event: Event<KeyboardEventData>| {
+            if page_key_claims.any() || !can_scroll_v {
+                return;
+            }
+            let Some(down) = page_key_is_down(event.data()) else {
+                return;
+            };
+            let distance = if down { -vp_h } else { vp_h };
+            let (_, target) = controller.into();
+            if wheel_is_pinned(distance, ct_h, vp_h, target, corrected_y) {
+                return;
+            }
+            // Give the owning scroll area priority. At the edge, the event can
+            // bubble to the Home/Versions pane and change pages.
+            event.prevent_default();
+            event.stop_propagation();
+            controller.stop();
+            wheel_y.set(WheelRemainder::default());
+            let (_, current) = controller.into();
+            let next = scroll_pos_from_wheel(distance, ct_h, vp_h, current as f32);
+            controller.scroll_to_y(next);
+            if let Some(cb) = &us_key {
+                cb.call(());
+            }
+        };
 
         let on_wheel = move |e: Event<WheelEventData>| {
-            let shift = *shift_held.read();
+            let shift = e.source.is_device() && *shift_held.read();
             let scale = *scale_factor.peek();
 
-            let delta_x = normalize_wheel_delta(e.delta_x, scale);
-            let delta_y = normalize_wheel_delta(e.delta_y, scale);
+            let delta_x = normalize_wheel_delta(e.delta_x, e.source, scale);
+            let delta_y = normalize_wheel_delta(e.delta_y, e.source, scale);
 
             let sideways = shift || !can_scroll_v;
             let h_delta = if horizontal {
@@ -618,77 +947,93 @@ impl ScrollArea {
             let do_h = h_delta != 0.0 && can_scroll_h;
             let do_v = v_delta != 0.0 && can_scroll_v;
 
-            if !do_h && !do_v {
-                return;
-            }
-
-            // Inside the home stack: while the stack itself is moving, it owns the wheel
+            // Nested modals and accessibility scrolls own their scroll views; the
+            // underlying Home stack may only take an unclaimed physical gesture.
+            let edge_chain = edge_chain.filter(|_| e.source.is_device() && !wheel_claims.any());
             if edge_chain.is_some_and(|chain| *chain.pass_all.peek() || chain.coasting()) {
                 return;
             }
 
-            // Pinned against an edge: let the wheel bubble so the outer stack can use it,
-            // unless it is still the stream that was scrolling this area
-            if let Some(mut chain) = edge_chain
+            if !do_h && !do_v {
+                return;
+            }
+            let (_, target_y) = controller.into();
+            if edge_chain.is_some()
                 && do_v
                 && !do_h
+                && wheel_is_pinned(v_delta, ct_h, vp_h, target_y, corrected_y)
             {
-                let (_, cur_y) = controller.into();
-                let current = corrected_scroll(ct_h, vp_h, cur_y as f32);
-                if scroll_pos_from_wheel(v_delta, ct_h, vp_h, current) == current as i32 {
+                wheel_y.set(WheelRemainder::default());
+                if let Some(mut chain) = edge_chain {
                     let settled = chain
                         .inner_wheel_at
                         .peek()
                         .is_none_or(|at| at.elapsed() >= EDGE_SETTLE);
-                    if settled {
-                        return;
+                    if !settled {
+                        chain.inner_wheel_at.set(Some(std::time::Instant::now()));
+                        e.stop_propagation();
                     }
-                    chain.inner_wheel_at.set(Some(std::time::Instant::now()));
-                    e.stop_propagation();
-                    return;
                 }
+                return;
             }
             if let Some(mut chain) = edge_chain {
                 chain.inner_wheel_at.set(Some(std::time::Instant::now()));
             }
 
+            // Retain fractional touchpad motion even when this event cannot move
+            // the integer controller yet, so it never leaks into the Home stack.
             e.stop_propagation();
 
+            if e.source != WheelSource::Line {
+                // Stopping an animation commits its live position to the controller.
+                // Both the delta and the equality check must use that new position.
+                controller.stop();
+            }
+            let (cur_x, cur_y) = controller.into();
+
+            let next_x = if do_h {
+                wheel_x
+                    .write()
+                    .advance(h_delta, content_w, vp_w, cur_x, e.source)
+            } else {
+                cur_x
+            };
+            let next_y = if do_v {
+                wheel_y
+                    .write()
+                    .advance(v_delta, ct_h, vp_h, cur_y, e.source)
+            } else {
+                cur_y
+            };
+            if do_v
+                && v_delta < 0.
+                && e.source.is_device()
+                && cur_y as f32 <= -(ct_h - vp_h).ceil() + 0.5
+                && let Some(cb) = &on_overscroll_bottom
+            {
+                cb.call(());
+            }
+            if next_x == cur_x && next_y == cur_y {
+                return;
+            }
             if let Some(cb) = &us_wheel {
                 cb.call(());
             }
 
             if e.source == WheelSource::Line {
                 controller.animate_from(Point2D::new(corrected_x, corrected_y));
-            } else {
-                controller.stop();
             }
 
-            if do_h {
-                let (cur_x, _) = controller.into();
-                let current = corrected_scroll(content_w, vp_w, cur_x as f32);
-                let new_x = scroll_pos_from_wheel(h_delta, content_w, vp_w, current);
-                controller.scroll_to_x(new_x);
+            if next_x != cur_x {
+                controller.scroll_to_x(next_x);
             }
-
-            if do_v {
-                let (_, cur_y) = controller.into();
-                let current = corrected_scroll(ct_h, vp_h, cur_y as f32);
-                let new_y = scroll_pos_from_wheel(v_delta, ct_h, vp_h, current);
-                let at_bottom = current <= -(ct_h - vp_h).ceil() + 0.5;
-                if v_delta < 0.0
-                    && at_bottom
-                    && let Some(cb) = &on_overscroll_bottom
-                {
-                    cb.call(());
-                }
-                if new_y != cur_y {
-                    controller.scroll_to_y(new_y);
-                }
+            if next_y != cur_y {
+                controller.scroll_to_y(next_y);
             }
         };
 
         let on_thumb_down = move |e: Event<PointerEventData>| {
+            wheel_y.set(WheelRemainder::default());
             if let Some(cb) = &us_thumb {
                 cb.call(());
             }
@@ -698,6 +1043,7 @@ impl ScrollArea {
         };
 
         let on_h_thumb_down = move |e: Event<PointerEventData>| {
+            wheel_x.set(WheelRemainder::default());
             if let Some(cb) = &us_h_thumb {
                 cb.call(());
             }
@@ -706,7 +1052,91 @@ impl ScrollArea {
             drag_start_x.set(Some((e.global_location().x as f32, x as f32)));
         };
 
+        let on_middle_down = move |e: Event<PointerEventData>| {
+            if !can_scroll_v || e.button() != Some(MouseButton::Middle) {
+                return;
+            }
+            e.stop_propagation();
+            wheel_y.set(WheelRemainder::default());
+            let id = auto_scroll_id.peek().wrapping_add(1);
+            auto_scroll_id.set(id);
+            let started_focused = *app_focused.peek();
+            let anchor_y = e.global_location().y;
+            auto_cursor.set(anchor_y);
+            auto_scroll.set(Some(AutoScroll { id, anchor_y }));
+            controller.stop();
+
+            let on_user_scroll = us_auto.clone();
+            let ticker = RenderingTicker::get();
+            let window = window.clone();
+            let cursor = auto_cursor.clone();
+            spawn(async move {
+                let mut motion = 0.;
+                let mut notified = false;
+                let mut last = Instant::now();
+                loop {
+                    window.request_redraw();
+                    ticker.tick().await;
+                    let now = Instant::now();
+                    let elapsed = now - last;
+                    last = now;
+                    let Some(held) = auto_scroll.try_peek().and_then(|value| *value) else {
+                        break;
+                    };
+                    if held.id != id {
+                        break;
+                    }
+                    if started_focused && !*app_focused.peek() {
+                        auto_scroll.set(None);
+                        break;
+                    }
+                    let step = autoscroll_step(cursor.get() - held.anchor_y, elapsed);
+                    if step == 0. {
+                        motion = 0.;
+                        continue;
+                    }
+                    motion += step;
+                    let pixels = motion.trunc();
+                    motion -= pixels;
+                    if pixels == 0. {
+                        continue;
+                    }
+                    let inner = *content_h.peek();
+                    let viewport = *viewport_h.peek();
+                    let (_, y) = controller.into();
+                    let current = corrected_scroll(inner, viewport, y as f32);
+                    let next = scroll_pos_from_wheel(pixels, inner, viewport, current);
+                    if next != y {
+                        if !notified {
+                            if let Some(cb) = &on_user_scroll {
+                                cb.call(());
+                            }
+                            notified = true;
+                        }
+                        controller.scroll_to_y(next);
+                    }
+                }
+            });
+        };
+
         let on_global_move = move |e: Event<PointerEventData>| {
+            if auto_scroll.peek().is_some() && matches!(e.data(), PointerEventData::Mouse(_)) {
+                let pos = e.global_location();
+                let size = *window_size.peek();
+                // Captured movement can reach here outside the native window. Stop at the
+                // boundary as well as on release in case the platform loses mouse capture.
+                if pos.x < 0.
+                    || pos.y < 0.
+                    || pos.x >= size.width as f64
+                    || pos.y >= size.height as f64
+                {
+                    auto_scroll.set(None);
+                } else {
+                    move_cursor.set(pos.y);
+                }
+                e.stop_propagation();
+                return;
+            }
             if let Some((grab_y, scroll_at_grab)) = *drag_start.read() {
                 e.stop_propagation();
 
@@ -738,7 +1168,21 @@ impl ScrollArea {
             }
         };
 
-        let on_global_release = move |_: Event<PointerEventData>| {
+        let on_viewport_move = move |e: Event<PointerEventData>| {
+            let point = e.global_location();
+            let x = point.x as f32 - *viewport_left.peek();
+            let y = point.y as f32 - *viewport_top.peek();
+            hover_tracks.set_if_modified((
+                show_h && y >= vp_h - 10. && y < vp_h,
+                show_v && x >= vp_w - SCROLLBAR_GUTTER && x < vp_w,
+            ));
+        };
+
+        let on_global_release = move |e: Event<PointerEventData>| {
+            if e.button() == Some(MouseButton::Middle) && auto_scroll.peek().is_some() {
+                auto_scroll.set(None);
+                e.stop_propagation();
+            }
             if drag_start.read().is_some() {
                 drag_start.set(None);
             }
@@ -756,7 +1200,12 @@ impl ScrollArea {
                 node.set_scroll_x(corrected_x as f64);
                 node.set_scroll_y(corrected_y as f64);
             })
+            .maybe(auto_scroll.read().is_some(), |el| {
+                el.cursor(CursorIcon::NsResize)
+            })
+            .on_pointer_down(on_middle_down)
             .on_wheel(on_wheel)
+            .maybe(self.keyboard_paging, |el| el.on_key_down(on_page_key))
             .on_capture_global_pointer_move(on_global_move)
             .on_capture_global_pointer_up(on_global_release)
             .on_global_key_down(move |e: Event<KeyboardEventData>| {
@@ -782,6 +1231,10 @@ impl ScrollArea {
                     })
                     .max_height(self.max_height.clone())
                     .overflow(Overflow::Clip)
+                    .maybe(auto_hide_scrollbar, |el| {
+                        el.on_pointer_move(on_viewport_move)
+                            .on_pointer_leave(move |_| hover_tracks.set_if_modified((false, false)))
+                    })
                     .on_sized(move |e: Event<SizedEventData>| {
                         let h = e.area.height();
                         let w = e.area.width();
@@ -831,6 +1284,8 @@ impl ScrollArea {
                     .maybe_child(show_h.then(|| {
                         ScrollThumb {
                             vertical: false,
+                            auto_hide: auto_hide_scrollbar,
+                            track_hovered: hovering_h,
                             main_pos: scrollbar_x,
                             length: scrollbar_width,
                             pressing: pressing_h.into_readable(),
@@ -841,13 +1296,40 @@ impl ScrollArea {
                     .maybe_child(show_v.then(|| {
                         ScrollThumb {
                             vertical: true,
+                            auto_hide: auto_hide_scrollbar,
+                            track_hovered: hovering_v,
                             main_pos: scrollbar_y,
                             length: scrollbar_height,
                             pressing: pressing_v.into_readable(),
                             on_down: on_thumb_down.into(),
                         }
                         .into_element()
-                    })),
+                    }))
+                    .map(self.bottom_fade, |el, surface| {
+                        let visible = can_scroll_v && !scrolled_to_bottom(ct_h, vp_h, corrected_y);
+                        el.child(
+                            rect()
+                                .position(
+                                    Position::new_absolute()
+                                        .bottom(0.)
+                                        .left(0.)
+                                        .right(if show_v { SCROLLBAR_GUTTER } else { 0. }),
+                                )
+                                .height(Size::px(if visible {
+                                    self.bottom_fade_height
+                                } else {
+                                    0.
+                                }))
+                                .width(Size::fill())
+                                .interactive(false)
+                                .layer(Layer::Relative(9))
+                                .background(
+                                    LinearGradient::new()
+                                        .stop((surface.with_a(0), 0.))
+                                        .stop((surface, 100.)),
+                                ),
+                        )
+                    }),
             )
     }
 }
@@ -863,11 +1345,16 @@ impl PartialEq for ScrollArea {
             && self.padding == other.padding
             && self.spacing == other.spacing
             && self.show_scrollbar == other.show_scrollbar
+            && self.auto_hide_scrollbar == other.auto_hide_scrollbar
             && self.scrollbar_gutter == other.scrollbar_gutter
+            && self.bottom_fade == other.bottom_fade
+            && self.viewport_transition == other.viewport_transition
+            && self.bottom_fade_height == other.bottom_fade_height
             && self.horizontal == other.horizontal
             && self.content_width == other.content_width
             && self.stick_bottom == other.stick_bottom
             && self.anchor_key == other.anchor_key
+            && self.primary_list == other.primary_list
             && self.reset_key == other.reset_key
             && self.children == other.children
     }
@@ -882,10 +1369,66 @@ impl Component for ScrollArea {
 #[derive(PartialEq)]
 struct ScrollThumb {
     vertical: bool,
+    auto_hide: bool,
+    track_hovered: bool,
     main_pos: f32,
     length: f32,
     pressing: Readable<bool>,
     on_down: EventHandler<Event<PointerEventData>>,
+}
+
+const SCROLLBAR_IDLE: Duration = Duration::from_millis(650);
+const SCROLLBAR_FADE: Duration = Duration::from_millis(160);
+
+fn use_scrollbar_visibility(auto_hide: bool, position: f32, held: bool) -> f32 {
+    let mut previous = use_state(|| position);
+    let mut opacity = use_state(|| if auto_hide { 0. } else { 1. });
+    let last_moved = use_hook(|| Rc::new(Cell::new(None::<Instant>)));
+    let running = use_hook(|| Rc::new(Cell::new(false)));
+    use_side_effect_with_deps(
+        &(auto_hide, position, held),
+        move |&(auto_hide, position, held)| {
+            let moved = *previous.peek() != position;
+            previous.set_if_modified(position);
+            if !auto_hide || held || moved {
+                opacity.set_if_modified(1.);
+            }
+            if !auto_hide || held || *opacity.peek() == 0. {
+                last_moved.set(None);
+                return;
+            }
+
+            last_moved.set(Some(Instant::now()));
+            if running.replace(true) {
+                return;
+            }
+            let last_moved = last_moved.clone();
+            let running = running.clone();
+            let clock = AnimationClock::get();
+            let ticker = RenderingTicker::get();
+            let window = Platform::get().current_window();
+            spawn(async move {
+                while let Some(moved) = last_moved.get() {
+                    let elapsed = moved.elapsed();
+                    if elapsed < SCROLLBAR_IDLE {
+                        tokio::time::sleep(SCROLLBAR_IDLE - elapsed).await;
+                        continue;
+                    }
+                    let fade = clock.correct_elapsed_duration(elapsed - SCROLLBAR_IDLE);
+                    let remaining =
+                        (1. - fade.as_secs_f32() / SCROLLBAR_FADE.as_secs_f32()).max(0.);
+                    opacity.set_if_modified(remaining);
+                    if remaining == 0. {
+                        break;
+                    }
+                    window.request_redraw();
+                    ticker.tick().await;
+                }
+                running.set(false);
+            });
+        },
+    );
+    *opacity.read()
 }
 
 impl Component for ScrollThumb {
@@ -893,7 +1436,9 @@ impl Component for ScrollThumb {
         let mut hovering = use_state(|| false);
         let on_down = self.on_down.clone();
         let pressing = *self.pressing.read();
-        let hovered = *hovering.read();
+        let hovered = self.track_hovered || *hovering.read();
+        let visibility =
+            use_scrollbar_visibility(self.auto_hide, self.main_pos, pressing || hovered);
 
         let color = if pressing {
             colors::fg_secondary_pressed()
@@ -902,21 +1447,31 @@ impl Component for ScrollThumb {
         } else {
             colors::fg_secondary()
         };
-        let thickness = if pressing || hovered { 8. } else { 6. };
+        let (thickness, opacity) = if pressing || hovered {
+            (8., 160)
+        } else if colors::active_theme().liquid_glass {
+            (3., 96)
+        } else {
+            (6., 160)
+        };
 
-        let (position, width, height, layer) = if self.vertical {
+        // Stay inside a modal's paint band so a scrollbar cannot overdraw a newer dialog.
+        let layer = Layer::Relative(if super::overlay_popup::is_inside_popup() {
+            48
+        } else {
+            999
+        });
+        let (position, width, height) = if self.vertical {
             (
                 Position::new_absolute().right(0.).top(self.main_pos),
                 Size::px(14.),
                 Size::px(self.length),
-                Layer::Relative(999),
             )
         } else {
             (
                 Position::new_absolute().left(self.main_pos).bottom(2.),
                 Size::px(self.length),
                 Size::px(8.),
-                Layer::Relative(999),
             )
         };
 
@@ -931,29 +1486,21 @@ impl Component for ScrollThumb {
             .width(width)
             .height(height)
             .center()
+            .interactive(visibility > 0.)
             .layer(layer)
             .on_pointer_down(move |e| on_down.call(e))
-            .on_pointer_over(move |_| hovering.set(true))
-            .on_pointer_out(move |_| hovering.set(false))
+            .on_pointer_over(move |_| hovering.set_if_modified(true))
+            .on_pointer_out(move |_| hovering.set_if_modified(false))
             .child(
                 rect()
                     .width(bar_w)
                     .height(bar_h)
+                    .interactive(false)
                     .corner_radius(rounded(12.))
-                    .background(color.with_a(160)),
+                    .background(color.with_a((opacity as f32 * visibility).round() as u8)),
             )
     }
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn being_within_the_slop_of_the_end_counts_as_the_bottom() {
-        assert!(scrolled_to_bottom(1000., 300., -700.));
-        assert!(scrolled_to_bottom(1000., 300., -699.));
-        assert!(!scrolled_to_bottom(1000., 300., -600.));
-        assert!(scrolled_to_bottom(200., 300., 0.));
-    }
-}
+mod tests;

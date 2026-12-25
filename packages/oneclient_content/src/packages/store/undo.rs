@@ -1,10 +1,10 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
+use std::time::UNIX_EPOCH;
 
-use oneclient_common::{
-    domain::{ContentType, ProviderId},
-    paths,
-};
+use futures_util::stream::{self, StreamExt};
+use oneclient_common::{domain::ContentType, paths};
 use oneclient_db::dao::artifact as artifacts;
 use oneclient_db::models::{ClusterArtifactRow, ClusterRow};
 
@@ -14,105 +14,179 @@ use crate::error::{ContentError, ContentResult};
 use crate::packages::JarDependencies;
 use crate::packages::local_manifest::verified_jar_dependencies;
 
-/// A manually installed or unsynced jar may declare requirements that have no
-/// provider records. Use the jar manifests if they can prove it is unrelated.
-pub async fn local_mods_may_need(
-    cluster_id: i64,
-    candidate_mods: &HashSet<&str>,
-    ctx: &ContentCtx,
-) -> ContentResult<bool> {
-    let known: HashSet<_> = artifacts::list_cluster_release_identities(&ctx.db, cluster_id)
-        .await?
-        .into_iter()
-        .filter(|id| {
-            ProviderId::REMOTE_PROVIDERS
-                .iter()
-                .any(|provider| *provider as i64 == id.provider)
-        })
-        .map(|id| id.hash)
-        .collect();
+const JAR_INSPECT_CONCURRENCY: usize = 8;
+const MAX_JAR_DEPS_CACHE_ENTRIES: usize = 4096;
 
-    let mut check = LocalDependencyCheck {
-        supplied: HashSet::new(),
-        candidates_identified: true,
-    };
-    for hash in candidate_mods {
-        let metadata = match artifacts::get_artifact_by_hash(&ctx.db, hash).await? {
-            Some(row) => verified_jar_dependencies(&artifact_absolute_path(&row.path)?).await,
-            None => None,
-        };
-        if let Some(metadata) = metadata.filter(|metadata| !metadata.provides.is_empty()) {
-            check
-                .supplied
-                .extend(metadata.provides.into_iter().chain(metadata.bundled));
-        } else {
-            check.candidates_identified = false;
-        }
-    }
-    for link in PackageStore::list_linked_artifacts(cluster_id, ctx).await? {
-        if link.content_type == ContentType::Mod && !known.contains(&link.hash) {
-            let Some(row) = artifacts::get_artifact_by_hash(&ctx.db, &link.hash).await? else {
-                return Ok(true);
-            };
-            let path = artifact_absolute_path(&row.path)?;
-            if verified_jar_dependencies(&path)
-                .await
-                .is_none_or(|metadata| check.could_need(&metadata))
-            {
-                return Ok(true);
-            }
-        }
-    }
-
-    let cluster = PackageStore::get_cluster(cluster_id, ctx).await?;
-    let personal = paths::cluster_mods_dir(&cluster.folder_name)?;
-    let game = paths::cluster_game_dir(&cluster.folder_name, cluster.is_isolated())?;
-    if has_unknown_jar(&personal, &known, &check, None).await? {
-        return Ok(true);
-    }
-    let shared = game.join(ContentType::Mod.folder_name());
-    if shared == personal {
-        return Ok(false);
-    }
-
-    let other_session = manifest::load(&game, manifest::MANIFEST_NAME)
-        .await
-        .filter(|session| session.cluster_id != cluster_id);
-    has_unknown_jar(&shared, &known, &check, other_session.as_ref()).await
+#[derive(Hash, PartialEq, Eq)]
+struct JarDepsCacheKey {
+    path: PathBuf,
+    hash: String,
+    len: u64,
+    mtime_nanos: u128,
 }
 
+fn jar_deps_cache() -> &'static Mutex<HashMap<JarDepsCacheKey, JarDependencies>> {
+    static CACHE: OnceLock<Mutex<HashMap<JarDepsCacheKey, JarDependencies>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+async fn jar_cache_key(path: &Path, hash: &str) -> Option<JarDepsCacheKey> {
+    let meta = polyio::stat(path).await.ok()?;
+    let mtime_nanos = meta
+        .modified()
+        .ok()?
+        .duration_since(UNIX_EPOCH)
+        .ok()?
+        .as_nanos();
+    Some(JarDepsCacheKey {
+        path: path.to_path_buf(),
+        hash: hash.to_owned(),
+        len: meta.len(),
+        mtime_nanos,
+    })
+}
+
+/// Read each jar once while Undo holds the mutation guard. The set of
+/// removable mods can shrink as local and provider requirements are combined.
+pub struct LocalModRequirements {
+    survivors: LocalDependencyCheck,
+    linked: HashMap<String, Option<JarDependencies>>,
+}
+
+impl LocalModRequirements {
+    pub async fn load(cluster_id: i64, ctx: &ContentCtx) -> ContentResult<Self> {
+        let mut check = LocalDependencyCheck::default();
+        let checked: HashSet<_> = artifacts::list_cluster_artifacts_detailed(&ctx.db, cluster_id)
+            .await?
+            .into_iter()
+            .filter(|link| link.content_type == ContentType::Mod as i64)
+            .map(|link| link.hash)
+            .collect();
+        let cluster = PackageStore::get_cluster(cluster_id, ctx).await?;
+        let personal = paths::cluster_mods_dir(&cluster.folder_name)?;
+        let game = paths::cluster_game_dir(&cluster.folder_name, cluster.is_isolated())?;
+        scan_local_jars(&personal, &checked, &mut check, None).await?;
+        let shared = game.join(ContentType::Mod.folder_name());
+        if shared != personal {
+            let other_session = manifest::load(&game, manifest::MANIFEST_NAME)
+                .await
+                .filter(|session| session.cluster_id != cluster_id);
+            scan_local_jars(&shared, &checked, &mut check, other_session.as_ref()).await?;
+        }
+        let results = stream::iter(checked)
+            .map(|hash| async move { (cached_jar_dependencies(&hash, ctx).await, hash) })
+            .buffer_unordered(JAR_INSPECT_CONCURRENCY);
+        futures_util::pin_mut!(results);
+        let mut linked = HashMap::new();
+        while let Some((metadata, hash)) = results.next().await {
+            linked.insert(hash, metadata?);
+        }
+        Ok(Self {
+            survivors: check,
+            linked,
+        })
+    }
+
+    pub fn required(&mut self, candidates: &HashSet<&str>) -> HashSet<String> {
+        for (_, metadata) in self
+            .linked
+            .extract_if(|hash, _| !candidates.contains(hash.as_str()))
+        {
+            self.survivors.record(metadata);
+        }
+        self.linked
+            .iter()
+            .filter(|(_, metadata)| self.survivors.could_need(metadata.as_ref()))
+            .map(|(hash, _)| hash.clone())
+            .collect()
+    }
+}
+
+async fn cached_jar_dependencies(
+    hash: &str,
+    ctx: &ContentCtx,
+) -> ContentResult<Option<JarDependencies>> {
+    let Some(row) = artifacts::get_artifact_by_hash(&ctx.db, hash).await? else {
+        return Ok(None);
+    };
+    let path = artifact_absolute_path(&row.path)?;
+    let cache_key = jar_cache_key(&path, hash).await;
+    if let Some(key) = &cache_key
+        && let Ok(cache) = jar_deps_cache().lock()
+        && let Some(cached) = cache.get(key)
+    {
+        return Ok(Some(cached.clone()));
+    }
+    if !polyio::sha1_file(&path)
+        .await
+        .is_ok_and(|actual| polyio::normalize_hash(&actual) == hash)
+    {
+        return Ok(None);
+    }
+    let deps = verified_jar_dependencies(&path).await;
+    if let (Some(deps), Some(key)) = (&deps, cache_key)
+        && jar_cache_key(&path, hash).await.as_ref() == Some(&key)
+        && let Ok(mut cache) = jar_deps_cache().lock()
+    {
+        if cache.len() >= MAX_JAR_DEPS_CACHE_ENTRIES {
+            cache.clear();
+        }
+        cache.insert(key, deps.clone());
+    }
+    Ok(deps)
+}
+
+/// A jar that only wraps other mods has no ID of its own
+fn has_mod_ids(metadata: &JarDependencies) -> bool {
+    !metadata.provides.is_empty() || !metadata.bundled.is_empty()
+}
+
+#[derive(Default)]
 struct LocalDependencyCheck {
-    supplied: HashSet<String>,
-    candidates_identified: bool,
+    required: HashSet<String>,
+    unknown: bool,
 }
 
 impl LocalDependencyCheck {
-    fn could_need(&self, metadata: &JarDependencies) -> bool {
-        // Nested jars' requirements aren't all represented by the parent metadata.
-        metadata.provides.is_empty()
-            || !metadata.bundled.is_empty()
-            || metadata.requires.iter().any(|id| {
-                self.supplied.contains(id)
-                    || (!self.candidates_identified
-                        && !matches!(
-                            id.as_str(),
-                            "java"
-                                | "minecraft"
-                                | "fabricloader"
-                                | "quilt_loader"
-                                | "forge"
-                                | "neoforge"
-                        ))
-            })
+    fn record(&mut self, metadata: Option<JarDependencies>) {
+        if let Some(metadata) = metadata.filter(has_mod_ids) {
+            // A jar that ships a library can't lose it to the removal of another jar
+            self.required
+                .extend(metadata.requires.into_iter().filter(|id| {
+                    metadata.provides.binary_search(id).is_err()
+                        && metadata.bundled.binary_search(id).is_err()
+                }));
+        } else {
+            self.unknown = true;
+        }
+    }
+
+    fn could_need(&self, candidate: Option<&JarDependencies>) -> bool {
+        if self.unknown {
+            return true;
+        }
+        if let Some(m) = candidate.filter(|m| has_mod_ids(m)) {
+            return m
+                .provides
+                .iter()
+                .chain(&m.bundled)
+                .any(|id| self.required.contains(id));
+        }
+        self.required.iter().any(|id| {
+            !matches!(
+                id.as_str(),
+                "java" | "minecraft" | "fabricloader" | "quilt_loader" | "forge" | "neoforge"
+            )
+        })
     }
 }
 
-async fn has_unknown_jar(
+async fn scan_local_jars(
     root: &Path,
-    known: &HashSet<String>,
-    check: &LocalDependencyCheck,
+    checked: &HashSet<String>,
+    check: &mut LocalDependencyCheck,
     other_session: Option<&manifest::MaterializedManifest>,
-) -> ContentResult<bool> {
+) -> ContentResult<()> {
     let mut directories = vec![root.to_path_buf()];
     while let Some(dir) = directories.pop() {
         if !polyio::try_exists(&dir).await? {
@@ -137,7 +211,7 @@ async fn has_unknown_jar(
             }
 
             let hash = polyio::normalize_hash(&polyio::sha1_file(&path).await?);
-            if known.contains(&hash) {
+            if checked.contains(&hash) {
                 continue;
             }
             let relative = path.strip_prefix(root).ok().map(|path| {
@@ -153,15 +227,10 @@ async fn has_unknown_jar(
             }) {
                 continue;
             }
-            if verified_jar_dependencies(&path)
-                .await
-                .is_none_or(|metadata| check.could_need(&metadata))
-            {
-                return Ok(true);
-            }
+            check.record(verified_jar_dependencies(&path).await);
         }
     }
-    Ok(false)
+    Ok(())
 }
 
 type DeployedPackageHashes = HashMap<PathBuf, String>;
@@ -255,30 +324,31 @@ fn staging_path(original: &Path) -> PathBuf {
 pub async fn recover_staged_undo_files(ctx: &ContentCtx) -> ContentResult<()> {
     let _mutation = crate::packages::exclusive_package_mutation_guard().await;
     let _manifest = manifest::lock().await;
-    // Folders can be shared, so each one knows the names linked by any cluster using it
-    let mut dirs: HashMap<PathBuf, HashSet<String>> = HashMap::new();
+    // Scan even empty folders: the last link may have been removed before the crash.
+    let mut dirs: HashMap<PathBuf, HashSet<(String, String)>> = HashMap::new();
     for cluster in oneclient_db::dao::cluster::list_all(&ctx.db).await? {
-        let linked: Vec<String> = artifacts::list_cluster_artifacts_detailed(&ctx.db, cluster.id)
-            .await?
-            .into_iter()
-            .map(|link| link.cluster_file_name)
-            .collect();
+        let linked = artifacts::list_cluster_artifacts_detailed(&ctx.db, cluster.id).await?;
         let name = &cluster.folder_name;
-        let locations = [
-            paths::cluster_dir(name).ok(),
-            paths::cluster_game_dir(name, cluster.is_isolated()).ok(),
-            paths::cluster_shared_dir(name).ok(),
-        ];
-        for location in locations.into_iter().flatten() {
+        let locations = HashSet::from([
+            paths::cluster_dir(name)?,
+            paths::cluster_game_dir(name, cluster.is_isolated())?,
+        ]);
+        for location in locations {
             for content_type in [
                 ContentType::Mod,
                 ContentType::ResourcePack,
                 ContentType::Shader,
                 ContentType::DataPack,
             ] {
-                dirs.entry(location.join(content_type.folder_name()))
-                    .or_default()
-                    .extend(linked.iter().cloned());
+                let files = dirs
+                    .entry(location.join(content_type.folder_name()))
+                    .or_default();
+                files.extend(
+                    linked
+                        .iter()
+                        .filter(|link| link.content_type == content_type as i64)
+                        .map(|link| (link.cluster_file_name.clone(), link.hash.clone())),
+                );
             }
         }
     }
@@ -288,7 +358,7 @@ pub async fn recover_staged_undo_files(ctx: &ContentCtx) -> ContentResult<()> {
     Ok(())
 }
 
-async fn recover_staged_in(dir: &Path, linked: &HashSet<String>) {
+async fn recover_staged_in(dir: &Path, linked: &HashSet<(String, String)>) {
     let Ok(mut entries) = polyio::read_dir(dir).await else {
         return;
     };
@@ -302,7 +372,17 @@ async fn recover_staged_in(dir: &Path, linked: &HashSet<String>) {
         };
         let staged = entry.path();
         let original = dir.join(name);
-        let result = match (linked.contains(name), polyio::try_exists(&original).await) {
+        // Different instances can use the same file name for different versions.
+        let hash = match polyio::sha1_file(&staged).await {
+            Ok(hash) => polyio::normalize_hash(&hash),
+            Err(err) => {
+                tracing::warn!(path = %staged.display(), %err, "could not verify a staged Undo file");
+                continue;
+            }
+        };
+        let link = name.strip_suffix(".disabled").unwrap_or(name);
+        let survives = linked.contains(&(link.to_owned(), hash));
+        let result = match (survives, polyio::try_exists(&original).await) {
             (true, Ok(false)) => polyio::rename(&staged, &original).await,
             // Rollback keeps these on purpose when the original path was taken
             (true, _) | (_, Err(_)) => continue,
@@ -374,8 +454,18 @@ impl StagedUndoFiles {
             if !seen_locations.insert(location.clone()) {
                 continue;
             }
-            let original = location.join(&relative);
             let owner = manifest::load(&location, manifest_name).await;
+            let mut relative = relative.clone();
+            let mut original = location.join(&relative);
+            // A launch leaves a mod that is turned off in the folder under this name
+            let parked = format!("{relative}.disabled");
+            if content_type == ContentType::Mod
+                && recorded_link(owner.as_ref(), &parked, &link.hash) == Some(cluster.id)
+                && !polyio::try_exists(&original).await?
+            {
+                original = location.join(&parked);
+                relative = parked;
+            }
             let another_session = owner.as_ref().filter(|value| {
                 !globally_shared
                     && manifest_name == manifest::MANIFEST_NAME
@@ -410,18 +500,27 @@ impl StagedUndoFiles {
                     continue;
                 }
             }
+            let owned = recorded_link(owner.as_ref(), &relative, &link.hash)
+                .is_some_and(|id| id == cluster.id || (location == root && globally_shared));
             let file = polyio::stat(&original).await?;
             if !file.is_file()
                 || polyio::normalize_hash(&polyio::sha1_file(&original).await?) != link.hash
             {
+                // The next launch clears every recorded file nothing links to, whatever it holds
+                if owned {
+                    return Err(ContentError::InvalidData {
+                        reason: format!(
+                            "{} was replaced in the game folder since it was installed",
+                            link.cluster_file_name
+                        ),
+                    });
+                }
                 continue;
             }
             if recorded_link(another_session, &relative, &link.hash).is_some() {
                 continue;
             }
 
-            let owned = recorded_link(owner.as_ref(), &relative, &link.hash)
-                .is_some_and(|id| id == cluster.id || (location == root && globally_shared));
             if active || !owned {
                 return Err(ContentError::InvalidData {
                     reason: format!(
@@ -437,7 +536,7 @@ impl StagedUndoFiles {
                 MaterializedFile {
                     root: location,
                     manifest: manifest_name,
-                    relative: relative.clone(),
+                    relative,
                 },
             )
             .await?;
@@ -453,6 +552,18 @@ impl StagedUndoFiles {
         location: MaterializedFile,
     ) -> ContentResult<()> {
         let staged = staging_path(&original);
+        // A previous rollback can leave a backup here when the original
+        // path was taken. A plain rename would silently replace that backup.
+        match polyio::symlink_metadata(&staged).await {
+            Ok(_) => {
+                return Err(ContentError::InvalidData {
+                    reason: format!("An Undo backup already exists for {}", location.relative),
+                });
+            }
+            Err(polyio::IOError::PathIOError { source, .. })
+                if source.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => return Err(err.into()),
+        }
         polyio::rename(&original, &staged).await?;
         self.files.push(StagedFile {
             original,
@@ -483,16 +594,30 @@ impl StagedUndoFiles {
     /// The original package paths are already gone. This only clears stale
     /// manifest records and disposable copies, neither of which can reimport.
     pub(crate) async fn commit(self) {
+        let mut by_manifest: HashMap<(PathBuf, &'static str), Vec<(String, String)>> =
+            HashMap::new();
+        let mut staged_paths = Vec::with_capacity(self.files.len());
         for file in self.files {
-            let location = file.location;
-            if let Some(mut current) = manifest::load(&location.root, location.manifest).await {
-                current
-                    .entries
-                    .retain(|entry| entry.path != location.relative || entry.hash != file.hash);
-                manifest::save(&location.root, location.manifest, &current).await;
+            staged_paths.push(file.staged);
+            by_manifest
+                .entry((file.location.root, file.location.manifest))
+                .or_default()
+                .push((file.location.relative, file.hash));
+        }
+
+        for ((root, manifest_name), removed) in by_manifest {
+            if let Some(mut current) = manifest::load(&root, manifest_name).await {
+                let removed_set: HashSet<(String, String)> = removed.into_iter().collect();
+                current.entries.retain(|entry| {
+                    !removed_set.contains(&(entry.path.clone(), entry.hash.clone()))
+                });
+                manifest::save(&root, manifest_name, &current).await;
             }
-            if let Err(err) = polyio::remove_file(&file.staged).await {
-                tracing::warn!(path = %file.staged.display(), %err, "could not clean up a staged Undo file");
+        }
+
+        for staged in staged_paths {
+            if let Err(err) = polyio::remove_file(&staged).await {
+                tracing::warn!(path = %staged.display(), %err, "could not clean up a staged Undo file");
             }
         }
     }
@@ -510,38 +635,32 @@ mod tests {
         let jar = version.join("local.jar");
         polyio::write(&jar, b"local").await.unwrap();
 
-        let check = LocalDependencyCheck {
-            supplied: HashSet::from(["sodium".into()]),
-            candidates_identified: true,
-        };
-        assert!(
-            has_unknown_jar(dir.path(), &HashSet::new(), &check, None)
-                .await
-                .unwrap()
-        );
+        let mut check = LocalDependencyCheck::default();
         let hash = polyio::normalize_hash(&polyio::sha1_file(&jar).await.unwrap());
-        assert!(
-            !has_unknown_jar(dir.path(), &HashSet::from([hash]), &check, None)
-                .await
-                .unwrap()
-        );
+        scan_local_jars(dir.path(), &HashSet::from([hash]), &mut check, None)
+            .await
+            .unwrap();
+        assert!(!check.unknown);
+        scan_local_jars(dir.path(), &HashSet::new(), &mut check, None)
+            .await
+            .unwrap();
+        assert!(check.unknown);
     }
 
     #[test]
     fn local_manifests_allow_undo_of_an_unrelated_known_mod() {
-        let check = LocalDependencyCheck {
-            supplied: HashSet::from(["sodium".into()]),
-            candidates_identified: true,
-        };
-        let mut mod_info = JarDependencies {
-            provides: vec!["local".into()],
-            requires: vec!["fabric-api".into()],
+        let mut check = LocalDependencyCheck::default();
+        let candidate = JarDependencies {
+            provides: vec!["sodium".into()],
             ..Default::default()
         };
-        assert!(!check.could_need(&mod_info));
-        mod_info.requires.push("sodium".into());
-        assert!(check.could_need(&mod_info));
-        assert!(check.could_need(&JarDependencies::default()));
+        check.required.insert("fabric-api".into());
+        assert!(!check.could_need(Some(&candidate)));
+        assert!(check.could_need(None));
+        check.required.insert("sodium".into());
+        assert!(check.could_need(Some(&candidate)));
+        check.record(None);
+        assert!(check.could_need(Some(&JarDependencies::default())));
     }
 
     #[tokio::test]
@@ -638,16 +757,23 @@ mod tests {
         let kept = dir.path().join("kept.jar");
         let undone = dir.path().join("undone.jar");
         let taken = dir.path().join("taken.jar");
-        for path in [&kept, &undone, &taken] {
+        let parked = dir.path().join("kept.jar.disabled");
+        for path in [&kept, &undone, &taken, &parked] {
             polyio::write(staging_path(path), b"package").await.unwrap();
         }
         polyio::write(&taken, b"other").await.unwrap();
 
-        let linked = HashSet::from(["kept.jar".into(), "taken.jar".into()]);
+        let hash = polyio::normalize_hash(&polyio::sha1_file(staging_path(&kept)).await.unwrap());
+        let linked = HashSet::from([
+            ("kept.jar".into(), hash.clone()),
+            ("taken.jar".into(), hash),
+            ("undone.jar".into(), "another-version".into()),
+        ]);
         recover_staged_in(dir.path(), &linked).await;
 
         assert!(polyio::try_exists(staging_path(&taken)).await.unwrap());
         assert!(polyio::try_exists(&kept).await.unwrap());
+        assert!(polyio::try_exists(&parked).await.unwrap());
         assert!(!polyio::try_exists(&undone).await.unwrap());
         assert!(!polyio::try_exists(staging_path(&kept)).await.unwrap());
         assert!(!polyio::try_exists(staging_path(&undone)).await.unwrap());

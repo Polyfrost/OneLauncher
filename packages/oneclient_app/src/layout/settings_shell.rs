@@ -1,7 +1,6 @@
 use std::borrow::Cow;
-use std::cell::RefCell;
+use std::sync::OnceLock;
 
-use freya::animation::*;
 use freya::prelude::*;
 use freya::router::*;
 use freya::text_edit::Clipboard;
@@ -11,41 +10,69 @@ use sysinfo::MemoryRefreshKind;
 use sysinfo::RefreshKind;
 use sysinfo::System;
 
-use crate::components::{
-    Icon, IconType, ScrollArea, ScrollAreaCtx, TextInput, TooltipPlacement, use_tooltip_anchor,
-};
+use crate::components::{Button, Icon, IconType, ScrollArea, TextInput, TooltipPlacement};
 use crate::hooks::{latest_changelog_version, use_changelog, use_settings_snapshot};
 use crate::i18n::{t, tf};
 use crate::routes::Route;
-use crate::theme::{colors, rounded, text_size};
+use crate::theme::{colors, glass, rounded, text_size};
+use crate::ui::divider;
+
+use super::workspace_dialog::{
+    CONTENT_TOP, PAGE_BACK_HEIGHT, WorkspaceLayout, WorkspaceProgress, close_button,
+    popup_chrome_opacity,
+};
+use super::workspace_rail;
 use crate::use_dispatch;
 
-const SIDEBAR_WIDTH_PX: f32 = 225.;
-const ITEM_HEIGHT_PX: f32 = 33.;
-const SEARCH_WIDTH_PX: f32 = 256.;
-const SEARCH_MIN_WIDTH_PX: f32 = 120.;
 const SEARCH_RESULTS_MAX: usize = 12;
+const FULL_PAGE_SCROLL_INSET: f32 = 8.;
+const PAGE_TOP: f32 = 8.;
+const TITLE_GAP: f32 = 18.;
 
-thread_local! {
-    static SETTINGS_SCROLL_CTX: RefCell<Option<ScrollAreaCtx>> = const { RefCell::new(None) };
-    static SETTINGS_SCROLL_CONTROLLER: RefCell<Option<ScrollController>> = const { RefCell::new(None) };
-    static PENDING_SETTING_FOCUS: RefCell<Option<&'static str>> = const { RefCell::new(None) };
+// Both presentations share the same rail and rows. Every dimension follows the
+// presentation amount, so nothing in the shell changes mode partway through.
+fn settings_layout(width: f32, height: f32, amount: f32) -> WorkspaceLayout {
+    let popup = WorkspaceLayout::for_size(width, height, false);
+    let page = WorkspaceLayout::for_size(width, height, true);
+    let mix = |a: f32, b: f32| a + (b - a) * amount;
+    WorkspaceLayout {
+        fullscreen: amount >= 0.5,
+        presentation: amount,
+        width: mix(popup.width, page.width),
+        height: mix(popup.height, page.height),
+        top: mix(popup.top, page.top),
+        left: mix(popup.left, page.left),
+        padding: mix(popup.padding, page.padding),
+        rail_width: mix(popup.rail_width, page.rail_width),
+        row_height: mix(popup.row_height, page.row_height),
+        row_gap: mix(popup.row_gap, page.row_gap),
+        // The popup divider takes the last pixel above the rail.
+        header_height: mix(
+            popup.header_height,
+            PAGE_BACK_HEIGHT + 2. * PAGE_TOP + SEARCH_HEIGHT - 1.,
+        ),
+    }
 }
 
-pub(crate) fn set_pending_setting_focus(id: &'static str) {
-    PENDING_SETTING_FOCUS.with(|cell| *cell.borrow_mut() = Some(id));
-
-    spawn(async move {
-        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
-        PENDING_SETTING_FOCUS.with(|cell| {
-            if *cell.borrow() == Some(id) {
-                *cell.borrow_mut() = None;
-            }
-        });
-    });
+/// The settings pane's content width in each presentation. Content that lays
+/// out the same way in both stays still while the window morphs between them.
+#[derive(Clone, Copy)]
+pub(crate) struct SettingsPaneWidths {
+    pub popup: f32,
+    pub page: f32,
 }
 
-#[derive(Clone)]
+pub(crate) fn settings_content_widths() -> SettingsPaneWidths {
+    let size = *Platform::get().current_window().root_size.read();
+    let pane = |full| WorkspaceLayout::for_size(size.width, size.height, full).pane_width();
+    SettingsPaneWidths {
+        popup: pane(false),
+        // pane_width already subtracts both outer gutters.
+        page: pane(true) - FULL_PAGE_SCROLL_INSET - crate::components::SCROLLBAR_GUTTER,
+    }
+}
+
+#[derive(Clone, PartialEq)]
 pub(crate) struct SearchItem {
     pub id: &'static str,
     pub icon: IconType,
@@ -110,23 +137,23 @@ impl SettingsTab {
             Self::Appearance => IconType::Brush01,
             Self::Apis => IconType::Key01,
             Self::Language => IconType::Globe01,
-            Self::DeveloperOptions => IconType::CodeSnippet02,
+            Self::DeveloperOptions => IconType::Terminal,
             Self::Changelog => IconType::RefreshCcw02,
         }
     }
 
-    fn route(self) -> Option<Route> {
+    fn route(self) -> Route {
         match self {
-            Self::MinecraftSettings => Some(Route::SettingsMinecraft {}),
-            Self::Accounts => Some(Route::SettingsAccounts {}),
-            Self::LauncherSettings => Some(Route::SettingsLauncher {}),
-            Self::Java => Some(Route::SettingsJava {}),
-            Self::Storage => Some(Route::SettingsStorage {}),
-            Self::Appearance => Some(Route::SettingsAppearance {}),
-            Self::Apis => Some(Route::SettingsApis {}),
-            Self::Language => Some(Route::SettingsLanguage {}),
-            Self::DeveloperOptions => Some(Route::SettingsDeveloper {}),
-            Self::Changelog => Some(Route::SettingsChangelog {}),
+            Self::MinecraftSettings => Route::SettingsMinecraft {},
+            Self::Accounts => Route::SettingsAccounts {},
+            Self::LauncherSettings => Route::SettingsLauncher {},
+            Self::Java => Route::SettingsJava {},
+            Self::Storage => Route::SettingsStorage {},
+            Self::Appearance => Route::SettingsAppearance {},
+            Self::Apis => Route::SettingsApis {},
+            Self::Language => Route::SettingsLanguage {},
+            Self::DeveloperOptions => Route::SettingsDeveloper {},
+            Self::Changelog => Route::SettingsChangelog {},
         }
     }
 }
@@ -163,8 +190,9 @@ fn groups() -> [SettingsGroup; 3] {
 #[derive(PartialEq)]
 pub struct SettingsShell;
 
-fn route_tab(route: &Route) -> SettingsTab {
-    match route {
+pub(super) fn route_tab(route: &Route) -> Option<SettingsTab> {
+    Some(match route {
+        Route::SettingsAppearance {} | Route::SettingsThemeEditor { .. } => SettingsTab::Appearance,
         Route::SettingsMinecraft {} => SettingsTab::MinecraftSettings,
         Route::SettingsAccounts {} => SettingsTab::Accounts,
         Route::SettingsLauncher {} => SettingsTab::LauncherSettings,
@@ -174,128 +202,199 @@ fn route_tab(route: &Route) -> SettingsTab {
         Route::SettingsLanguage {} => SettingsTab::Language,
         Route::SettingsDeveloper {} => SettingsTab::DeveloperOptions,
         Route::SettingsChangelog {} => SettingsTab::Changelog,
-        _ => SettingsTab::Appearance,
-    }
+        _ => return None,
+    })
 }
 
 impl Component for SettingsShell {
     fn render(&self) -> impl IntoElement {
         let route = use_route::<Route>();
-        let active = route_tab(&route);
+        let active = route_tab(&route).unwrap_or(SettingsTab::Appearance);
+        let amount = *consume_context::<WorkspaceProgress>().0.read();
+        let window = *Platform::get().current_window().root_size.read();
+        let layout = settings_layout(window.width, window.height, amount);
+        let header_alpha = popup_chrome_opacity(amount);
+        let rail_top = layout.header_height + 1. - PAGE_BACK_HEIGHT * amount;
+        let page_inset = FULL_PAGE_SCROLL_INSET + crate::components::SCROLLBAR_GUTTER;
+        // Reserve the gutter continuously, including the first layout pass
+        // before the scroll area has measured its content.
+        let scrollbar_inset = layout.padding * amount;
+        let right = layout.padding + page_inset * amount - scrollbar_inset;
+        // The rail already leaves PAGE_TOP below Search. Complete the title gap over the pane.
+        let pane_inset = (TITLE_GAP - PAGE_TOP) * amount;
 
         let changelog_unread = has_unread_changelog();
 
-        let search = use_state(String::new);
-        let header_width = use_state(|| 0f32);
+        let mut search = use_state(String::new);
         let query = SearchQuery::new(&search.read());
+        let searching = !query.is_empty();
+        if searching {
+            crate::view::app::settings::clear_pending_setting_focus();
+        }
         let scroll = use_scroll_controller(ScrollConfig::default);
-        SETTINGS_SCROLL_CONTROLLER.with(|cell| *cell.borrow_mut() = Some(scroll));
+        crate::view::app::settings::provide_settings_scroll(scroll);
 
-        let anim = use_animation(|conf| {
-            conf.on_creation(OnCreation::Run);
-            AnimNum::new(0., 1.)
-                .time(340)
-                .ease(Ease::Out)
-                .function(Function::Cubic)
-        });
         let mut last_route = use_state(|| route.clone());
         if *last_route.peek() != route {
             last_route.set(route.clone());
-            anim.run(AnimDirection::Forward);
+            search.set_if_modified(String::new());
         }
-        let p = anim.get().value();
-
-        let children: Vec<Element> = if query.is_empty() {
-            const SHIFT_PX: f32 = 46.;
-            vec![
-                rect()
-                    .width(Size::fill())
-                    .offset_x(-(1.0 - p) * SHIFT_PX)
-                    .opacity(p)
-                    .child(Outlet::<Route>::new())
-                    .into_element(),
-            ]
+        let children: Vec<Element> = if !searching {
+            vec![Outlet::<Route>::new().into_element()]
         } else {
             search_results(&query, search)
         };
 
+        let title = if searching {
+            t("oneclient.layout.settings.search.results")
+        } else if matches!(route, Route::SettingsThemeEditor { .. }) {
+            t("oneclient.routes.settings_theme_editor")
+        } else {
+            active.label()
+        };
+        let pane_left = workspace_rail::pane_slide_space(layout);
+        let rail = sidebar(
+            &route,
+            active,
+            changelog_unread,
+            WorkspaceLayout {
+                padding: workspace_rail::rail_gap(layout),
+                ..layout
+            },
+            search,
+        )
+        .into_element();
+        let mut pane = ScrollArea::new();
+        if !colors::active_theme().liquid_glass && amount < 1. {
+            pane = pane
+                .bottom_fade(colors::with_alpha(
+                    super::workspace_dialog::solid_surface(amount),
+                    (255. * (1. - amount)) as u8,
+                ))
+                .bottom_fade_height(crate::view::app::settings::SCROLL_FADE_HEIGHT);
+        }
+        if amount > 0. && amount < 1. {
+            let popup = WorkspaceLayout::for_size(window.width, window.height, false);
+            let page = WorkspaceLayout::for_size(window.width, window.height, true);
+            pane = pane.viewport_transition(
+                popup.height - popup.header_height - 1. - CONTENT_TOP - popup.padding,
+                page.height - PAGE_TOP - SEARCH_HEIGHT - TITLE_GAP - page.padding - 8.,
+                amount,
+            );
+        }
+        let pane = pane
+            .spacing(6.)
+            .reset_key(u64::from(searching))
+            .scroll_controller(scroll)
+            .on_ctx(crate::view::app::settings::provide_settings_scroll_ctx)
+            .children(children);
+
+        let popup = 1. - amount;
+        let title_left = layout.padding + layout.rail_width + layout.pane_gap();
+        let title_right = layout.padding + 44. * popup;
+        let popup_height =
+            WorkspaceLayout::for_size(window.width, window.height, false).header_height;
+        let title_top = (popup_height - SEARCH_HEIGHT) * 0.5 * popup + PAGE_TOP * amount;
+        let header = rect()
+            .position(Position::new_absolute().top(title_top))
+            .width(Size::fill())
+            .height(Size::px(SEARCH_HEIGHT))
+            .child(
+                rect()
+                    .position(Position::new_absolute().left(title_left))
+                    .width(Size::px((layout.width - title_left - title_right).max(0.)))
+                    .height(Size::fill())
+                    .main_align(Alignment::Center)
+                    .child(
+                        label()
+                            .text(title)
+                            .font_size(text_size(18. + 12. * amount))
+                            .font_weight(FontWeight::SEMI_BOLD)
+                            .max_lines(1)
+                            .text_overflow(TextOverflow::Ellipsis)
+                            .width(Size::fill())
+                            .color(colors::fg_primary()),
+                    ),
+            )
+            .child(
+                rect()
+                    .position(Position::new_absolute().left(layout.padding))
+                    .width(Size::px(layout.rail_width))
+                    .child(search_box(search)),
+            )
+            .maybe_child((header_alpha > 0.).then(|| {
+                rect()
+                    .position(Position::new_absolute().right(layout.padding).top(1.))
+                    .opacity(header_alpha)
+                    .child(close_button())
+            }));
+        // Keep both scroll controllers and their measured viewports mounted.
+        // Only the insets move, so there is no midpoint reset or scroll replay.
         rect()
-            .horizontal()
             .width(Size::fill())
             .height(Size::fill())
             .overflow(Overflow::Clip)
-            .padding(Gaps::new(0., 40., 40., 32.))
-            .spacing(40.)
-            .child(sidebar(active, changelog_unread))
+            .child(header)
+            .child(
+                divider()
+                    .position(Position::new_absolute().top(rail_top - 1.))
+                    .opacity(header_alpha),
+            )
             .child(
                 rect()
-                    .vertical()
-                    .width(Size::flex(1.0))
+                    .horizontal()
+                    .content(Content::Flex)
+                    .width(Size::fill())
                     .height(Size::fill())
-                    .overflow(Overflow::Clip)
-                    .spacing(24.)
-                    .child(content_header(
-                        active.label().to_string(),
-                        search,
-                        header_width,
-                    ))
+                    .padding(Gaps::new(rail_top, 0., layout.padding, layout.padding))
+                    .child(rail)
                     .child(
-                        ScrollArea::new()
-                            .width(Size::fill())
-                            .height(Size::flex(1.0))
-                            .show_scrollbar(true)
-                            .scrollbar_gutter(true)
-                            .spacing(4.)
-                            .scroll_controller(scroll)
-                            .on_ctx(|ctx| {
-                                SETTINGS_SCROLL_CTX.with(|cell| *cell.borrow_mut() = Some(ctx));
-                            })
-                            .children(children),
+                        rect()
+                            .width(Size::flex(1.))
+                            .height(Size::fill())
+                            .padding(Gaps::new(pane_inset, scrollbar_inset, 0., 0.))
+                            .overflow(Overflow::Clip)
+                            .child(SettingsTabPane {
+                                route,
+                                searching,
+                                left: pane_left,
+                                pane: pane
+                                    .height(Size::fill())
+                                    .padding(Gaps::new(CONTENT_TOP * popup, right, 8. * amount, 0.))
+                                    .into_element(),
+                            }),
                     ),
             )
     }
 }
 
-fn content_header(title: String, search: State<String>, mut width: State<f32>) -> impl IntoElement {
-    let search_width = search_width_for(*width.read());
-
-    rect()
-        .horizontal()
-        .width(Size::fill())
-        .content(Content::Flex)
-        .cross_align(Alignment::Center)
-        .spacing(12.)
-        .on_sized(move |event: Event<SizedEventData>| {
-            let next = event.data().area.width();
-            if (*width.peek() - next).abs() > 0.5 {
-                width.set(next);
-            }
-        })
-        .child(
-            label()
-                .text(title)
-                .font_size(text_size(30.))
-                .font_weight(FontWeight::SEMI_BOLD)
-                .max_lines(1)
-                .width(Size::flex(1.0))
-                .color(colors::fg_primary()),
-        )
-        .child(search_box(search, search_width))
+#[derive(PartialEq)]
+struct SettingsTabPane {
+    route: Route,
+    searching: bool,
+    left: f32,
+    pane: Element,
 }
 
-fn search_width_for(header_width: f32) -> f32 {
-    if header_width <= 0. {
-        return SEARCH_WIDTH_PX;
+impl Component for SettingsTabPane {
+    fn render(&self) -> impl IntoElement {
+        let motion = crate::motion::use_sidebar_transition(&self.route, 340, |_| {
+            if self.searching { 0. } else { -46. }
+        });
+        crate::ui::sidebar_motion_layer(motion, self.left, 0., self.pane.clone())
     }
-    (header_width * 0.45).clamp(SEARCH_MIN_WIDTH_PX, SEARCH_WIDTH_PX)
 }
 
-fn search_box(search: State<String>, width: f32) -> impl IntoElement {
+/// The same height and text size as the inputs on the settings rows
+const SEARCH_HEIGHT: f32 = 34.;
+
+fn search_box(search: State<String>) -> impl IntoElement {
     TextInput::new(search)
         .search()
-        .placeholder(t("oneclient.layout.settings.search.placeholder"))
-        .width(Size::px(width))
         .clearable()
+        .placeholder(t("oneclient.layout.settings.search.placeholder"))
+        .width(Size::fill())
+        .height(Size::px(SEARCH_HEIGHT))
         .leading(
             Icon::new(IconType::SearchMd)
                 .size(16.)
@@ -312,10 +411,19 @@ fn settings_score(item: &SearchItem, query: &SearchQuery) -> Option<(u8, MatchSc
     if let Some(score) = query.best_score(item.keywords.iter().copied()) {
         return Some((1, score));
     }
+    // A loose subsequence across a whole sentence can match "theme" in "the game".
+    let description = item.description.to_lowercase();
+    if !query
+        .as_str()
+        .split_whitespace()
+        .all(|term| description.contains(term))
+    {
+        return None;
+    }
     query.score(item.description).map(|score| (0, score))
 }
 
-fn search_results(query: &SearchQuery, mut search: State<String>) -> Vec<Element> {
+fn search_results(query: &SearchQuery, search: State<String>) -> Vec<Element> {
     let mut scored: Vec<(u8, MatchScore, SearchItem)> = search_index()
         .iter()
         .filter_map(|item| settings_score(item, query).map(|(f, s)| (f, s, item.clone())))
@@ -338,7 +446,7 @@ fn search_results(query: &SearchQuery, mut search: State<String>) -> Vec<Element
                 .width(Size::fill())
                 .padding(Gaps::new_symmetric(10., 14.))
                 .corner_radius(rounded(12.))
-                .background(colors::page_elevated())
+                .background(colors::card())
                 .child(
                     label()
                         .text(t("oneclient.layout.settings.search.empty"))
@@ -349,71 +457,97 @@ fn search_results(query: &SearchQuery, mut search: State<String>) -> Vec<Element
         ];
     }
 
-    let mut out: Vec<Element> = Vec::with_capacity(matches.len() + 1);
-    out.push(
-        rect()
-            .padding(Gaps::new(16., 0., 8., 2.))
-            .child(
-                label()
-                    .text(t("oneclient.layout.settings.search.results"))
-                    .font_size(text_size(11.))
-                    .font_weight(FontWeight::MEDIUM)
-                    .color(colors::fg_secondary()),
-            )
-            .into_element(),
-    );
+    matches
+        .into_iter()
+        .map(|item| SearchResult { item, search }.into_element())
+        .collect()
+}
 
-    for item in matches {
-        let route = item.route;
-        let id = item.id;
+#[derive(PartialEq)]
+struct SearchResult {
+    item: SearchItem,
+    search: State<String>,
+}
+
+impl Component for SearchResult {
+    fn render(&self) -> impl IntoElement {
+        let item = &self.item;
+        let id = use_a11y();
+        let keyboard = use_focus(id)() == Focus::Keyboard;
+        let mut hovered = use_state(|| false);
+        let mut search = self.search;
+        let route = item.route.clone();
+        let setting_id = item.id;
         let title = item.title;
         let desc = item.description;
-        out.push(
-            rect()
-                .horizontal()
-                .width(Size::fill())
-                .content(Content::Flex)
-                .cross_align(Alignment::Center)
-                .spacing(12.)
-                .padding(Gaps::new_symmetric(12., 16.))
-                .corner_radius(rounded(12.))
-                .background(colors::page_elevated())
-                .cursor(CursorIcon::Pointer)
-                .on_press(move |_| {
-                    set_pending_setting_focus(id);
-                    search.set(String::new());
-                    let _ = RouterContext::get().replace(route.clone());
-                })
-                .child(Icon::new(item.icon))
-                .child(
-                    rect()
-                        .vertical()
-                        .width(Size::flex(1.0))
-                        .spacing(2.)
-                        .child(
-                            label()
-                                .text(title)
-                                .font_size(text_size(14.))
-                                .font_weight(FontWeight::MEDIUM)
-                                .color(colors::fg_primary()),
-                        )
-                        .child(
-                            label()
-                                .text(desc)
-                                .font_size(text_size(11.))
-                                .max_lines(2)
-                                .color(colors::fg_secondary()),
-                        ),
-                )
-                .child(
-                    Icon::new(IconType::ChevronRight)
-                        .size(18.)
-                        .color(colors::fg_secondary()),
-                )
-                .into_element(),
-        );
+        rect()
+            .horizontal()
+            .width(Size::fill())
+            .content(Content::Flex)
+            .cross_align(Alignment::Center)
+            .spacing(12.)
+            .min_height(Size::px(64.))
+            .padding(Gaps::new_symmetric(14., 16.))
+            .corner_radius(rounded(12.))
+            .background(colors::card())
+            .a11y_id(id)
+            .a11y_role(AccessibilityRole::Button)
+            .a11y_focusable(true)
+            .a11y_alt(title)
+            .on_pointer_enter(move |_| hovered.set_if_modified(true))
+            .on_pointer_leave(move |_| hovered.set_if_modified(false))
+            .maybe(keyboard || hovered(), |row| {
+                row.border(crate::ui::border_all_color(
+                    1.,
+                    if keyboard {
+                        colors::fg_primary()
+                    } else {
+                        colors::component_border_hover()
+                    },
+                ))
+            })
+            .cursor(CursorIcon::Pointer)
+            .on_press(move |_| {
+                crate::view::app::settings::set_pending_setting_focus(
+                    setting_id,
+                    title,
+                    desc,
+                    route.clone(),
+                );
+                search.set(String::new());
+                let _ = RouterContext::get().replace(route.clone());
+            })
+            .child(Icon::new(item.icon))
+            .child(
+                rect()
+                    .vertical()
+                    .width(Size::flex(1.0))
+                    .spacing(2.)
+                    .child(
+                        label()
+                            .text(title)
+                            .font_size(text_size(14.))
+                            .font_weight(FontWeight::MEDIUM)
+                            .color(colors::fg_primary()),
+                    )
+                    .child(
+                        label()
+                            .text(desc)
+                            .font_size(text_size(11.))
+                            .max_lines(2)
+                            .color(colors::fg_secondary()),
+                    ),
+            )
+            .child(
+                Icon::new(IconType::ChevronRight)
+                    .size(18.)
+                    .color(colors::fg_secondary()),
+            )
     }
-    out
+
+    fn render_key(&self) -> DiffKey {
+        DiffKey::from(&self.item.id)
+    }
 }
 
 /// False while the changelog is loading or failed rather than guessing
@@ -427,57 +561,165 @@ fn has_unread_changelog() -> bool {
     }
 }
 
-fn sidebar(active: SettingsTab, changelog_unread: bool) -> impl IntoElement {
-    rect()
-        .vertical()
-        .width(Size::px(SIDEBAR_WIDTH_PX))
-        .min_width(Size::px(SIDEBAR_WIDTH_PX))
-        .height(Size::fill())
-        .overflow(Overflow::Clip)
-        .padding(Gaps::new(16., 0., 0., 0.))
-        .content(Content::Flex)
-        .child(
-            ScrollArea::new()
-                .width(Size::fill())
-                .height(Size::flex(1.0))
-                .spacing(16.)
-                .children(groups().into_iter().map(|group| {
-                    rect()
-                        .vertical()
-                        .width(Size::fill())
-                        .spacing(6.)
-                        .child(
-                            rect().padding(Gaps::new(0., 0., 2., 6.)).child(
-                                label()
-                                    .text(group.label)
-                                    .font_size(text_size(11.))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .color(colors::fg_secondary()),
-                            ),
-                        )
-                        .children(group.tabs.iter().map(|tab| {
-                            SidebarItem {
-                                tab: *tab,
-                                active: *tab == active,
-                                has_dot: matches!(tab, SettingsTab::Changelog) && changelog_unread,
-                            }
-                            .into_element()
-                        }))
-                        .into_element()
-                })),
+/// The height a presentation leaves for the rail's rows, before its fixed parts take their share
+fn rail_room(amount: f32, (width, height): (f32, f32)) -> f32 {
+    let layout = settings_layout(width, height, amount);
+    layout.height - layout.header_height + PAGE_BACK_HEIGHT * amount
+        - layout.padding
+        - layout.row_height
+}
+
+/// `viewport_height` hides a heading until its first row fits, which would pop a whole section in
+/// partway through a presentation change. Blend the two resting heights instead.
+fn rail_viewport(fixed: f32, sections: &[usize], amount: f32, window: (f32, f32)) -> f32 {
+    let resting = |end| {
+        let layout = settings_layout(window.0, window.1, end);
+        workspace_rail::viewport_height(
+            rail_room(end, window) - fixed,
+            sections,
+            layout.row_height,
+            layout.row_gap,
         )
-        .child(SidebarInfo::new())
+    };
+    resting(0.) * (1. - amount) + resting(1.) * amount
+}
+
+fn sidebar(
+    route: &Route,
+    active: SettingsTab,
+    changelog_unread: bool,
+    layout: WorkspaceLayout,
+    search: State<String>,
+) -> impl IntoElement {
+    let groups = groups();
+    let tabs: Vec<_> = groups
+        .iter()
+        .flat_map(|group| group.tabs.iter().copied())
+        .collect();
+    let track = glass::use_vertical_pill_track(tabs.len());
+    let lens = colors::active_theme().liquid_glass.then_some(track);
+    // Search results come from every tab, so none of them is the open one
+    let searching = !SearchQuery::new(&search.read()).is_empty();
+    let selected = tabs
+        .iter()
+        .position(|tab| *tab == active)
+        .filter(|_| !searching);
+    // What the divider and insets around the rows take. It is the same in both presentations, so
+    // unlike the measured height it is never a frame behind the motion.
+    let mut fixed = use_state(|| None::<f32>);
+    let sections: Vec<_> = groups.iter().map(|group| group.tabs.len()).collect();
+    let window = *Platform::get().current_window().root_size.read();
+    let window = (window.width, window.height);
+    let amount = layout.presentation;
+    let shown = (*fixed.read()).map(|fixed| rail_viewport(fixed, &sections, amount, window));
+    let viewport = shown.map_or_else(Size::fill, Size::px);
+
+    // Scroll the rail to the active row, which can start under the fade or below it
+    let rail_scroll = workspace_rail::use_rail_scroll();
+    let active_row = groups.iter().enumerate().find_map(|(group, entry)| {
+        let index = entry.tabs.iter().position(|tab| *tab == active)?;
+        let top = workspace_rail::headed_row_top(
+            &sections,
+            group,
+            index,
+            layout.row_height,
+            layout.row_gap,
+        );
+        // The section starts at its heading, one heading above its first row
+        let first =
+            workspace_rail::headed_row_top(&sections, group, 0, layout.row_height, layout.row_gap);
+        Some((first - workspace_rail::heading_height(), top))
+    });
+    workspace_rail::use_reveal_active(
+        &rail_scroll,
+        route,
+        active_row.map(|(section, top)| (section, top, layout.row_height)),
+        shown.unwrap_or(0.),
+    );
+
+    let nav = rect()
+        .vertical()
+        .width(Size::fill())
+        .maybe_child(lens.map(|track| track.indicator(selected)))
+        .children(groups.into_iter().scan(0, move |index, group| {
+            let rows = group.tabs.iter().map(|tab| {
+                let route = tab.route();
+                let tab_row = workspace_rail::Tab {
+                    label: tab.label(),
+                    icon: tab.icon(),
+                    route,
+                    active: !searching && *tab == active,
+                    has_dot: *tab == SettingsTab::Changelog && changelog_unread,
+                    height: layout.row_height,
+                    lens: lens.map(|track| (track, *index)),
+                    search: Some(search),
+                };
+                *index += 1;
+                tab_row.into_element()
+            });
+            Some(
+                rect()
+                    .vertical()
+                    .width(Size::fill())
+                    .child(workspace_rail::heading(group.label))
+                    .child(
+                        rect()
+                            .vertical()
+                            .width(Size::fill())
+                            .spacing(layout.row_gap)
+                            .children(rows),
+                    )
+                    .into_element(),
+            )
+        }));
+
+    workspace_rail::column(layout)
+        // The footer's ghost button carries its own inset, so the rail ends half a gutter lower
+        .padding(Gaps::new(0., 0., layout.padding / 2., 0.))
+        .map(lens, |el, track| {
+            track.events(el, move |index| {
+                workspace_rail::clear_search(search);
+                workspace_rail::select(&tabs[index].route());
+            })
+        })
+        .child(
+            rect()
+                .width(Size::fill())
+                .height(Size::flex(1.))
+                .on_sized(move |event: Event<SizedEventData>| {
+                    let taken = rail_room(amount, window) - event.area.height();
+                    if fixed.peek().is_none_or(|old| (old - taken).abs() > 1.) {
+                        fixed.set(Some(taken));
+                    }
+                })
+                .child(
+                    workspace_rail::scroll(lens)
+                        .height(viewport)
+                        .child(workspace_rail::navigation(layout, &rail_scroll).child(nav)),
+                ),
+        )
+        .child(
+            workspace_rail::footer(layout)
+                .child(workspace_rail::divider())
+                .child(SidebarInfo {
+                    height: layout.row_height,
+                }),
+        )
 }
 
 #[derive(PartialEq)]
 struct SidebarInfo {
+    height: f32,
+}
+
+struct HardwareInfo {
     kernel_version: String,
     ram_mb: u64,
     cpu_kind: String,
 }
 
-impl SidebarInfo {
-    pub fn new() -> Self {
+impl HardwareInfo {
+    fn detect() -> Self {
         let system = System::new_with_specifics(
             RefreshKind::nothing()
                 .with_memory(MemoryRefreshKind::nothing().with_ram())
@@ -503,16 +745,17 @@ impl SidebarInfo {
 impl Component for SidebarInfo {
     fn render(&self) -> impl IntoElement {
         let dispatch = use_dispatch();
-        let tooltip = use_tooltip_anchor(
-            Some(t("oneclient.layout.settings.info.copy_tooltip").into()),
-            TooltipPlacement::Top,
-        );
-
+        let copy_label = t("oneclient.layout.settings.info.copy_tooltip");
+        static HARDWARE: OnceLock<HardwareInfo> = OnceLock::new();
+        let hardware = HARDWARE.get_or_init(HardwareInfo::detect);
         let items: [Cow<'static, str>; 4] = [
             Cow::Borrowed(oneclient_common::constants::LAUNCHER_LABEL),
-            Cow::Owned(self.kernel_version.clone()),
-            Cow::Owned(self.cpu_kind.clone()),
-            Cow::Owned(tf("oneclient.layout.settings.info.ram", &[&self.ram_mb])),
+            Cow::Borrowed(&hardware.kernel_version),
+            Cow::Borrowed(&hardware.cpu_kind),
+            Cow::Owned(tf(
+                "oneclient.layout.settings.info.ram",
+                &[&hardware.ram_mb],
+            )),
         ];
 
         let text = items
@@ -541,108 +784,26 @@ impl Component for SidebarInfo {
             }
         };
 
-        tooltip.attach(
-            rect()
-                .vertical()
-                .width(Size::fill())
-                .spacing(4.)
-                .font_size(text_size(12.))
-                .padding(Gaps::new(15., 0., 0., 0.))
-                .color(colors::fg_secondary())
-                .children(
-                    items
-                        .into_iter()
-                        .map(|item| label().text(item).into_element()),
-                )
-                .cursor(CursorIcon::Pointer)
-                .on_press(copy_to_clipboard),
-        )
-    }
-}
-
-#[derive(PartialEq)]
-struct SidebarItem {
-    tab: SettingsTab,
-    active: bool,
-    has_dot: bool,
-}
-
-impl Component for SidebarItem {
-    fn render(&self) -> impl IntoElement {
-        let mut hovering = use_state(|| false);
-
-        let a11y_id = use_a11y();
-        let focus = use_focus(a11y_id);
-
-        let tab = self.tab;
-        let active = self.active;
-        let route = tab.route();
-
-        let background = if active {
-            colors::page_elevated()
-        } else if *hovering.read() {
-            colors::ghost_overlay()
-        } else {
-            Color::TRANSPARENT
-        };
-
-        let has_dot = self.has_dot;
-
-        let mut el = rect()
-            .horizontal()
-            .content(Content::Flex)
+        Button::new()
+            .small()
+            .ghost()
+            .height(Size::px(self.height))
             .width(Size::fill())
-            .height(Size::px(ITEM_HEIGHT_PX))
-            .cross_align(Alignment::Center)
-            .spacing(10.)
-            .padding(Gaps::new_symmetric(0., 12.))
-            .corner_radius(rounded(7.))
-            .background(background)
-            .a11y_id(a11y_id)
-            .a11y_focusable(true)
-            .a11y_role(AccessibilityRole::Button)
-            .cursor(CursorIcon::Pointer)
-            .on_pointer_enter(move |_| *hovering.write() = true)
-            .on_pointer_leave(move |_| *hovering.write() = false)
-            .map(route, |el, route| {
-                el.on_press(move |_| {
-                    let _ = RouterContext::get().replace(route.clone());
-                })
-            });
-
-        if focus().is_focused() {
-            el = el.border(
-                Border::new()
-                    .fill(colors::brand())
-                    .width(1.)
-                    .alignment(BorderAlignment::Inner),
-            );
-        }
-
-        el.child(Icon::new(tab.icon()).size(18.).color(colors::fg_primary()))
+            .foreground(crate::view::app::settings::readable_secondary())
+            .alt(copy_label)
+            .tooltip(copy_label)
+            .tooltip_placement(TooltipPlacement::Top)
             .child(
-                rect()
-                    .horizontal()
-                    .width(Size::flex(1.0))
-                    .cross_align(Alignment::Center)
-                    .spacing(6.)
-                    .child(
-                        label()
-                            .text(tab.label())
-                            .font_size(text_size(14.))
-                            .color(colors::fg_primary()),
-                    )
-                    .maybe_child(has_dot.then(notification_dot)),
+                label()
+                    .text(oneclient_common::constants::LAUNCHER_LABEL)
+                    .width(Size::flex(1.))
+                    .font_size(text_size(11.))
+                    .max_lines(1)
+                    .text_overflow(TextOverflow::Ellipsis),
             )
+            .child(Icon::new(IconType::Copy01).size(13.))
+            .on_press(copy_to_clipboard)
     }
-}
-
-fn notification_dot() -> impl IntoElement {
-    rect()
-        .width(Size::px(4.))
-        .height(Size::px(4.))
-        .corner_radius(rounded(2.))
-        .background(colors::brand())
 }
 
 #[cfg(test)]

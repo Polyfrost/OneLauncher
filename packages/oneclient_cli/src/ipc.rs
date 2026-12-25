@@ -22,6 +22,8 @@ const BUSY: &str = "OneClient is busy running a command line task, try again onc
 pub enum IpcCommand {
     Launch(String),
     ImportShare(String),
+    /// Applies an installed launcher theme requested by the in-game client.
+    Theme(#[serde(deserialize_with = "theme_id")] String),
     Focus,
     Close,
     Logs,
@@ -38,6 +40,19 @@ pub enum Request {
     Start(IpcCommand),
     #[serde(serialize_with = "versioned", deserialize_with = "same_version")]
     Run(Command),
+}
+
+fn theme_id<'de, D: Deserializer<'de>>(deserializer: D) -> Result<String, D::Error> {
+    let id = String::deserialize(deserializer)?;
+    // A custom theme's id is its file name, so it can hold spaces, capitals or any script
+    if !id.is_empty()
+        && id.len() <= 255
+        && !id.contains(|c: char| c.is_control() || matches!(c, '/' | '\\'))
+    {
+        Ok(id)
+    } else {
+        Err(D::Error::custom("invalid OneClient theme id"))
+    }
 }
 
 fn versioned<S: Serializer>(command: &Command, serializer: S) -> Result<S::Ok, S::Error> {

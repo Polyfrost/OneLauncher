@@ -109,21 +109,34 @@ pub fn relative_time(created_at: Instant) -> String {
 
 pub fn relative_since(at: chrono::DateTime<chrono::Utc>) -> String {
     let elapsed = (chrono::Utc::now() - at).to_std().unwrap_or_default();
-    relative_time(Instant::now().checked_sub(elapsed).unwrap_or_else(Instant::now))
+    relative_time(
+        Instant::now()
+            .checked_sub(elapsed)
+            .unwrap_or_else(Instant::now),
+    )
 }
 
 pub fn last_played_label(ts: Option<chrono::DateTime<chrono::Utc>>) -> String {
     let Some(ts) = ts else {
         return t("oneclient.ui.last_played.never").to_string();
     };
-    match (chrono::Utc::now() - ts).num_days() {
+    last_played_days((chrono::Utc::now() - ts).num_days())
+}
+
+fn last_played_days(days: i64) -> String {
+    match days {
         ..=0 => t("oneclient.ui.last_played.today").to_string(),
         1 => t("oneclient.ui.last_played.yesterday").to_string(),
         d @ 2..=6 => tf("oneclient.ui.last_played.days", &[&d]),
         d @ 7..=13 => tf("oneclient.ui.last_played.weeks.one", &[&(d / 7)]),
         d @ 14..=29 => tf("oneclient.ui.last_played.weeks.other", &[&(d / 7)]),
         d @ 30..=59 => tf("oneclient.ui.last_played.months.one", &[&(d / 30)]),
-        d => tf("oneclient.ui.last_played.months.other", &[&(d / 30)]),
+        d @ 60..=364 => tf(
+            "oneclient.ui.last_played.months.other",
+            &[&(d / 30).min(11)],
+        ),
+        d @ 365..=729 => tf("oneclient.ui.last_played.years.one", &[&(d / 365)]),
+        d => tf("oneclient.ui.last_played.years.other", &[&(d / 365)]),
     }
 }
 
@@ -148,6 +161,66 @@ pub fn divider() -> Rect {
         .width(Size::fill())
         .height(Size::px(1.))
         .background(theme::colors::component_border())
+}
+
+/// An element's edge for [`edge_line`]
+#[derive(Clone, Copy)]
+pub enum Edge {
+    Top,
+    Right,
+    Bottom,
+}
+
+/// A 1 px line along one edge of the parent, given the parent's own `padding`. Unlike a one-sided
+/// border it paints nothing on the other sides, and it takes no part in the parent's layout.
+///
+/// Absolute children resolve against the parent's content box before it wraps its children, so
+/// `Bottom` and `Right` need a parent whose height and width aren't auto; see [`underlined`].
+pub fn edge_line(edge: Edge, color: Color, padding: Gaps) -> Rect {
+    // Negative margins stretch the line over the padding and, unlike a size function, follow the
+    // window's scale factor
+    let across = Gaps::new(0., -padding.right(), 0., -padding.left());
+    let down = Gaps::new(-padding.top(), 0., -padding.bottom(), 0.);
+
+    let (position, width, height, margin) = match edge {
+        Edge::Top => (
+            Position::new_absolute().top(-padding.top()),
+            Size::percent(100.),
+            Size::px(1.),
+            across,
+        ),
+        Edge::Right => (
+            Position::new_absolute().right(-padding.right()),
+            Size::px(1.),
+            Size::percent(100.),
+            down,
+        ),
+        Edge::Bottom => (
+            Position::new_absolute().bottom(-padding.bottom()),
+            Size::percent(100.),
+            Size::px(1.),
+            across,
+        ),
+    };
+
+    rect()
+        .position(position)
+        .width(width)
+        .height(height)
+        .margin(margin)
+        .interactive(false)
+        .background(color)
+}
+
+/// Wraps a full-width row of any height with a line along the inside of its bottom edge
+pub fn underlined(row: impl IntoElement, color: Color) -> Rect {
+    rect().vertical().width(Size::fill()).child(row).child(
+        // Empty, so the line hangs up into the row's last pixel
+        rect()
+            .width(Size::fill())
+            .height(Size::px(0.))
+            .child(edge_line(Edge::Bottom, color, Gaps::default())),
+    )
 }
 
 pub fn centered_note(text: &str) -> Element {
@@ -271,6 +344,32 @@ pub fn entrance_motion_layer(
         .into_element()
 }
 
+/// Keep the resting size, with room for the transition inside the pane clip.
+pub(crate) fn sidebar_motion_layer(
+    motion: (f32, f32),
+    left: f32,
+    right: f32,
+    child: impl IntoElement,
+) -> impl IntoElement {
+    let (slide, progress) = motion;
+    // Avoid a blank frame when the route and animation start in the same update.
+    let opacity = 0.42 + 0.58 * progress;
+    let liquid_glass = crate::theme::colors::active_theme().liquid_glass;
+    rect()
+        .width(Size::fill())
+        .height(Size::fill())
+        .overflow(Overflow::Clip)
+        .padding(Gaps::new(0., right, 0., left))
+        .offset_x(slide.clamp(-left, right) * (1. - progress))
+        .child(
+            rect()
+                .width(Size::fill())
+                .height(Size::fill())
+                .maybe(!liquid_glass, |el| el.opacity(opacity))
+                .child(child),
+        )
+}
+
 pub trait ImageFallbackExt: Sized {
     fn fallback(self, placeholder: impl IntoElement) -> Self;
 }
@@ -284,4 +383,14 @@ impl ImageFallbackExt for ImageViewer {
 
 pub fn window_logical_size() -> Size2D {
     *Platform::get().current_window().root_size.peek()
+}
+
+pub(crate) fn is_text_entry(role: AccessibilityRole) -> bool {
+    matches!(
+        role,
+        AccessibilityRole::TextInput
+            | AccessibilityRole::MultilineTextInput
+            | AccessibilityRole::SearchInput
+            | AccessibilityRole::PasswordInput
+    )
 }

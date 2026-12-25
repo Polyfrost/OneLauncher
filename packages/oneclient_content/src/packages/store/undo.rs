@@ -113,11 +113,18 @@ pub async fn still_required(
         mut survivors,
         linked,
     } = LocalModRequirements::load(cluster_id, ctx).await?;
+    // A mod switched off still wants its libraries, but supplies none
+    let enabled: HashSet<_> = artifacts::list_cluster_artifacts_detailed(&ctx.db, cluster_id)
+        .await?
+        .into_iter()
+        .filter(|link| link.enabled != 0)
+        .map(|link| link.hash)
+        .collect();
     let mut going = HashMap::new();
     let mut there = HashSet::new();
     for (hash, metadata) in linked {
         if !leaving.contains(&hash) {
-            if let Some(metadata) = &metadata {
+            if let Some(metadata) = metadata.as_ref().filter(|_| enabled.contains(&hash)) {
                 there.extend(metadata.provides.iter().chain(&metadata.bundled).cloned());
             }
             survivors.record(metadata);
@@ -126,8 +133,11 @@ pub async fn still_required(
         }
     }
     let mut kept = HashSet::new();
-    let mut asked: Vec<String> = survivors.required.difference(&there).cloned().collect();
+    let mut asked: Vec<String> = survivors.required.into_iter().collect();
     while let Some(id) = asked.pop() {
+        if there.contains(&id) {
+            continue;
+        }
         // Several mods ship parts of Fabric API; the one with the most is the library
         let library = going
             .iter()
@@ -137,8 +147,7 @@ pub async fn still_required(
         if let Some(hash) = library
             && let Some(metadata) = going.remove(&hash)
         {
-            // What it ships is there for the rest too
-            asked.retain(|id| !metadata.provides.contains(id) && !metadata.bundled.contains(id));
+            there.extend(metadata.provides.into_iter().chain(metadata.bundled));
             asked.extend(metadata.requires);
             kept.insert(hash);
         }

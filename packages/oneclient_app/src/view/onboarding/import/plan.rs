@@ -823,8 +823,10 @@ pub(crate) fn planned_imports<'a>(
                 .and_then(|id| items.iter().find(|cb| cb.cluster.id == id));
             let mut parts = source.parts.for_destination(into.is_some());
             // Into a OneClient version with nothing found to copy is no
-            // import at all
-            if into.is_some() && !source.fills_version(&import_key(instance)) {
+            // import at all. A played one whose folder is gone still goes in,
+            // so the player hears which folder is missing
+            let gone = instance.hints.last_played.is_some() && !instance.game_dir.exists();
+            if into.is_some() && !gone && !source.fills_version(&import_key(instance)) {
                 continue;
             }
             let found = source.found.unwrap_or_else(PartSet::all);

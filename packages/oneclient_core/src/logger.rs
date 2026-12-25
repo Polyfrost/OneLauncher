@@ -13,8 +13,7 @@ pub mod console;
 
 /// The launcher's own crates given an explicit directive rather than falling
 /// back to the base level
-const APP_TARGETS: &[&str] = &[
-    "oneclient_app",
+const CORE_TARGETS: &[&str] = &[
     "oneclient_auth",
     "oneclient_cluster",
     "oneclient_common",
@@ -75,9 +74,14 @@ const UI_FLOOD_TARGETS: &[&str] = &[
     "torin::torin",
 ];
 
-/// Whether `target` belongs to one of [`APP_TARGETS`] rather than a dependency
+fn app_targets() -> impl Iterator<Item = &'static str> {
+    std::iter::once(oneclient_common::identity::current().binary)
+        .chain(CORE_TARGETS.iter().copied())
+}
+
+/// Whether `target` belongs to one of [`app_targets`] rather than a dependency
 fn is_app_target(target: &str) -> bool {
-    APP_TARGETS.iter().any(|app| {
+    app_targets().any(|app| {
         target
             .strip_prefix(app)
             .is_some_and(|rest| rest.is_empty() || rest.starts_with("::"))
@@ -123,7 +127,7 @@ fn directives(app_level: &str, base_level: &str) -> String {
     for target in UI_FLOOD_TARGETS {
         out.push_str(&format!(",{target}=warn"));
     }
-    for target in APP_TARGETS {
+    for target in app_targets() {
         out.push_str(&format!(",{target}={app_level}"));
     }
     out
@@ -249,7 +253,7 @@ pub fn init_filtered(filter: impl FnOnce() -> String) -> LauncherResult<()> {
 
     tracing::info!(
         "{} on {} {}",
-        oneclient_common::constants::LAUNCHER_LABEL,
+        oneclient_common::identity::label(),
         std::env::consts::OS,
         std::env::consts::ARCH,
     );

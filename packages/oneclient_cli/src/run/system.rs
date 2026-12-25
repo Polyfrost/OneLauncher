@@ -29,7 +29,7 @@ pub enum JavaCommand {
     },
     /// Add a Java runtime from a folder on disk
     Add { folder: PathBuf },
-    /// Remove a Java runtime, deleting it when OneClient downloaded it
+    /// Remove a Java runtime, deleting it when the launcher downloaded it
     #[command(visible_alias = "rm")]
     Remove {
         /// Its path, or its major version when only one is installed

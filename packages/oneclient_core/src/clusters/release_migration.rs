@@ -69,6 +69,10 @@ fn is_migration_destination(target: &ReleaseTarget, rules: &[RemoteMigration]) -
 
 #[tracing::instrument(skip(state))]
 pub async fn record_new_versions(state: &LauncherState) -> LauncherResult<()> {
+    if !oneclient_common::identity::current().provisions_clusters {
+        return Ok(());
+    }
+
     let rules = state.versions.migrations().await;
     let mut added: Vec<ReleaseTarget> = Vec::new();
     for target in state.versions.take_added_versions() {

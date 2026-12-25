@@ -4,15 +4,10 @@ use std::sync::OnceLock;
 
 use crate::domain::{ContentType, ProviderId};
 use crate::error::{PathsError, PathsResult};
+use crate::identity::{self, ONECLIENT};
 
 const QUALIFIER: &str = "org";
 const ORGANIZATION: &str = "Polyfrost";
-
-#[cfg(not(debug_assertions))]
-const APPLICATION: &str = "OneClient";
-
-#[cfg(debug_assertions)]
-const APPLICATION: &str = "OneClient-dev";
 
 pub const SETTINGS_FILE: &str = "settings.json";
 pub const DATABASE_FILE: &str = "user_data.db";
@@ -38,7 +33,12 @@ fn organization_dir() -> PathsResult<PathBuf> {
 
 #[must_use]
 pub fn legacy_dir() -> Option<PathBuf> {
-    ProjectDirs::from(QUALIFIER, ORGANIZATION, APPLICATION)
+    let folder = identity::current().folder;
+    if folder != ONECLIENT.folder {
+        return None;
+    }
+
+    ProjectDirs::from(QUALIFIER, ORGANIZATION, folder)
         .map(|dirs| dirs.data_local_dir().to_path_buf())
 }
 
@@ -53,7 +53,7 @@ fn resolve_default_dir() -> PathsResult<PathBuf> {
 }
 
 pub fn standard_dir() -> PathsResult<PathBuf> {
-    Ok(organization_dir()?.join(APPLICATION))
+    Ok(organization_dir()?.join(identity::current().folder))
 }
 
 fn default_dir() -> PathsResult<&'static Path> {
@@ -324,12 +324,12 @@ mod tests {
         let organization = organization_dir().expect("a home directory");
         assert_eq!(organization.file_name(), Some(OsStr::new(ORGANIZATION)));
 
-        let app = organization.join(APPLICATION);
+        let app = organization.join(ONECLIENT.folder);
         let tail: Vec<&OsStr> = app.iter().rev().take(2).collect();
 
         assert_eq!(
             tail,
-            vec![OsStr::new(APPLICATION), OsStr::new(ORGANIZATION)],
+            vec![OsStr::new(ONECLIENT.folder), OsStr::new(ORGANIZATION)],
             "every Polyfrost product shares one folder and takes a single name inside it"
         );
     }
@@ -350,7 +350,7 @@ mod tests {
     #[test]
     fn a_debug_build_never_shares_a_folder_with_a_release_one() {
         assert_eq!(
-            APPLICATION,
+            ONECLIENT.folder,
             if cfg!(debug_assertions) {
                 "OneClient-dev"
             } else {

@@ -20,7 +20,7 @@ use crate::{Output, Provider};
 
 #[derive(Debug, Clone, Subcommand, Serialize, Deserialize)]
 pub enum ModpackCommand {
-    /// Install a modpack as a new cluster, see `oneclient import`
+    /// Install a modpack as a new cluster, see `import`
     #[command(skip)]
     Install {
         /// File path, or a project id or slug

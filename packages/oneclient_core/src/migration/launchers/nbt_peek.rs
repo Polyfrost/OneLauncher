@@ -135,8 +135,8 @@ pub(super) fn server_addresses(bytes: &[u8]) -> Option<Vec<String>> {
     Some(entries.into_iter().filter_map(|(_, ip)| ip).collect())
 }
 
-/// `list` with the servers only `other` has added at its end; `None` when
-/// there are none, or either file can't be read
+/// `list` with the servers only `other` has, and its hidden ones, added at
+/// its end; `None` when there are none, or either file can't be read
 pub(super) fn with_servers_of(list: &[u8], other: &[u8]) -> Option<Vec<u8>> {
     let into = server_list(list)??;
     let from = server_list(other)??;
@@ -148,7 +148,7 @@ pub(super) fn with_servers_of(list: &[u8], other: &[u8]) -> Option<Vec<u8>> {
     let missing: Vec<&Range<usize>> = from
         .entries
         .iter()
-        .filter(|(_, ip)| ip.as_ref().is_some_and(|ip| !known(ip)))
+        .filter(|(_, ip)| ip.as_ref().is_none_or(|ip| !known(ip)))
         .map(|(entry, _)| entry)
         .collect();
     if into.entries.is_empty() || missing.is_empty() {

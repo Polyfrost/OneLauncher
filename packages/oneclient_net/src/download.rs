@@ -353,9 +353,8 @@ async fn download_ranged(
         let path = tmp.clone();
         tokio::task::spawn_blocking(move || create_scratch(&path, length, &dropped))
             .await
-            .map_err(std::io::Error::other)
-            .flatten()
-            .map_err(polyio::IOError::from)?;
+            .map_err(|err| polyio::IOError::from(std::io::Error::other(err)))
+            .flatten()?;
 
         let part = length.div_ceil(parts);
         let parts = (0..parts)
@@ -407,8 +406,10 @@ struct Scratch<'a> {
     dropped: Arc<AtomicBool>,
 }
 
-fn create_scratch(path: &Path, length: u64, dropped: &AtomicBool) -> std::io::Result<()> {
-    let created = std::fs::File::create(path).and_then(|file| file.set_len(length));
+fn create_scratch(path: &Path, length: u64, dropped: &AtomicBool) -> Result<(), polyio::IOError> {
+    let created = std::fs::File::create(path)
+        .and_then(|file| file.set_len(length))
+        .map_err(polyio::IOError::at_path(path));
     if dropped.load(Ordering::SeqCst) {
         let _ = std::fs::remove_file(path);
     }
@@ -457,10 +458,10 @@ async fn download_part(
         .write(true)
         .open(tmp)
         .await
-        .map_err(polyio::IOError::from)?;
+        .map_err(polyio::IOError::at_path(tmp))?;
     file.seek(std::io::SeekFrom::Start(start))
         .await
-        .map_err(polyio::IOError::from)?;
+        .map_err(polyio::IOError::at_path(tmp))?;
     let mut writer = tokio::io::BufWriter::with_capacity(256 * 1024, file);
 
     let wanted = end - start;
@@ -525,7 +526,7 @@ async fn download_part(
                     writer
                         .write_all(&chunk[..take])
                         .await
-                        .map_err(polyio::IOError::from)?;
+                        .map_err(polyio::IOError::at_path(tmp))?;
                     got += take as u64;
                     window_bytes += take as u64;
                     let total = received.fetch_add(take as u64, Ordering::Relaxed) + take as u64;
@@ -581,7 +582,10 @@ async fn download_part(
             "connection under the speed floor, resuming on a new one"
         );
     }
-    writer.flush().await.map_err(polyio::IOError::from)?;
+    writer
+        .flush()
+        .await
+        .map_err(polyio::IOError::at_path(tmp))?;
 
     if let Some(notify) = notify {
         notify.report(events, received.load(Ordering::Relaxed), length);
@@ -592,11 +596,14 @@ async fn download_part(
 async fn checksum_file(path: &Path, expected: &Checksum) -> Result<String, RequestError> {
     let mut file = tokio::fs::File::open(path)
         .await
-        .map_err(polyio::IOError::from)?;
+        .map_err(polyio::IOError::at_path(path))?;
     let mut hasher = ChecksumStream::new(expected.algorithm);
     let mut buf = vec![0u8; 1024 * 1024];
     loop {
-        let read = file.read(&mut buf).await.map_err(polyio::IOError::from)?;
+        let read = file
+            .read(&mut buf)
+            .await
+            .map_err(polyio::IOError::at_path(path))?;
         if read == 0 {
             break;
         }

@@ -65,7 +65,9 @@ pub struct OnboardingFlow {
 pub(crate) fn use_onboarding_flow() -> OnboardingFlow {
     let migration_query = use_migration();
     let imports_query = use_external_launchers();
-    let minecraft = external_launchers(&imports_query).is_some_and(|found| {
+    // Unknown until the scan is done; offered before, the copy could be
+    // picked and then disappear again
+    let minecraft = external_launchers(&imports_query).is_none_or(|found| {
         import_sources(found)
             .iter()
             .any(|source| source.launcher == ExternalLauncher::MinecraftLauncher)

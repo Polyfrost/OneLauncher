@@ -21,14 +21,16 @@ use plusrenderer::{Affine, Arms, BodySlot, Camera, Scene, bundle};
 use skia_safe::vertices::VertexMode;
 use skia_safe::{
     AlphaType, BlendMode, Canvas, ColorType, Data, FilterMode, ImageInfo, Matrix, MipmapMode,
-    Paint, Point, SamplingOptions, Surface, TileMode, Vertices, images, surfaces,
+    Paint, Point, RuntimeEffect, SamplingOptions, Surface, TileMode, Vertices, images, surfaces,
 };
 
 use super::cosmetic_bundle::{CosmeticBundle, EngineAsset, Pixels};
+use super::skin_editor::{FaceHit, Gear, Preview, Stroke};
 use crate::hooks::use_player_skin;
 
 const PLAYER: usize = 0;
 const CAPE: usize = 1;
+const COSMETIC_FRAME_SECONDS: f32 = 0.2;
 const FIRST_COSMETIC: usize = 2;
 const CAM_DIST: f32 = 52.;
 /// How far the scroll wheel may pull the camera out or push it in
@@ -55,6 +57,7 @@ const MAX_EFFECT_QUADS: usize = 4096;
 
 #[derive(PartialEq, Clone)]
 pub struct PlayerModel {
+    editor: Option<Preview>,
     uuid: String,
     width: Size,
     height: Size,
@@ -75,6 +78,7 @@ pub struct PlayerModel {
 impl PlayerModel {
     pub fn new(uuid: impl Into<String>) -> Self {
         Self {
+            editor: None,
             uuid: uuid.into(),
             width: Size::fill(),
             height: Size::fill(),
@@ -91,6 +95,11 @@ impl PlayerModel {
             draggable: true,
             solo: false,
         }
+    }
+
+    pub(crate) fn editor(mut self, editor: Option<Preview>) -> Self {
+        self.editor = editor;
+        self
     }
 
     pub fn skin(mut self, skin: Option<(Bytes, bool)>) -> Self {
@@ -168,6 +177,7 @@ impl PlayerModel {
 
 #[derive(PartialEq)]
 struct Look {
+    gear: Option<Gear>,
     skin: Bytes,
     slim: bool,
     cape: Option<Bytes>,
@@ -197,6 +207,8 @@ struct Nameplate {
 
 #[derive(Default)]
 struct Player {
+    hits: Vec<FaceHit>,
+    raised: Option<usize>,
     look: Option<Look>,
     scene: Scene,
     textures: Vec<Option<SkImage>>,
@@ -259,6 +271,9 @@ impl Player {
             };
 
             let buffers = self.scene.build(&camera, [w, fit]);
+            if let Some(look) = self.look.as_ref().filter(|look| look.gear.is_some()) {
+                self.hits = FaceHit::collect(buffers, (h - fit) / 2., self.raised, look.slim);
+            }
 
             let offscreen = surface.canvas();
             offscreen.clear(skia_safe::Color::TRANSPARENT);
@@ -412,13 +427,37 @@ impl Player {
         if let Some(cape) = look.cape.as_ref().and_then(decode) {
             let [w, h] = [cape.width() as u32, cape.height() as u32];
             let (frames, frame_seconds) = bundle::cape_sheet([w, w / 2], [w, h], "cape.sheet");
-            scene.load_cape(CAPE, frames, frame_seconds);
-            textures[CAPE] = Some(cape);
+            let mut step = 1;
+            if let Some(gear) = look
+                .gear
+                .as_ref()
+                .filter(|gear| gear.elytra || gear.wave || gear.armor[1].is_some())
+            {
+                step = (COSMETIC_FRAME_SECONDS / frame_seconds).round().max(1.) as u32;
+                let kept = frames.div_ceil(step);
+                let size = [w, h / frames * kept];
+                if gear.elytra {
+                    let wings = plusrenderer::player::elytra();
+                    scene.load_cosmetic(CAPE, wings, BodySlot::Cape, None, Some(size));
+                } else {
+                    super::skin_editor::editor_cape(
+                        &mut scene,
+                        CAPE,
+                        size,
+                        gear.wave,
+                        gear.armor[1].is_some(),
+                    );
+                }
+            } else {
+                scene.load_cape(CAPE, frames, frame_seconds);
+            }
+            textures[CAPE] = every_nth_frame(&cape, frames, step);
             cape_glow = look
                 .cape_glow
                 .as_ref()
                 .and_then(decode)
-                .and_then(|glow| glow_sheet(&glow, [w, h], frames));
+                .and_then(|glow| glow_sheet(&glow, [w, h], frames))
+                .and_then(|glow| every_nth_frame(&glow, frames, step));
         }
 
         for (index, (slot, cosmetic)) in look.cosmetics.iter().enumerate() {
@@ -480,6 +519,10 @@ impl Player {
             textures[index] = texture;
         }
 
+        self.raised = look.gear.as_ref().and_then(|gear| {
+            textures.resize(FIRST_COSMETIC + look.cosmetics.len(), None);
+            gear.load(&mut scene, &mut textures, &look.skin, look.slim)
+        });
         let emote = look.emote.as_ref();
         if let Some(engine) = emote.and_then(|emote| emote.engine.as_deref())
             && let EngineAsset::Cosmetic { asset, .. } = engine
@@ -624,15 +667,25 @@ fn load_animation(
 impl Component for PlayerModel {
     fn render(&self) -> impl IntoElement {
         let (profile_skin, profile_slim) = use_player_skin(self.uuid.clone());
-        let (skin, slim) = self.skin.clone().unwrap_or((profile_skin, profile_slim));
+        let (skin, slim) = self
+            .editor
+            .as_ref()
+            .map(|edit| edit.skin.clone())
+            .or_else(|| self.skin.clone())
+            .unwrap_or((profile_skin, profile_slim));
 
         let player = use_hook(|| Rc::new(RefCell::new(Player::default())));
         let mut seconds = use_state(|| 0f32);
 
         let look = Look {
+            gear: self.editor.as_ref().map(|edit| edit.gear.clone()),
             skin,
             slim,
-            cape: self.cape.clone(),
+            cape: self
+                .editor
+                .as_ref()
+                .and_then(|edit| edit.gear.wings.clone())
+                .or_else(|| self.cape.clone()),
             cape_glow: self.cape_glow.clone(),
             cosmetics: self.cosmetics.clone(),
             emote: self.emote.clone(),
@@ -641,8 +694,30 @@ impl Component for PlayerModel {
         {
             let mut player = player.borrow_mut();
             if player.look.as_ref() != Some(&look) {
+                let repaint = player.look.as_ref().is_some_and(|old| {
+                    (
+                        &old.gear,
+                        old.slim,
+                        &old.cape,
+                        &old.cape_glow,
+                        &old.cosmetics,
+                        &old.emote,
+                        old.solo,
+                    ) == (
+                        &look.gear,
+                        look.slim,
+                        &look.cape,
+                        &look.cape_glow,
+                        &look.cosmetics,
+                        &look.emote,
+                        look.solo,
+                    )
+                });
+                let start = player.start;
                 player.load(look);
-                if *seconds.peek() != 0. {
+                if repaint {
+                    player.start = start;
+                } else if *seconds.peek() != 0. {
                     seconds.set(0.);
                 }
             }
@@ -683,6 +758,7 @@ impl Component for PlayerModel {
 
         let mut drag = use_state(|| None::<(f32, f32, f32, f32)>);
         let mut wheel_zoom = use_state(|| 1f32);
+        let mut zoom_focus = use_state(|| 0f32);
 
         let mut last_view = use_state({
             let view = (self.uuid.clone(), self.yaw.to_bits());
@@ -696,11 +772,13 @@ impl Component for PlayerModel {
             pitch.set(self.pitch);
             drag.set(None);
             wheel_zoom.set(1.);
+            zoom_focus.set(0.);
         }
 
         let draggable = self.draggable;
         let distance = CAM_DIST / (self.zoom * *wheel_zoom.read());
-        let target_y = MODEL_CENTER_Y + self.focus_y;
+        let target_y = MODEL_CENTER_Y + self.focus_y + zoom_focus();
+        let zoom_player = self.editor.as_ref().map(|_| player.clone());
         let now = if draggable {
             seconds()
         } else {
@@ -709,6 +787,7 @@ impl Component for PlayerModel {
         let (cur_yaw, cur_pitch) = (yaw(), pitch());
         let tint = self.particle_color.map(|color| color as u32);
         let draw_player = player.clone();
+        let marked = self.editor.as_ref().and_then(|edit| edit.hover);
 
         let render_cb = RenderCallback::new(move |ctx: &mut FillRenderContext| {
             let RenderTarget::Background { canvas, .. } = &ctx.target else {
@@ -732,12 +811,36 @@ impl Component for PlayerModel {
                     tint,
                 },
             );
+            let Some(corners) = marked.and_then(|(column, row)| {
+                FaceHit::outline(&draw_player.borrow().hits, column, row)
+            }) else {
+                return;
+            };
+            let mut paint = Paint::default();
+            paint.set_anti_alias(true);
+            paint.set_style(skia_safe::PaintStyle::Stroke);
+            paint.set_stroke_width(1.5);
+            paint.set_color(skia_safe::Color::WHITE);
+            for (index, from) in corners.iter().enumerate() {
+                canvas.draw_line(*from, corners[(index + 1) % corners.len()], &paint);
+            }
         });
 
+        let stroke = self.editor.as_ref().and_then(|edit| edit.stroke.clone());
+        let outer = self.editor.as_ref().is_some_and(|edit| edit.outer);
+        let mut painting = use_state(|| None::<(f32, f32)>);
+        let down = stroke.clone();
+        let up = stroke.clone();
+        let hover = stroke.clone();
+        let leave = stroke.clone();
+        let start_player = player.clone();
+        let hover_player = player.clone();
         rect()
             .width(self.width.clone())
             .height(self.height.clone())
-            .cursor(if draggable {
+            .cursor(if stroke.is_some() {
+                CursorIcon::Crosshair
+            } else if draggable {
                 CursorIcon::Grab
             } else {
                 CursorIcon::Pointer
@@ -748,9 +851,41 @@ impl Component for PlayerModel {
                     return;
                 }
                 let loc = e.global_location();
+                if let Some(handler) = &down
+                    && e.button() != Some(MouseButton::Middle)
+                {
+                    let local = e.element_location();
+                    if !e.is_primary() {
+                        return;
+                    }
+                    let hit = FaceHit::pick(
+                        &start_player.borrow().hits,
+                        local.x as f32,
+                        local.y as f32,
+                        outer,
+                    );
+                    if hit.is_some() {
+                        painting.set(Some(((loc.x - local.x) as f32, (loc.y - local.y) as f32)));
+                        handler.call(Stroke::Begin(hit));
+                        return;
+                    }
+                }
                 drag.set(Some((loc.x as f32, loc.y as f32, yaw(), pitch())));
             })
             .on_global_pointer_move(move |e: Event<PointerEventData>| {
+                if let Some((left, top)) = *painting.peek()
+                    && let Some(handler) = &stroke
+                {
+                    let loc = e.global_location();
+                    let hit = FaceHit::pick(
+                        &player.borrow().hits,
+                        loc.x as f32 - left,
+                        loc.y as f32 - top,
+                        outer,
+                    );
+                    handler.call(Stroke::Move(hit));
+                    return;
+                }
                 let Some((sx, sy, yaw0, pitch0)) = *drag.read() else {
                     return;
                 };
@@ -767,6 +902,26 @@ impl Component for PlayerModel {
 
                 Platform::get().current_window().request_redraw();
             })
+            .on_pointer_move(move |e: Event<PointerEventData>| {
+                if let Some(handler) = &hover
+                    && painting.peek().is_none()
+                    && drag.peek().is_none()
+                {
+                    let local = e.element_location();
+                    let hit = FaceHit::pick(
+                        &hover_player.borrow().hits,
+                        local.x as f32,
+                        local.y as f32,
+                        outer,
+                    );
+                    handler.call(Stroke::Hover(hit));
+                }
+            })
+            .on_pointer_leave(move |_| {
+                if let Some(handler) = &leave {
+                    handler.call(Stroke::Hover(None));
+                }
+            })
             .on_wheel(move |e: Event<WheelEventData>| {
                 if !draggable {
                     return;
@@ -776,11 +931,29 @@ impl Component for PlayerModel {
                 let (min, max) = WHEEL_ZOOM_RANGE;
                 let next = (*wheel_zoom.peek() * factor).clamp(min, max);
                 if next != *wheel_zoom.peek() {
+                    if let Some(player) = &zoom_player
+                        && let Some((frame, _)) = &player.borrow().frame
+                    {
+                        let (width, height) = frame.size;
+                        let offset =
+                            (height * 0.5 - e.element_location.y as f32) / height.min(width * 2.);
+                        let span = 2. * frame.distance * (FOV_Y_DEG.to_radians() * 0.5).tan();
+                        let shift = offset * span * (1. - *wheel_zoom.peek() / next);
+                        let limit = (next - 1.).clamp(0., 1.) * 14.;
+                        let focus = (*zoom_focus.peek() + shift).clamp(-limit, limit);
+                        zoom_focus.set(focus);
+                    }
                     wheel_zoom.set(next);
                 }
             })
             // Global so a release outside the widget still ends the drag
             .on_global_pointer_up(move |_: Event<PointerEventData>| {
+                if painting.peek().is_some() {
+                    painting.set(None);
+                    if let Some(handler) = &up {
+                        handler.call(Stroke::End);
+                    }
+                }
                 if drag.peek().is_some() {
                     drag.set(None);
                 }
@@ -892,7 +1065,7 @@ impl EffectQuad {
         let Some(shader) = textures
             .get(self.texture)
             .and_then(Option::as_ref)
-            .and_then(texture_shader)
+            .and_then(|image| texture_shader(image, &Matrix::new_identity(), None))
         else {
             return;
         };
@@ -912,18 +1085,72 @@ impl EffectQuad {
     }
 }
 
+thread_local! {
+    static SMOOTH_TEXELS: Option<RuntimeEffect> = RuntimeEffect::make_for_shader(
+        "uniform shader image; uniform float2 k;
+        half4 main(float2 p) {
+            float2 q = p - 0.5;
+            return image.eval(floor(q) + clamp((fract(q) - 0.5) * k + 0.5, 0, 1) + 0.5);
+        }",
+        None,
+    )
+    .ok();
+}
+
 /// Samples an image by coordinates from 0 to 1
-fn texture_shader(image: &SkImage) -> Option<skia_safe::Shader> {
-    let sampling = SamplingOptions::new(FilterMode::Nearest, MipmapMode::None);
-    let to_uv = Matrix::scale((1.0 / image.width() as f32, 1.0 / image.height() as f32));
-    image.to_shader((TileMode::Clamp, TileMode::Clamp), sampling, &to_uv)
+fn texture_shader(
+    image: &SkImage,
+    to_screen: &Matrix,
+    pixels_per_uv: Option<[f32; 2]>,
+) -> Option<skia_safe::Shader> {
+    let (w, h) = (image.width() as f32, image.height() as f32);
+    let local = Matrix::concat(to_screen, &Matrix::scale((1.0 / w, 1.0 / h)));
+    let clamp = (TileMode::Clamp, TileMode::Clamp);
+    let Some([u, v]) = pixels_per_uv else {
+        let sampling = SamplingOptions::new(FilterMode::Nearest, MipmapMode::None);
+        return image.to_shader(clamp, sampling, &local);
+    };
+    let linear = SamplingOptions::new(FilterMode::Linear, MipmapMode::None);
+    let texels = image.to_shader(clamp, linear, None)?;
+    let k = [(u / w).to_ne_bytes(), (v / h).to_ne_bytes()].concat();
+    SMOOTH_TEXELS.with(|effect| {
+        effect
+            .as_ref()?
+            .make_shader(Data::new_copy(&k), &[texels.into()], &local)
+    })
+}
+
+fn pixels_per_uv(b: &Buffers, i: u16, to_screen: &Matrix, device: f32) -> [f32; 2] {
+    let at = Point::new(b.uvs[i as usize * 2], b.uvs[i as usize * 2 + 1]);
+    let step = 1. / 1024.;
+    let origin = to_screen.map_point(at);
+    let span = |d: Point| (to_screen.map_point(at + d) - origin).length() / step * device;
+    [span(Point::new(step, 0.)), span(Point::new(0., step))]
+}
+
+pub(super) fn uv_to_screen(b: &Buffers, [i, j, k]: [u16; 3]) -> Option<Matrix> {
+    let [i, j, k] = [i, j, k].map(usize::from);
+    let (t, d, p) = (&b.uvs, &b.depths, &b.positions);
+    #[rustfmt::skip]
+    let uvs = Matrix::new_all(
+        t[i * 2], t[j * 2], t[k * 2],
+        t[i * 2 + 1], t[j * 2 + 1], t[k * 2 + 1],
+        1.0, 1.0, 1.0,
+    );
+    #[rustfmt::skip]
+    let screen = Matrix::new_all(
+        p[i * 2] * d[i], p[j * 2] * d[j], p[k * 2] * d[k],
+        p[i * 2 + 1] * d[i], p[j * 2 + 1] * d[j], p[k * 2 + 1] * d[k],
+        d[i], d[j], d[k],
+    );
+    Some(Matrix::concat(&screen, &uvs.invert()?))
 }
 
 fn utf8(bytes: &[u8]) -> Option<&str> {
     std::str::from_utf8(bytes).ok()
 }
 
-fn decode(bytes: &Bytes) -> Option<SkImage> {
+pub(super) fn decode(bytes: &Bytes) -> Option<SkImage> {
     let image = SkImage::from_encoded(unsafe { SkData::new_bytes(bytes) })?;
     Some(image.make_raster_image(None, None).unwrap_or(image))
 }
@@ -966,23 +1193,33 @@ fn draw(
             .collect::<Vec<_>>()
     };
     let positions = points(&buffers.positions);
-    let uvs = points(&buffers.uvs);
+    let device = canvas.local_to_device_as_3x3().scale_x();
+    let smooth = canvas.recording_context().is_some();
     let colors: Vec<skia_safe::Color> = buffers
         .colors
         .iter()
         .map(|&c| skia_safe::Color::new(c))
         .collect();
 
-    for run in &buffers.runs {
+    let polygons = buffers.runs.iter().flat_map(|run| {
+        let indices = &buffers.indices[run.start as usize..(run.start + run.count) as usize];
+        let polygons = indices.as_chunks::<3>().0.chunk_by(|a, b| a[0] == b[0]);
+        polygons.map(move |polygon| (run, polygon))
+    });
+    for (run, polygon) in polygons {
         let Some(Some(image)) = textures.get(run.texture as usize) else {
             continue;
         };
 
-        let Some(shader) = texture_shader(image) else {
+        let Some(to_screen) = uv_to_screen(buffers, polygon[0]) else {
+            continue;
+        };
+        let pixels = smooth.then(|| pixels_per_uv(buffers, polygon[0][0], &to_screen, device));
+        let Some(shader) = texture_shader(image, &to_screen, pixels) else {
             continue;
         };
 
-        let indices = &buffers.indices[run.start as usize..(run.start + run.count) as usize];
+        let indices = polygon.as_flattened();
         let (Some(&first), Some(&last)) = (indices.iter().min(), indices.iter().max()) else {
             continue;
         };
@@ -1008,11 +1245,11 @@ fn draw(
             }
             _ => &colors[range.clone()],
         };
-        let (run_positions, run_uvs) = (&positions[range.clone()], &uvs[range.clone()]);
+        let run_positions = &positions[range.clone()];
         let vertices = Vertices::new_copy(
             VertexMode::Triangles,
             run_positions,
-            run_uvs,
+            run_positions,
             run_colors,
             Some(&local),
         );
@@ -1022,13 +1259,13 @@ fn draw(
         canvas.draw_vertices(&vertices, BlendMode::Modulate, &paint);
 
         if let Some((_, image)) = glow.filter(|(index, _)| *index == run.texture as usize)
-            && let Some(shader) = texture_shader(image)
+            && let Some(shader) = texture_shader(image, &to_screen, pixels)
         {
             let lit = vec![skia_safe::Color::WHITE; run_positions.len()];
             let vertices = Vertices::new_copy(
                 VertexMode::Triangles,
                 run_positions,
-                run_uvs,
+                run_positions,
                 &lit,
                 Some(&local),
             );
@@ -1038,6 +1275,33 @@ fn draw(
             canvas.draw_vertices(&vertices, BlendMode::Modulate, &paint);
         }
     }
+}
+
+fn every_nth_frame(image: &SkImage, frames: u32, step: u32) -> Option<SkImage> {
+    if step == 1 || frames == 1 {
+        return Some(image.clone());
+    }
+    let (w, frame) = (image.width(), image.height() / frames as i32);
+    let kept = frames.div_ceil(step) as i32;
+    let mut surface = surfaces::raster_n32_premul((w, frame * kept))?;
+    let canvas = surface.canvas();
+    canvas.clear(skia_safe::Color::TRANSPARENT);
+    for index in 0..kept {
+        let source = SkRect::from_xywh(
+            0.,
+            (index * step as i32 * frame) as f32,
+            w as f32,
+            frame as f32,
+        );
+        let target = SkRect::from_xywh(0., (index * frame) as f32, w as f32, frame as f32);
+        canvas.draw_image_rect(
+            image,
+            Some((&source, skia_safe::canvas::SrcRectConstraint::Strict)),
+            target,
+            &Paint::default(),
+        );
+    }
+    Some(surface.image_snapshot())
 }
 
 fn glow_sheet(glow: &SkImage, size: [u32; 2], frames: u32) -> Option<SkImage> {
@@ -1072,6 +1336,7 @@ mod tests {
     ) -> Player {
         let mut player = Player::default();
         player.load(Look {
+            gear: None,
             skin: Bytes::new(),
             slim: false,
             cape: None,
@@ -1081,6 +1346,42 @@ mod tests {
             solo: false,
         });
         player
+    }
+
+    #[test]
+    fn editor_gear_draws_beside_cosmetics() {
+        let geometry = r#"{"format_version":"1.12.0","minecraft:geometry":[{
+            "description":{"identifier":"geometry.cap","texture_width":16,"texture_height":16},
+            "bones":[{"name":"cap","pivot":[0,24,0],"cubes":[{"origin":[-5,32,-5],"size":[10,2,10],"uv":[0,0]}]}]}]}"#;
+        let mut png = std::io::Cursor::new(Vec::new());
+        image::RgbaImage::from_pixel(64, 64, image::Rgba([255; 4]))
+            .write_to(&mut png, image::ImageFormat::Png)
+            .unwrap();
+        let texture = Bytes::from(png.into_inner());
+        let cap = CosmeticBundle::read(vec![file("cap.geo.json", geometry)], None, false).unwrap();
+        let gear = super::super::skin_editor::Gear {
+            armor: [Some(texture.clone()), None, None, Some(texture.clone())],
+            raised: true,
+            ..Default::default()
+        };
+        let mut player = Player::default();
+        player.load(Look {
+            gear: Some(gear),
+            skin: texture,
+            slim: false,
+            cape: None,
+            cape_glow: None,
+            cosmetics: vec![(api::BodySlot::Hat, cap)],
+            emote: None,
+            solo: false,
+        });
+        let mesh = player.scene.build_mesh(&Affine::IDENTITY);
+        for slot in FIRST_COSMETIC..FIRST_COSMETIC + 4 {
+            assert!(
+                mesh.runs.iter().any(|run| run.texture as usize == slot),
+                "{slot}"
+            );
+        }
     }
 
     #[test]
@@ -1168,6 +1469,7 @@ mod tests {
         let load = |solo| {
             let mut player = Player::default();
             player.load(Look {
+                gear: None,
                 skin: Bytes::new(),
                 slim: false,
                 cape: None,

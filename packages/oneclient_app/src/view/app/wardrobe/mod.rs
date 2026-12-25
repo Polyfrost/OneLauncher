@@ -1,3 +1,4 @@
+mod editor;
 mod page;
 mod parts;
 mod preview;

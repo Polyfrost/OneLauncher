@@ -992,6 +992,7 @@ fn default_skin(slim: bool) -> bytes::Bytes {
 
 #[derive(PartialEq)]
 pub(super) struct LookThumb {
+    pub editor: Option<crate::components::skin_editor::Preview>,
     pub uuid: String,
     pub skin: Option<(String, bool)>,
     pub cape: Option<CapeSource>,
@@ -1090,6 +1091,7 @@ impl Component for LookThumb {
 
         PlayerModel::new(self.uuid.clone())
             .skin(skin)
+            .editor(self.editor.clone())
             .cape(cape)
             .cape_glow(cape_glow)
             .cosmetics(cosmetics)

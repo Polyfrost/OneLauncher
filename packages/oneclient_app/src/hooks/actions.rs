@@ -27,6 +27,7 @@ pub use share::{
 
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -603,17 +604,15 @@ impl Actions {
             let Ok(state) = launcher::state() else { return };
             // A game started now could open a world that is still being copied,
             // and another import finishing meanwhile must not allow one
+            external_import::FOLDER_COPY_WAITING.store(true, Ordering::Release);
+            actions.set_importing(true);
             let slot = loop {
                 match ImportSlot::claim() {
                     Ok(slot) => break slot,
-                    Err(_) => {
-                        // Again each time: the import ahead allows Play when it ends
-                        actions.set_importing(true);
-                        tokio::time::sleep(IMPORT_RETRY).await;
-                    }
+                    Err(_) => tokio::time::sleep(IMPORT_RETRY).await,
                 }
             };
-            actions.set_importing(true);
+            external_import::FOLDER_COPY_WAITING.store(false, Ordering::Release);
             let events = state.services.events.clone();
             match off_ui({
                 let state = state.clone();

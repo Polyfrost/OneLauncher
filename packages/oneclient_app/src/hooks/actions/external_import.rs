@@ -1,6 +1,6 @@
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use freya::prelude::spawn_global;
@@ -258,7 +258,7 @@ impl Actions {
             .clone()
             .write_channel(super::AppChannel::Game)
             .game
-            .importing = importing;
+            .importing = importing || FOLDER_COPY_WAITING.load(Ordering::Acquire);
     }
 
     pub fn import_external_instances(&self, jobs: Vec<ExternalImportJob>) {
@@ -751,6 +751,9 @@ fn unpublished_view(
 
 /// Copies and imports on their way that `import_running` doesn't know of
 static UPCOMING: AtomicUsize = AtomicUsize::new(0);
+
+/// Keeps Play blocked when the import ahead of a waiting folder copy ends
+pub(super) static FOLDER_COPY_WAITING: AtomicBool = AtomicBool::new(false);
 
 pub(super) struct UpcomingImport;
 

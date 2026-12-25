@@ -148,7 +148,13 @@ pub(super) fn with_servers_of(list: &[u8], other: &[u8]) -> Option<Vec<u8>> {
     let missing: Vec<&Range<usize>> = from
         .entries
         .iter()
-        .filter(|(_, ip)| ip.as_ref().is_none_or(|ip| !known(ip)))
+        .filter(|(entry, ip)| match ip {
+            Some(ip) => !known(ip),
+            None => !into
+                .entries
+                .iter()
+                .any(|(there, _)| list[there.clone()] == other[entry.clone()]),
+        })
         .map(|(entry, _)| entry)
         .collect();
     if into.entries.is_empty() || missing.is_empty() {

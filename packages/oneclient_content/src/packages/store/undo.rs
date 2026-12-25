@@ -102,6 +102,50 @@ impl LocalModRequirements {
     }
 }
 
+/// Which of the `leaving` mods the rest of the instance still requires. A jar
+/// that can't be read asks for nothing here, or it would hold on to them all
+pub async fn still_required(
+    cluster_id: i64,
+    leaving: &HashSet<String>,
+    ctx: &ContentCtx,
+) -> ContentResult<HashSet<String>> {
+    let LocalModRequirements {
+        mut survivors,
+        linked,
+    } = LocalModRequirements::load(cluster_id, ctx).await?;
+    let mut going = HashMap::new();
+    let mut there = HashSet::new();
+    for (hash, metadata) in linked {
+        if !leaving.contains(&hash) {
+            if let Some(metadata) = &metadata {
+                there.extend(metadata.provides.iter().chain(&metadata.bundled).cloned());
+            }
+            survivors.record(metadata);
+        } else if let Some(metadata) = metadata {
+            going.insert(hash, metadata);
+        }
+    }
+    let mut kept = HashSet::new();
+    let mut asked: Vec<String> = survivors.required.difference(&there).cloned().collect();
+    while let Some(id) = asked.pop() {
+        // Several mods ship parts of Fabric API; the one with the most is the library
+        let library = going
+            .iter()
+            .filter(|(_, m)| m.provides.contains(&id) || m.bundled.contains(&id))
+            .max_by_key(|(_, m)| (m.provides.contains(&id), m.bundled.len()))
+            .map(|(hash, _)| hash.clone());
+        if let Some(hash) = library
+            && let Some(metadata) = going.remove(&hash)
+        {
+            // What it ships is there for the rest too
+            asked.retain(|id| !metadata.provides.contains(id) && !metadata.bundled.contains(id));
+            asked.extend(metadata.requires);
+            kept.insert(hash);
+        }
+    }
+    Ok(kept)
+}
+
 async fn cached_jar_dependencies(
     hash: &str,
     ctx: &ContentCtx,

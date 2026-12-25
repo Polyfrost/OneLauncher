@@ -428,8 +428,20 @@ async fn release(
     for name in owners.iter().filter(|name| feature_bundle(name)) {
         super::modpack_import::keep_for_packs(cluster, name, &ctx).await?;
     }
-    for hash in feature_owned_hashes(&ctx, id).await? {
-        bundles::unlink_feature_artifact(id, &hash, &ctx).await?;
+    let owned = feature_owned_hashes(&ctx, id).await?;
+    let required = oneclient_content::packages::store::undo::still_required(id, &owned, &ctx)
+        .await
+        .unwrap_or_else(|err| {
+            tracing::warn!(cluster_id = id, error = %err, "could not check which libraries are still needed");
+            HashSet::new()
+        });
+    for hash in owned {
+        if required.contains(&hash) {
+            // The player's own mods need it, so it stays as one of theirs
+            bundle_dao::clear_bundle_tracking(db, id, &hash).await?;
+        } else {
+            bundles::unlink_feature_artifact(id, &hash, &ctx).await?;
+        }
     }
 
     let root = cluster.dir()?;

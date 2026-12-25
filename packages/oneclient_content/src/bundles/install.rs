@@ -662,17 +662,17 @@ pub(crate) async fn prefetch_bundle_file(
                 file.content_type(),
             )
             .await;
-            let batched = batch
-                .and_then(|batch| batch.get(&batch_key(*provider, version_id, sha1)))
-                .and_then(|version| version.clone().ok());
-            let version = match batched {
-                Some(version) => version,
-                None => {
-                    let _lookup = ctx.prefetches.lookups.acquire().await;
-                    resolve_bundle_version(*provider, project_id, version_id, sha1, ctx)
-                        .await
-                        .map_err(|err| format!("{err:#}"))?
-                }
+            let batched =
+                batch.and_then(|batch| batch.get(&batch_key(*provider, version_id, sha1)));
+            let version = if let Some(version) = batched {
+                version.clone()?
+            } else if let Some(version) = cached_bundle_version(file, ctx).await {
+                version
+            } else {
+                let _lookup = ctx.prefetches.lookups.acquire().await;
+                resolve_bundle_version(*provider, project_id, version_id, sha1, ctx)
+                    .await
+                    .map_err(|err| format!("{err:#}"))?
             };
             let _permit = ctx.prefetches.permits.acquire().await;
             PackageStore::download_and_cache(
@@ -1581,9 +1581,9 @@ impl PresentContent {
     }
 }
 
-/// Kept modest each fetch also costs a provider API call rate limited per-minute
 pub(crate) const BUNDLE_INSTALL_CONCURRENCY: usize = 6;
-pub(crate) const BUNDLE_LOOKUP_CONCURRENCY: usize = 16;
+/// Kept modest each lookup costs a provider API call rate limited per-minute
+pub(crate) const BUNDLE_LOOKUP_CONCURRENCY: usize = 6;
 
 #[tracing::instrument(level = "debug", skip(bundles, ctx))]
 pub async fn enabled_bundle_bytes(
@@ -2783,19 +2783,27 @@ mod tests {
         assert!(!version.primary_file().unwrap().url.is_empty());
     }
 
-    fn batch_failure(status: u16) -> ContentError {
-        RequestError::HttpStatus {
-            status,
-            url: String::new(),
-            snippet: "batch failed".to_string(),
-        }
-        .into()
-    }
-
     struct BatchOnly {
         batches: std::sync::Arc<std::sync::atomic::AtomicUsize>,
         fail: Option<u16>,
-        single: Option<VersionDetail>,
+        failures: usize,
+    }
+
+    impl BatchOnly {
+        fn answer_batch(&self) -> ContentResult<()> {
+            let asked = self
+                .batches
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            match self.fail {
+                Some(status) if asked < self.failures => Err(RequestError::HttpStatus {
+                    status,
+                    url: String::new(),
+                    snippet: "batch failed".to_string(),
+                }
+                .into()),
+                _ => Ok(()),
+            }
+        }
     }
 
     fn batch_version(version_id: &str) -> VersionDetail {
@@ -2857,22 +2865,16 @@ mod tests {
             _: &str,
             _: &ContentCtx,
         ) -> ContentResult<VersionDetail> {
-            self.single
-                .clone()
-                .ok_or_else(|| ContentError::InvalidData {
-                    reason: "no such version".to_string(),
-                })
+            Err(ContentError::InvalidData {
+                reason: "no such version".to_string(),
+            })
         }
         async fn get_versions(
             &self,
             version_ids: &[String],
             _: &ContentCtx,
         ) -> ContentResult<Vec<VersionDetail>> {
-            self.batches
-                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            if let Some(status) = self.fail {
-                return Err(batch_failure(status));
-            }
+            self.answer_batch()?;
             Ok(version_ids
                 .iter()
                 .filter(|id| *id != "gone")
@@ -2884,11 +2886,7 @@ mod tests {
             files: &[FileIdentity],
             _: &ContentCtx,
         ) -> ContentResult<crate::packages::VersionLookup> {
-            self.batches
-                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            if let Some(status) = self.fail {
-                return Err(batch_failure(status));
-            }
+            self.answer_batch()?;
             Ok(files
                 .iter()
                 .map(|file| (file.sha1.clone(), batch_version(&file.sha1)))
@@ -2909,20 +2907,20 @@ mod tests {
         dir: &std::path::Path,
         fail: Option<u16>,
     ) -> (ContentCtx, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
-        batch_ctx_with(dir, fail, None).await
+        batch_ctx_with(dir, fail, usize::MAX).await
     }
 
     async fn batch_ctx_with(
         dir: &std::path::Path,
         fail: Option<u16>,
-        single: Option<VersionDetail>,
+        failures: usize,
     ) -> (ContentCtx, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
         let batches = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let mut providers = crate::packages::PackageProviderRegistry::new();
         providers.register(std::sync::Arc::new(BatchOnly {
             batches: batches.clone(),
             fail,
-            single,
+            failures,
         }));
         let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
         let ctx = ContentCtx::new(
@@ -3047,42 +3045,33 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_download_looks_its_version_up_alone_when_the_batch_failed() {
+    async fn a_failed_batch_is_asked_once_more_for_the_failed_files() {
         for version_id in ["aaa", "1.0.0"] {
             let dir = polyio::tempdir().await.unwrap();
-            let sha1 = polyio::sha1_bytes(b"jar");
-            let jar = dir.dir_path().join("mod.jar");
-            tokio::fs::write(&jar, b"jar").await.unwrap();
-            let single = VersionDetail {
-                files: vec![crate::packages::types::VersionFile {
-                    sha1: sha1.clone(),
-                    url: String::new(),
-                    file_name: "mod.jar".to_string(),
-                    primary: true,
-                    size: 3,
-                    fingerprint: None,
-                }],
-                ..batch_version("aaa")
-            };
-            let (ctx, _) = batch_ctx_with(dir.dir_path(), Some(503), Some(single)).await;
-            artifact_dao::insert_artifact(
-                &ctx.db,
-                &sha1,
-                ContentType::Mod as i64,
-                &jar.to_string_lossy(),
-                "mod.jar",
-                Some(3),
-            )
-            .await
-            .unwrap();
+            let (ctx, batches) = batch_ctx_with(dir.dir_path(), Some(503), 1).await;
+            let files = [managed(version_id, b"a")];
 
-            let file = managed(version_id, b"jar");
-            let versions = resolve_bundle_versions(std::slice::from_ref(&file), &ctx).await;
-            assert_eq!(versions.len(), 1);
-            assert!(versions.values().all(Result::is_err));
+            let versions = lookup_bundle_versions(&files, &ctx).await;
 
-            let fetched = prefetch_bundle_file(&file, Some(&versions), None, None, &ctx).await;
-            assert_eq!(fetched, Ok(()));
+            assert_eq!(batches.load(std::sync::atomic::Ordering::SeqCst), 2);
+            assert!(version_of(&files[0], &versions, &ctx).await.is_ok());
+        }
+    }
+
+    #[tokio::test]
+    async fn an_unavailable_provider_is_not_asked_once_per_file() {
+        let dir = polyio::tempdir().await.unwrap();
+        let (ctx, batches) = batch_ctx(dir.dir_path(), Some(503)).await;
+        let files = [managed("aaa", b"a"), managed("bbb", b"b")];
+
+        let versions = lookup_bundle_versions(&files, &ctx).await;
+
+        assert_eq!(batches.load(std::sync::atomic::Ordering::SeqCst), 2);
+        for file in &files {
+            let err = prefetch_bundle_file(file, Some(&versions), None, None, &ctx)
+                .await
+                .unwrap_err();
+            assert!(err.contains("batch failed"), "{err}");
         }
     }
 

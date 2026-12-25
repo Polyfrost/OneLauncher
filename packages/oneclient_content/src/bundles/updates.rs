@@ -23,7 +23,7 @@ use futures_util::{FutureExt, StreamExt};
 
 use crate::bundles::install::{
     BUNDLE_INSTALL_CONCURRENCY, BUNDLE_LOOKUP_CONCURRENCY, BundleVersions, accepted_bundles,
-    adopt_external_ids, bundle_cluster, cached_bundle_version, decline_unasked_skyblock,
+    adopt_external_ids, batch_key, bundle_cluster, cached_bundle_version, decline_unasked_skyblock,
     detach_artifact, disable_was_deliberate, external_ids_by_sha1, find_override,
     find_user_suppression, heal_bundle_activity, heal_restores, hidden_flags,
     install_package_from_bundle, outdated_user_copies, overrides_outside_declined,
@@ -92,7 +92,31 @@ pub(crate) fn lookup_bundle_versions(files: &[BundleFile], ctx: &ContentCtx) -> 
         .cloned()
         .collect();
     let ctx = ctx.clone();
-    let task = tokio::spawn(async move { resolve_bundle_versions(&files, &ctx).await });
+    let task = tokio::spawn(async move {
+        let mut versions = resolve_bundle_versions(&files, &ctx).await;
+        let failed: Vec<BundleFile> = files
+            .into_iter()
+            .filter(|file| {
+                let BundleFileKind::Managed {
+                    provider,
+                    version_id,
+                    sha1,
+                    ..
+                } = &file.kind
+                else {
+                    return false;
+                };
+                versions
+                    .get(&batch_key(*provider, version_id, sha1))
+                    .is_some_and(Result::is_err)
+            })
+            .collect();
+        if !failed.is_empty() {
+            versions.retain(|_, version| version.is_ok());
+            versions.extend(resolve_bundle_versions(&failed, &ctx).await);
+        }
+        versions
+    });
     async move {
         Arc::new(task.await.unwrap_or_else(|err| {
             tracing::warn!(error = %err, "bundle version lookup did not finish");
@@ -1942,7 +1966,6 @@ mod tests {
     use tokio::sync::mpsc::UnboundedReceiver;
 
     use super::*;
-    use crate::bundles::install::batch_key;
     use crate::bundles::types::BundleFileType;
     use crate::packages::provider::PackageProviderRegistry;
     use crate::packages::types::{ExternalFile, VersionDetail, VersionFile};

@@ -599,10 +599,8 @@ impl Actions {
             // Until the imports after it have started
             let _upcoming = upcoming;
             let Ok(state) = launcher::state() else { return };
-            // A game started now would keep the imports after this one out
-            if !then.is_empty() {
-                actions.set_importing(true);
-            }
+            // A game started now could open a world that is still being copied
+            actions.set_importing(true);
             let events = state.services.events.clone();
             match off_ui({
                 let state = state.clone();
@@ -629,6 +627,7 @@ impl Actions {
                     .error()
                     .send(),
             }
+            actions.set_importing(oneclient_core::busy::import_running());
             actions.import_external_instances(then);
         });
     }

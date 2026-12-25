@@ -3,7 +3,7 @@
 //!
 //! Bringing a HUD over is something the player should see happen, so the
 //! launcher only plans it: `<game dir>/oneclient/client-import/<source>.json`
-//! holds every change as a [`FileOp`], one entry per settings profile, and
+//! holds every change as a `FileOp`, one entry per settings profile, and
 //! a picture of each profile's HUD. OneClient's in-game setup (PolyPlus)
 //! finds the file, shows the HUD coming in, carries the changes out, turns
 //! each selected profile into a OneConfig profile of the same name and uses
@@ -15,7 +15,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use super::model::{Hud, HudKind, SettingsProfile};
-use super::oneconfig::{self, FileOp, PlannedProfile};
+use super::oneconfig::{self, PlannedProfile};
 use crate::LauncherResult;
 use crate::migration::launchers::ExternalLauncher;
 

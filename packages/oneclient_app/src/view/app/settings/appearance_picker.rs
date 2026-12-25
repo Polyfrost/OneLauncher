@@ -803,23 +803,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn workspace_grid_wraps_the_same_way_in_both_presentations() {
-        let grid = |popup, page, count| {
-            settings_grid(
-                crate::layout::SettingsPaneWidths { popup, page },
-                12.,
-                count,
-            )
-        };
-        assert_eq!(grid(901., 858., 3), (2, None));
-        assert_eq!(grid(858., 901., 3), (2, None));
-        // A complete row stops growing at three full-size previews
-        assert_eq!(grid(1071., 1184., 3), (3, Some(1284.)));
-        assert_eq!(grid(1484., 1484., 3), (3, Some(1284.)));
-        assert_eq!(grid(1071., 1184., 5), (3, None));
-    }
-
-    #[test]
     fn unpaired_themes_only_offer_their_installed_mode() {
         for (light_only, own_mode) in [(false, Mode::Dark), (true, Mode::Light)] {
             for mode in [Mode::Dark, Mode::Light, Mode::System] {

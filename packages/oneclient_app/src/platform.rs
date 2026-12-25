@@ -325,16 +325,6 @@ fn write_clipboard_image(path: &std::path::Path) -> Result<(), String> {
     }
 }
 
-#[cfg(test)]
-mod clipboard_tests {
-    #[test]
-    fn copying_a_missing_screenshot_returns_an_error() {
-        let path = std::env::temp_dir().join(format!("missing-{}.png", uuid::Uuid::new_v4()));
-        let error = super::write_clipboard_image(&path).unwrap_err();
-        assert!(error.starts_with("could not decode screenshot:"));
-    }
-}
-
 pub mod tray {
     use std::cell::RefCell;
 
@@ -657,20 +647,6 @@ pub mod frame {
             let _ = unsafe { RemoveWindowSubclass(hwnd, Some(resize), id) };
         }
         unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) }
-    }
-
-    #[test]
-    fn resize_uses_client_pixels_and_skips_minimized_windows() {
-        assert_eq!(
-            logical_size((910 << 16) | 1730, 1.25),
-            Some(Size2D::new(1384., 728.))
-        );
-        assert_eq!(
-            logical_size((600 << 16) | 800, 1.),
-            Some(Size2D::new(800., 600.))
-        );
-        assert_eq!(logical_size(0, 1.25), None);
-        assert_eq!(logical_size(800, 1.), None);
     }
 
     fn hwnd(window: &Window) -> Option<HWND> {

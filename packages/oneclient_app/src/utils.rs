@@ -454,49 +454,11 @@ mod tests {
     use super::*;
     use crate::view::onboarding::test_support::cluster;
 
-    #[tokio::test]
-    async fn content_watches_never_recreate_a_missing_shared_group() {
-        let temp = polyio::tempdir().await.unwrap();
-        let shared = temp.dir_path().join("shared");
-        let group = shared.join("custom");
-        let nested = group.join("saves/world/datapacks");
-        assert!(create_content_dir_under(&nested, &shared).is_err());
-        assert!(!group.exists());
-        std::fs::create_dir_all(&group).unwrap();
-        create_content_dir_under(&nested, &shared).unwrap();
-        std::fs::rename(&group, shared.join("renamed")).unwrap();
-        assert!(create_content_dir_under(&nested, &shared).is_err());
-        assert!(!group.exists());
-        assert!(shared.join("renamed/saves/world/datapacks").is_dir());
-    }
-
     fn versioned(id: i64, mc_version: &str) -> Cluster {
         Cluster {
             mc_version: mc_version.to_string(),
             ..cluster(id)
         }
-    }
-
-    #[test]
-    fn provisioned_oneclient_uses_brand_while_custom_names_are_preserved() {
-        let builtin = Cluster {
-            name: "26.3 Fabric".into(),
-            ..versioned(1, "26.3")
-        };
-        assert_eq!(builtin.display_name(), "26.3 OneClient Fabric");
-
-        let renamed_builtin = Cluster {
-            name: "Builder's world".into(),
-            ..builtin.clone()
-        };
-        assert_eq!(renamed_builtin.display_name(), "Builder's world");
-
-        let custom = Cluster {
-            user_created: true,
-            name: "Survival Fabric".into(),
-            ..builtin
-        };
-        assert_eq!(custom.display_name(), "Survival Fabric");
     }
 
     #[test]

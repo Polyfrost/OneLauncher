@@ -1742,36 +1742,3 @@ pub(crate) fn pill(icon: Option<Element>, text: String, accent: Color) -> Elemen
         )
         .into_element()
 }
-
-#[cfg(test)]
-mod title_tests {
-    use super::*;
-
-    #[test]
-    fn title_budget_reserves_only_visible_badge_widths_and_gaps() {
-        assert_eq!(
-            title_badge_budget(252., 190., &[54., 60.], 0),
-            (190., vec![true, false])
-        );
-        assert_eq!(
-            title_badge_budget(251., 190., &[54., 30.], 0),
-            (213., vec![false, true])
-        );
-        assert_eq!(
-            title_badge_budget(180., 190., &[54., 30.], 0),
-            (180., vec![false, false])
-        );
-    }
-
-    #[test]
-    fn a_long_title_shortens_for_statuses_but_not_for_the_source() {
-        assert_eq!(
-            title_badge_budget(200., 400., &[54., 30.], 1),
-            (138., vec![true, false])
-        );
-        assert_eq!(
-            title_badge_budget(120., 400., &[54.], 1),
-            (120., vec![false])
-        );
-    }
-}

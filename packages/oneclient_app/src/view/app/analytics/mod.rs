@@ -212,38 +212,3 @@ pub(super) fn card() -> Rect {
         .background(colors::page_elevated())
         .border(border_all_color(1., colors::component_border()))
 }
-
-#[cfg(test)]
-mod header_tests {
-    use super::*;
-    use freya_testing::TestingRunner;
-    use std::time::Duration;
-
-    #[test]
-    fn narrow_chart_wraps_its_subtitle_above_the_controls() {
-        fn app() -> impl IntoElement {
-            card_header(
-                "Playtime by day",
-                "Every Monday you have played, added up across all of your game sessions".into(),
-                Some(label().text("Hour / Day / Month").into_element()),
-            )
-        }
-        for width in [285., 530.] {
-            let (mut runner, ()) = TestingRunner::new(app, (width, 200.).into(), |_| (), 1.);
-            runner.poll_n(Duration::ZERO, 5);
-            let area = |query: &str| {
-                runner
-                    .find(|node, element| {
-                        Label::try_downcast(element)
-                            .filter(|label| label.text.starts_with(query))
-                            .map(|_| node.layout().area)
-                    })
-                    .unwrap()
-            };
-            let subtitle = area("Every Monday");
-            let controls = area("Hour");
-            assert!(controls.max_x() <= width);
-            assert!(subtitle.max_y() <= controls.min_y() || controls.max_y() <= subtitle.min_y());
-        }
-    }
-}

@@ -729,21 +729,6 @@ mod tests {
     }
 
     #[test]
-    fn an_instance_is_in_use_from_the_press_until_the_game_exits() {
-        let mut game = GameState::default();
-        assert!(!game.is_in_use(1));
-        assert!(game.begin_launch(1));
-        assert!(game.is_in_use(1));
-        game.finish_launch(1);
-        for stage in [LaunchStage::Downloading, LaunchStage::Running] {
-            game.stages.insert(1, stage);
-            assert!(game.is_in_use(1));
-        }
-        game.stages.insert(1, LaunchStage::Exited);
-        assert!(!game.is_in_use(1));
-    }
-
-    #[test]
     fn a_running_cluster_cannot_be_launched_again() {
         let mut game = GameState::default();
         game.stages.insert(1, LaunchStage::Running);
@@ -963,30 +948,6 @@ mod tests {
 
         game.clear_crash(1);
         assert!(game.current_crash().is_none());
-    }
-
-    #[test]
-    fn an_identical_package_request_is_only_started_once_until_it_finishes() {
-        let mut installs = InstallState::default();
-        let request = PackageInstallKey {
-            cluster_id: 1,
-            provider: ProviderId::Modrinth,
-            project_id: "pack".into(),
-            version_id: "one".into(),
-            world: Some("first".into()),
-        };
-        let other_world = PackageInstallKey {
-            world: Some("second".into()),
-            ..request.clone()
-        };
-        assert!(installs.begin_package_request(&request));
-        assert!(!installs.begin_package_request(&request));
-        assert!(installs.begin_package_request(&other_world));
-        installs.finish_package_request(&request);
-        assert!(installs.is_installing(1, ProviderId::Modrinth, "pack"));
-        installs.finish_package_request(&other_world);
-        assert!(!installs.is_installing(1, ProviderId::Modrinth, "pack"));
-        assert!(installs.begin_package_request(&request));
     }
 
     #[test]

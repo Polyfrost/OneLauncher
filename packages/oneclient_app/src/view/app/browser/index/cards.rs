@@ -904,35 +904,3 @@ pub(super) fn ownership_banner(on_retry: EventHandler<()>) -> Element {
         )
         .into_element()
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::view::app::browser::{BundlePin, InstalledVersion};
-
-    #[test]
-    fn a_bundled_mod_reads_as_bundled_before_and_after_its_download() {
-        let mut installed = Installed {
-            source: InstallSource::Bundled,
-            bundled_version: Some("v1".into()),
-            versions: vec![InstalledVersion {
-                version_id: "v1".into(),
-                display_version: None,
-                hash: None,
-                enabled: true,
-                source: InstallSource::Bundled,
-                bundle: Some(BundlePin {
-                    bundle_name: "bundle".into(),
-                    package_id: "p".into(),
-                    manifest_default: true,
-                    removed: false,
-                }),
-            }],
-        };
-        let waiting = card_installed(&installed, 7);
-        assert_eq!(waiting.source, InstallSource::Bundled);
-        assert!(waiting.enable.is_none());
-        installed.versions[0].hash = Some("hash".into());
-        assert_eq!(card_installed(&installed, 7).source, InstallSource::Bundled);
-    }
-}

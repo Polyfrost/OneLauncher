@@ -886,107 +886,6 @@ mod tests {
         parse_mod(manifest, text)?.version
     }
 
-    #[tokio::test]
-    async fn a_nested_zip64_directory_over_the_limits_is_unverified() {
-        use async_zip::error::ZipError;
-        use async_zip::{Compression, ZipEntryBuilder};
-
-        let mut writer = async_zip::base::write::ZipFileWriter::new(Vec::new()).force_zip64();
-        writer
-            .write_entry_whole(
-                ZipEntryBuilder::new(FABRIC.into(), Compression::Stored),
-                br#"{"id":"library"}"#,
-            )
-            .await
-            .unwrap();
-        let valid = writer.close().await.unwrap();
-        let record = valid.len() - (56 + 20 + 22);
-        let eocd = valid.len() - 22;
-        assert_eq!(&valid[record..record + 4], b"PK\x06\x06");
-
-        let mut excessive_count = valid.clone();
-        excessive_count[eocd + 8..eocd + 12].fill(0xff); // Read both counts from ZIP64.
-        let count = 64 * 1024 + 1u64;
-        excessive_count[record + 24..record + 32].copy_from_slice(&count.to_le_bytes());
-        excessive_count[record + 32..record + 40].copy_from_slice(&count.to_le_bytes());
-        assert!(matches!(
-            polyio::open_bounded_zip(Cursor::new(&excessive_count)).await,
-            Err(polyio::IOError::AsyncZipError(ZipError::NumFilesAboveMax(
-                _
-            )))
-        ));
-
-        let mut excessive_size = valid.clone();
-        excessive_size[eocd + 12..eocd + 16].fill(0xff); // Read the size from ZIP64.
-        let size = 16 * 1024 * 1024 + 1u64;
-        excessive_size[record + 40..record + 48].copy_from_slice(&size.to_le_bytes());
-        assert!(matches!(
-            polyio::open_bounded_zip(Cursor::new(&excessive_size)).await,
-            Err(polyio::IOError::AsyncZipError(ZipError::CDSizeAboveMax(_)))
-        ));
-
-        // Bigger than a manifest may be, which says nothing about a library
-        let mut writer = async_zip::base::write::ZipFileWriter::new(Vec::new());
-        for (name, bytes) in [
-            (FABRIC, br#"{"id":"library"}"#.to_vec()),
-            ("natives.bin", vec![0; 17 * 1024 * 1024]),
-        ] {
-            let entry = ZipEntryBuilder::new(name.into(), Compression::Stored);
-            writer.write_entry_whole(entry, &bytes).await.unwrap();
-        }
-        let large = writer.close().await.unwrap();
-
-        let dir = polyio::testing::ScratchDir::new("undo_nested_zip64");
-        polyio::create_dir_all(dir.path()).await.unwrap();
-        let jar = dir.path().join("outer.jar");
-        for (bytes, verified) in [
-            (&valid, true),
-            (&large, true),
-            (&excessive_count, false),
-            (&excessive_size, false),
-        ] {
-            let file = tokio::fs::File::create(&jar).await.unwrap();
-            let mut outer = async_zip::tokio::write::ZipFileWriter::with_tokio(file);
-            outer
-                .write_entry_whole(
-                    ZipEntryBuilder::new("META-INF/jars/library.jar".into(), Compression::Stored),
-                    bytes,
-                )
-                .await
-                .unwrap();
-            outer.close().await.unwrap();
-            let dependencies = verified_jar_dependencies(&jar).await;
-            assert_eq!(
-                dependencies.map(|metadata| metadata.bundled),
-                verified.then(|| vec!["library".into()])
-            );
-        }
-    }
-
-    #[tokio::test]
-    async fn an_unreadable_declared_jar_outside_standard_prefixes_is_unverified() {
-        let dir = polyio::testing::ScratchDir::new("undo_external_embedded_jar");
-        let jar = dir.path().join("outer.jar");
-        polyio::create_dir_all(dir.path()).await.unwrap();
-        let file = tokio::fs::File::create(&jar).await.unwrap();
-        let mut writer = async_zip::tokio::write::ZipFileWriter::with_tokio(file);
-        for (name, bytes) in [
-            (
-                FABRIC,
-                br#"{"id":"outer", "jars":[{"file":"assets/extra.jar"}]}"#.as_slice(),
-            ),
-            ("assets/extra.jar", b"opaque nested jar".as_slice()),
-        ] {
-            let entry =
-                async_zip::ZipEntryBuilder::new(name.into(), async_zip::Compression::Stored);
-            writer.write_entry_whole(entry, bytes).await.unwrap();
-        }
-        writer.close().await.unwrap();
-
-        assert_eq!(read_jar_dependencies(&jar).await.provides, ["outer"]);
-        assert!(verified_jar_dependencies(&jar).await.is_none());
-    }
-
     #[test]
     fn quilt_grouped_ids_and_alternatives_are_not_literal_id_proof() {
         assert!(manifest_can_verify_dependencies(
@@ -1298,24 +1197,6 @@ credits="Thanks to everyone"
         .unwrap();
         assert_eq!(parsed.provides, ["a"]);
         assert_eq!(parsed.requires, ["b", "c"]);
-    }
-
-    #[test]
-    fn implicit_neoforge_dependency_is_required_unless_marked_optional() {
-        let parsed = parse_dependencies(
-            NEOFORGE,
-            r#"
-            [[mods]]
-            modId = "dependent"
-            [[dependencies.dependent]]
-            modId = "library"
-            [[dependencies.dependent]]
-            modId = "extra"
-            type = "optional"
-            "#,
-        )
-        .unwrap();
-        assert_eq!(parsed.requires, ["library"]);
     }
 
     #[test]

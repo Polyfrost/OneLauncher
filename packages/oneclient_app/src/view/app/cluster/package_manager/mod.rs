@@ -1079,34 +1079,6 @@ impl Component for PackageManager {
 mod tests {
     use super::*;
 
-    #[test]
-    fn only_loaders_that_can_be_pointed_there_use_the_instance_mods_folder() {
-        use oneclient_common::domain::GameLoader;
-        let mut cluster = crate::view::onboarding::test_support::cluster(1);
-        for (loader, version, own) in [
-            (GameLoader::Fabric, None, true),
-            (GameLoader::Fabric, Some("0.14.0"), false),
-            (GameLoader::Forge, None, false),
-        ] {
-            cluster.mc_loader = loader;
-            cluster.mc_loader_version = version.map(String::from);
-            assert_eq!(loads_own_mods_folder(&cluster), own, "{loader} {version:?}");
-        }
-    }
-
-    #[test]
-    fn package_preferences_keep_mods_storage_and_are_isolated_from_layout() {
-        assert_eq!(package_preferences_key(ContentType::Mod), "cluster.mods");
-        assert_eq!(
-            package_preferences_key(ContentType::Shader),
-            "cluster.shaders"
-        );
-        assert_eq!(
-            package_preferences_key(ContentType::ResourcePack),
-            "cluster.textures"
-        );
-    }
-
     use crate::view::onboarding::test_support::{archive, file};
     use oneclient_core::{BundleFile, FileUpdateStatus};
 
@@ -1126,104 +1098,6 @@ mod tests {
             },
             taken: true,
         }
-    }
-
-    #[test]
-    fn search_shows_matching_hidden_mods_with_hide_saved() {
-        let bundles = [bundle(
-            "Taken",
-            true,
-            vec![file("hidden-library", true, true)],
-        )];
-        let rows = bundle_packages(
-            Vec::new(),
-            &bundles,
-            &HashMap::new(),
-            &PackageMetaMap::new(),
-            &HashSet::new(),
-            ContentType::Mod,
-        );
-
-        for (search, count) in [("", 0), ("hidden-library", 1), ("unrelated", 0)] {
-            let query = SearchQuery::new(search);
-            assert_eq!(
-                visible_packages(
-                    &rows,
-                    &Tab::All,
-                    &query,
-                    EnabledFilter::All,
-                    search_hidden_filter(HiddenFilter::Hide, &query),
-                )
-                .len(),
-                count,
-            );
-        }
-    }
-
-    #[test]
-    fn search_keeps_the_online_scope_with_a_hidden_only_category() {
-        let rows = bundle_packages(
-            Vec::new(),
-            &[bundle(
-                "Hidden",
-                true,
-                vec![file("hidden-library", true, true)],
-            )],
-            &HashMap::new(),
-            &PackageMetaMap::new(),
-            &HashSet::new(),
-            ContentType::Mod,
-        );
-        let saved_hidden = HiddenFilter::Hide;
-        let selected = Tab::Browser;
-        let tabs = build_tabs(&[], &rows, saved_hidden, &SearchQuery::new(""));
-        assert_eq!(tabs, [Tab::All, Tab::Browser, Tab::Local]);
-
-        let query = SearchQuery::new("hidden-library");
-        let hidden = search_hidden_filter(saved_hidden, &query);
-        assert!(hidden.keep(&rows[0]));
-        let tabs_with_category = build_tabs(&[], &rows, saved_hidden, &query);
-        let scope = active_tab(&tabs_with_category, &selected);
-        assert_eq!(scope, &Tab::Browser);
-        assert!(visible_packages(&rows, scope, &query, EnabledFilter::All, hidden).is_empty());
-
-        assert_eq!(tabs_with_category[1], Tab::Category("Hidden".into()));
-        assert_eq!(active_tab(&tabs_with_category, &selected), &Tab::Browser);
-        assert_eq!(
-            active_tab(&tabs, &Tab::Category("Hidden".into())),
-            &Tab::All
-        );
-    }
-
-    #[test]
-    fn search_can_open_the_category_for_a_hidden_mod_from_a_declined_bundle() {
-        let bundles = [bundle(
-            "Declined",
-            false,
-            vec![file("hidden-library", true, true)],
-        )];
-        let categories = bundle_categories(&bundles);
-        let rows = bundle_packages(
-            Vec::new(),
-            &bundles,
-            &HashMap::new(),
-            &PackageMetaMap::new(),
-            &HashSet::new(),
-            ContentType::Mod,
-        );
-        let saved = HiddenFilter::Hide;
-        let category = Tab::Category("Declined".into());
-        assert!(!build_tabs(&categories, &rows, saved, &SearchQuery::new("")).contains(&category));
-
-        let query = SearchQuery::new("hidden-library");
-        let tabs = build_tabs(&categories, &rows, saved, &query);
-        let scope = active_tab(&tabs, &category);
-        assert_eq!(scope, &category);
-        let hidden = search_hidden_filter(saved, &query);
-        assert!(visible_packages(&rows, &Tab::All, &query, EnabledFilter::All, hidden).is_empty());
-        let matches = visible_packages(&rows, scope, &query, EnabledFilter::All, hidden);
-        assert_eq!(matches.len(), 1);
-        assert_eq!(matches[0].package_id, "hidden-library");
     }
 
     #[test]

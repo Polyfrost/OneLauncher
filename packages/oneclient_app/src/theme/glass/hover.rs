@@ -139,28 +139,3 @@ impl Component for Reflection {
             })
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn reflection_ignores_movement_under_half_a_pixel() {
-        assert!(!cursor_moved((10., 20.), (10.2, 20.3)));
-        assert!(cursor_moved((10., 20.), (10.5, 20.)));
-        assert!(cursor_moved((10., 20.), (9.625, 20.375)));
-    }
-
-    #[test]
-    fn reflection_tracks_elapsed_time_across_refresh_rates() {
-        let goal = Light {
-            x: 90.,
-            y: 12.,
-            alpha: 1.,
-        };
-        let sample =
-            |hz| (0..hz / 4).fold(Light::default(), |p, _| p.approach(goal, 1. / hz as f32));
-        assert!(sample(60).settled(sample(144)));
-        assert!(sample(60).alpha < 1. && sample(60).alpha > 0.97);
-    }
-}

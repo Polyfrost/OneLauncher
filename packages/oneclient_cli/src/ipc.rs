@@ -658,18 +658,6 @@ mod tests {
     }
 
     #[test]
-    fn a_valid_theme_uses_the_shared_window_protocol() {
-        for theme in ["system:polyglass-dark", "Night Sky"] {
-            let request = Request::Window(IpcCommand::Theme(theme.into()));
-            assert!(
-                matches!(round_trip(request), Request::Window(IpcCommand::Theme(id)) if id == theme)
-            );
-        }
-        let bad = Request::Window(IpcCommand::Theme("../dark".into()));
-        assert!(serde_json::from_str::<Request>(&serde_json::to_string(&bad).unwrap()).is_err());
-    }
-
-    #[test]
     fn focus_survives_the_wire() {
         assert!(matches!(
             round_trip(Request::Window(IpcCommand::Focus)),

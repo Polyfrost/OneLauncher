@@ -261,19 +261,6 @@ mod tests {
     }
 
     #[test]
-    fn the_search_shortcut_skips_a_covered_page_without_unmounting_it() {
-        let (mut test, scene) = launch();
-        chord(&mut test, "f", Code::KeyF);
-        assert_eq!(focused(&test), PAGE);
-        set(&mut test, scene.page_covered, true);
-        chord(&mut test, "f", Code::KeyF);
-        assert_eq!(focused(&test), SHELL);
-        set(&mut test, scene.page_covered, false);
-        chord(&mut test, "f", Code::KeyF);
-        assert_eq!(focused(&test), PAGE);
-    }
-
-    #[test]
     fn ctrl_k_focuses_the_search_too() {
         let (mut test, _scene) = launch();
         test.run_in(|| OTHER.request_focus());

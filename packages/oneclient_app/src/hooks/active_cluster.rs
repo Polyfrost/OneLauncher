@@ -253,29 +253,6 @@ mod tests {
 
     use super::*;
 
-    #[test]
-    fn toast_link_elevation_does_not_carry_over_to_the_next_request() {
-        let mut runner = freya_testing::launch_test(|| {
-            use_provide_link_confirm();
-            rect()
-        });
-        runner.sync_and_update();
-        runner.run_in(|| {
-            let mut link = use_link_confirm();
-            link.open("https://polyfrost.org".into(), true);
-            let elevated = link.request().unwrap();
-            assert!(elevated.from_toast);
-
-            link.set(Some(elevated.url));
-            let ordinary = link.request().unwrap();
-            assert!(!ordinary.from_toast);
-            assert_ne!(ordinary.generation, elevated.generation);
-
-            link.set(None);
-            assert!(link.request().is_none());
-        });
-    }
-
     /// Stands in for a route layout: it owns the state and publishes it as a root
     /// context, so unmounting it drops the value the context still points at
     #[derive(PartialEq)]

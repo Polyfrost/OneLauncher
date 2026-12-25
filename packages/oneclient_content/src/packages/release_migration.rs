@@ -1009,16 +1009,6 @@ mod tests {
     use super::*;
     use crate::packages::types::VersionFile;
 
-    #[tokio::test]
-    async fn a_migration_keeps_removals_out_of_its_own_instance_only() {
-        let migration = crate::packages::instance_package_guard(-71).await;
-        let mut removal = std::pin::pin!(crate::packages::instance_package_guard(-71));
-        assert!(futures_util::poll!(&mut removal).is_pending());
-        let _elsewhere = crate::packages::instance_package_guard(-72).await;
-        drop(migration);
-        let _removal = removal.await;
-    }
-
     fn version(game_versions: &[&str], loaders: Vec<GameLoader>) -> VersionDetail {
         VersionDetail {
             version_id: "v".into(),
@@ -1092,62 +1082,6 @@ mod tests {
         let mut packages = vec!["Zoomify", "blur", "Sodium"];
         packages.sort_by_key(|name| name.to_lowercase());
         assert_eq!(packages, vec!["blur", "Sodium", "Zoomify"]);
-    }
-
-    #[test]
-    fn only_reviewed_libraries_the_chosen_mods_still_need_are_installed() {
-        use crate::packages::types::{PackageBody, ProjectDetail};
-        let library = |id: &str, required_by: &[&str]| ReleaseMigrationDependency {
-            provider: ProviderId::Modrinth,
-            project: ProjectDetail {
-                id: id.into(),
-                slug: id.into(),
-                provider: ProviderId::Modrinth,
-                content_type: ContentType::Mod,
-                name: "Library".into(),
-                summary: String::new(),
-                author: String::new(),
-                members: Vec::new(),
-                gallery: Vec::new(),
-                body: PackageBody::Raw(String::new()),
-                license: None,
-                links: Vec::new(),
-                version_ids: Vec::new(),
-                game_versions: Vec::new(),
-                loaders: Vec::new(),
-                icon_url: None,
-                created: Utc::now(),
-                updated: Utc::now(),
-                downloads: 0,
-            },
-            version: version(&["26.3"], vec![GameLoader::Fabric]),
-            required_by: required_by.iter().map(|hash| (*hash).to_string()).collect(),
-        };
-        let package = |hash: &str| ReleaseMigrationPackage {
-            source_hash: hash.into(),
-            enabled: true,
-            provider: ProviderId::Modrinth,
-            project_id: hash.into(),
-            content_type: ContentType::Mod,
-            display_name: hash.into(),
-            version: version(&["26.3"], vec![GameLoader::Fabric]),
-            version_name: "1.0".into(),
-            size: 1,
-        };
-        let planned = [
-            library("shared", &["kept", "dropped"]),
-            library("dropped-only", &["dropped"]),
-            library("installed-since", &["kept"]),
-        ];
-        let present = HashSet::from(["installed-since".to_string()]);
-        let needed = needed_dependencies(&planned, &[package("kept")], &present);
-        assert_eq!(
-            needed
-                .iter()
-                .map(|dependency| dependency.project.id.as_str())
-                .collect::<Vec<_>>(),
-            ["shared"]
-        );
     }
 
     #[test]

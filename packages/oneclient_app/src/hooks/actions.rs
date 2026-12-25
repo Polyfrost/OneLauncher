@@ -606,7 +606,11 @@ impl Actions {
             let slot = loop {
                 match ImportSlot::claim() {
                     Ok(slot) => break slot,
-                    Err(_) => tokio::time::sleep(IMPORT_RETRY).await,
+                    Err(_) => {
+                        // Again each time: the import ahead allows Play when it ends
+                        actions.set_importing(true);
+                        tokio::time::sleep(IMPORT_RETRY).await;
+                    }
                 }
             };
             actions.set_importing(true);

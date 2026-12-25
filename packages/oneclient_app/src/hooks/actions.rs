@@ -63,6 +63,8 @@ pub static COPIES_REQUEST: Mutex<Option<(i64, Vec<String>)>> = Mutex::new(None);
 
 /// Over-disabling is the cheaper mistake a dead button beats a second game
 const LAUNCH_HOLD: Duration = Duration::from_secs(2);
+/// How often a folder copy looks whether the import before it is done
+const IMPORT_RETRY: Duration = Duration::from_millis(500);
 
 /// The pump alone owns the toast timers so adding or removing a toast has to
 /// tell it to re-arm hover-pause is a timer property not component state
@@ -601,7 +603,12 @@ impl Actions {
             let Ok(state) = launcher::state() else { return };
             // A game started now could open a world that is still being copied,
             // and another import finishing meanwhile must not allow one
-            let slot = ImportSlot::claim();
+            let slot = loop {
+                match ImportSlot::claim() {
+                    Ok(slot) => break slot,
+                    Err(_) => tokio::time::sleep(IMPORT_RETRY).await,
+                }
+            };
             actions.set_importing(true);
             let events = state.services.events.clone();
             match off_ui({

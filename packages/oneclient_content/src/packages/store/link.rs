@@ -268,13 +268,15 @@ pub(crate) async fn unlink_materialized(
         {
             return LiveSync::Skipped;
         }
-        if !polyio::sha1_file(&path)
-            .await
-            .is_ok_and(|disk| polyio::normalize_hash(&disk) == hash)
-        {
-            loaded.entries.retain(|entry| entry.path != relative);
-            manifest::save(&root, manifest_name, &loaded).await;
-            return LiveSync::Skipped;
+        match polyio::sha1_file(&path).await {
+            Ok(disk) if polyio::normalize_hash(&disk) == hash => {}
+            // Locked, not replaced: still ours, so the next launch removes it
+            Err(_) if path.exists() => return LiveSync::Deferred,
+            _ => {
+                loaded.entries.retain(|entry| entry.path != relative);
+                manifest::save(&root, manifest_name, &loaded).await;
+                return LiveSync::Skipped;
+            }
         }
     }
     if let Err(err) = remove_entry(&path).await {

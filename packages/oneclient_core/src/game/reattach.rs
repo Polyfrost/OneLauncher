@@ -12,7 +12,7 @@ use oneclient_db::models::UnfinishedSession;
 use crate::clusters::Cluster;
 use crate::game::launch::{Exit, GRACEFUL_STOP_TIMEOUT, SessionEnd, finalize_session};
 use crate::game::log_replay::{self, LogReplay, ServerSpan};
-use crate::game::process::{force_kill, is_process_alive, request_close};
+use crate::game::process::{force_kill, is_process_alive, process_start_time, request_close};
 use crate::game::session::SessionRecorder;
 use crate::game::tail::spawn_log_tail;
 use crate::state::LauncherState;
@@ -78,6 +78,12 @@ async fn classify(
     let cluster_id = session.cluster_id;
 
     if state.games.is_active(cluster_id) {
+        tracing::info!(
+            cluster_id,
+            session = %session.started_at,
+            pid = session.pid,
+            "cluster already launching or running; skipping this session"
+        );
         return None;
     }
 
@@ -102,18 +108,38 @@ async fn classify(
     };
 
     let alive = match (session.pid, session.pid_started_at) {
-        (Some(pid), Some(pid_started_at)) => u32::try_from(pid)
-            .ok()
-            .filter(|pid| is_process_alive(*pid, Some(pid_started_at as u64))),
+        (Some(pid), Some(pid_started_at)) => {
+            let actual = u32::try_from(pid).ok().and_then(process_start_time);
+            let alive = actual == Some(pid_started_at as u64);
+            if !alive {
+                tracing::info!(
+                    cluster_id,
+                    session = %session.started_at,
+                    pid,
+                    recorded_start = pid_started_at,
+                    actual_start = ?actual,
+                    "recorded game process does not match a running one; not re-adopting"
+                );
+            }
+            alive.then_some(pid as u32)
+        }
         (Some(pid), None) => {
-            tracing::debug!(
+            tracing::info!(
                 cluster_id,
+                session = %session.started_at,
                 pid,
                 "session has no process start time; not re-adopting"
             );
             None
         }
-        (None, _) => None,
+        (None, _) => {
+            tracing::info!(
+                cluster_id,
+                session = %session.started_at,
+                "session has no recorded pid; not re-adopting"
+            );
+            None
+        }
     };
 
     Some((cluster, session, started_at, alive))

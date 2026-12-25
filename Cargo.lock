@@ -5129,6 +5129,62 @@ dependencies = [
 ]
 
 [[package]]
+name = "onelauncher_app"
+version = "0.1.0"
+dependencies = [
+ "accesskit",
+ "anyhow",
+ "arboard",
+ "base64 0.23.1",
+ "bytes 1.12.1",
+ "cargo-packager-updater",
+ "chrono",
+ "directories",
+ "emojis",
+ "freya",
+ "freya-core",
+ "freya-skia-safe",
+ "freya-testing",
+ "freya-winit",
+ "futures-util",
+ "image",
+ "inventory",
+ "notify",
+ "oneclient_auth",
+ "oneclient_cli",
+ "oneclient_cluster",
+ "oneclient_common",
+ "oneclient_content",
+ "oneclient_core",
+ "oneclient_db",
+ "oneclient_events",
+ "oneclient_java",
+ "oneclient_macro",
+ "oneclient_mc",
+ "oneclient_net",
+ "oneclient_polyplus",
+ "oneclient_protocol",
+ "plusrenderer",
+ "polyio",
+ "pulldown-cmark",
+ "regex",
+ "rfd",
+ "rust-embed",
+ "serde",
+ "serde_json",
+ "sys-locale",
+ "sysinfo",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+ "url",
+ "uuid 1.26.1",
+ "windows",
+ "winresource",
+ "zbus",
+]
+
+[[package]]
 name = "open"
 version = "5.4.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"

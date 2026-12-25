@@ -95,6 +95,7 @@ pub(super) fn from_glfw(code: i64) -> Option<String> {
         267 => "page.down".to_string(),
         268 => "home".to_string(),
         269 => "end".to_string(),
+        280 => "caps.lock".to_string(),
         290..=314 => format!("f{}", code - 289),
         320..=329 => format!("keypad.{}", code - 320),
         330 => "keypad.decimal".to_string(),

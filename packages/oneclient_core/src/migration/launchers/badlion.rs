@@ -66,9 +66,8 @@ pub async fn detect_at(root: &Path) -> LauncherResult<Option<ExternalDetection>>
         .await
         .unwrap_or(Value::Null);
 
-    let configured_dir =
-        super::json_path(&config["client_mc_path"]).filter(|dir| super::there_or_unplugged(dir));
-    let game_dir = match configured_dir {
+    // Even when it's gone: another folder would hold another game's files
+    let game_dir = match super::json_path(&config["client_mc_path"]) {
         Some(dir) => dir,
         None => match logged_game_dir(root).await {
             Some(dir) => dir,

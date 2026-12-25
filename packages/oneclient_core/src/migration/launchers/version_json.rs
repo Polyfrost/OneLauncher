@@ -252,7 +252,12 @@ pub(super) fn looks_like_game_version(text: &str) -> bool {
 /// do not count: the game's own numbering starts at 1 or above 20
 pub(super) fn game_version_in_id(id: &str) -> Option<String> {
     // `1.21.11-pre1` is a version of its own, older than 1.21.11
-    if looks_like_game_version(id) && id.ends_with(|c: char| c.is_ascii_digit()) {
+    let early = ["-pre", "-rc", "-snapshot-"].iter().any(|kind| {
+        id.split_once(kind).is_some_and(|(base, number)| {
+            looks_like_game_version(base) && number.parse::<u32>().is_ok()
+        })
+    });
+    if early {
         return Some(id.to_string());
     }
     id.split(|c: char| c.is_whitespace() || c == '-' || c == '_')

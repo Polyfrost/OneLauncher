@@ -1,3 +1,4 @@
+use accesskit::Toggled;
 use freya::{
     animation::{AnimColor, AnimNum, AnimatedValue, Ease, Function, use_animation_transition},
     prelude::*,
@@ -19,6 +20,19 @@ pub fn checkbox_labeled(value: State<bool>, text: impl Into<Box<str>>) -> impl I
         value,
         label: Some(text.into()),
         on_press: (move |()| v.toggle()).into(),
+        disabled: false,
+    }
+}
+
+pub fn checkbox_with(
+    value: State<bool>,
+    text: impl Into<Box<str>>,
+    on_press: impl Into<EventHandler<()>>,
+) -> impl IntoElement {
+    Check {
+        value,
+        label: Some(text.into()),
+        on_press: on_press.into(),
         disabled: false,
     }
 }
@@ -89,6 +103,7 @@ impl Component for Check {
             .a11y_id(a11y_id)
             .a11y_focusable(!disabled)
             .a11y_role(AccessibilityRole::CheckBox)
+            .a11y_builder(move |node| node.set_toggled(Toggled::from(checked)))
             .maybe(!disabled, |el| {
                 el.cursor(CursorIcon::Pointer).on_press(move |_| {
                     on_press.call(());

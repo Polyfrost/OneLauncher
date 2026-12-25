@@ -4,7 +4,7 @@ use oneclient_common::paths as common_paths;
 use oneclient_common::strip_formatting;
 use serde_json::Value;
 
-const PACK_META: &str = "pack.mcmeta";
+pub const PACK_META: &str = "pack.mcmeta";
 const PACK_ICON: &str = "pack.png";
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]

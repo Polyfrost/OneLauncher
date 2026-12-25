@@ -72,7 +72,6 @@ pub struct Handoff {
     pub created_at: i64,
     pub active: String,
     pub profiles: Vec<HandoffProfile>,
-    pub global: Vec<FileOp>,
     pub unmatched: Vec<String>,
 }
 
@@ -165,7 +164,6 @@ pub fn handoff(
         created_at: chrono::Utc::now().timestamp(),
         active: plan.active.clone(),
         profiles,
-        global: plan.global.clone(),
         unmatched: plan.unmatched.clone(),
     }
 }
@@ -185,25 +183,6 @@ const KEPT_OPTIONS: &[&str] = &[
     "textureFiltering",
     "guiScale",
 ];
-
-/// The other client's `options.txt` was copied over before the handoff; its
-/// values for [`KEPT_OPTIONS`] are named in the handoff so the game keeps
-/// them rather than putting its own first-start defaults on
-fn keep_copied_options(handoff: &mut Handoff, options: &str) {
-    let kept: Vec<(String, String)> = options
-        .lines()
-        .filter_map(|line| line.split_once(':'))
-        .filter(|(key, _)| KEPT_OPTIONS.contains(key))
-        .map(|(key, value)| (key.to_string(), value.trim().to_string()))
-        .collect();
-    if !kept.is_empty() {
-        handoff.global.push(FileOp::SetLines {
-            path: "options.txt".into(),
-            sep: ":".into(),
-            pairs: kept,
-        });
-    }
-}
 
 /// Beside the handoffs: the [`KEPT_OPTIONS`] that came with a copied
 /// `options.txt`, one per line, for launchers that leave no handoff
@@ -256,10 +235,7 @@ pub async fn hand_over(
     if profiles.is_empty() {
         return Ok(());
     }
-    let mut handoff = handoff(launcher, profiles, mc_version);
-    if let Ok(options) = polyio::read_to_string(game_dir.join("options.txt")).await {
-        keep_copied_options(&mut handoff, &options);
-    }
+    let handoff = handoff(launcher, profiles, mc_version);
     let path = handoff_path(game_dir, launcher);
     make_room_inside(game_dir, &path).await?;
     polyio::write_atomic(&path, serde_json::to_vec_pretty(&handoff)?).await?;

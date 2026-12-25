@@ -197,7 +197,6 @@ pub struct PlannedProfile {
 #[serde(rename_all = "camelCase")]
 pub struct SettingsPlan {
     pub profiles: Vec<PlannedProfile>,
-    pub global: Vec<FileOp>,
     pub active: String,
     pub unmatched: Vec<String>,
 }

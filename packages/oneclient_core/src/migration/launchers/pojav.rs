@@ -21,7 +21,6 @@ use super::{
 const GAME_DIR: &str = ".minecraft";
 const PROFILES: &str = "launcher_profiles.json";
 
-/// The launcher folder holding `.minecraft`, or that `.minecraft` itself
 pub fn looks_like_root(root: &Path) -> bool {
     launcher_dir(root).is_some()
 }
@@ -69,15 +68,11 @@ pub async fn detect_at(root: &Path) -> LauncherResult<Option<ExternalDetection>>
             instances.push(instance);
         }
     }
-    instances.sort_by_key(|instance| std::cmp::Reverse(instance.hints.last_played));
-    tracing::info!(instances = instances.len(), "detected PojavLauncher");
-
-    Ok(Some(ExternalDetection {
-        launcher: ExternalLauncher::Pojav,
-        root: base,
+    Ok(Some(ExternalDetection::by_last_played(
+        ExternalLauncher::Pojav,
+        &base,
         instances,
-        problem: None,
-    }))
+    )))
 }
 
 async fn read_profile(base: &Path, id: &str, profile: &Value) -> Option<ExternalInstance> {

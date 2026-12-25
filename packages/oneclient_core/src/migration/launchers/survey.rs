@@ -18,7 +18,6 @@ pub use tokio_util::sync::CancellationToken;
 use super::parts::{is_world_terrain, other_name, world_terrain};
 use super::{ExternalInstance, Part};
 
-/// One part as found in the picked instances
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PartFinding {
     pub part: Part,
@@ -32,9 +31,7 @@ pub struct PartFinding {
     /// What copying it takes, every destination counted; `None` until
     /// measured
     pub bytes: Option<u64>,
-    /// How many of the instances have any of it
     pub instances: usize,
-    /// For [`Part::Other`], the name of everything it holds
     pub names: Vec<String>,
     /// For [`Part::Other`] once measured, all of it with its size, largest
     /// first
@@ -54,7 +51,6 @@ impl ImportSurvey {
         self.findings.iter().find(|f| f.part == part)
     }
 
-    /// The parts that were found
     pub fn parts(&self) -> impl Iterator<Item = Part> + '_ {
         self.findings.iter().map(|f| f.part)
     }
@@ -79,7 +75,6 @@ pub async fn survey_counts(instances: &[ExternalInstance]) -> ImportSurvey {
         .unwrap_or_default()
 }
 
-/// Counts and sizes; sizes stay `None` if `cancel` fires first
 pub async fn survey_sizes(
     instances: &[ExternalInstance],
     cancel: CancellationToken,
@@ -150,7 +145,6 @@ fn has_entries(path: &Path) -> bool {
     std::fs::read_dir(path).is_ok_and(|mut entries| entries.next().is_some())
 }
 
-/// Whether a far-terrain folder is one of a world's own
 fn in_a_world(location: &Path) -> bool {
     let mut last: Vec<String> = location
         .iter()
@@ -162,7 +156,6 @@ fn in_a_world(location: &Path) -> bool {
     is_world_terrain(&last.join("/"))
 }
 
-/// The things one location of a part holds, as keys to count once each
 fn items_in(part: Part, location: &Path) -> Vec<String> {
     // Resolving every file's real path is slow on Windows: the location's
     // is resolved once and what is under it is named from there
@@ -197,7 +190,6 @@ fn items_in(part: Part, location: &Path) -> Vec<String> {
                 "journeymap" => vec![location.join("data/sp"), location.join("data/mp")],
                 "voxelmap" => vec![location.join("cache")],
                 "wwaypoints" => vec![location.join("worlds")],
-                // One folder per version of its cache
                 "wworldmap" => entries(location).iter().map(|e| e.path()).collect(),
                 ".voxy" if location.join("saves").is_dir() => vec![location.join("saves")],
                 "mamiyaotaru" => vec![location.join("voxelmap")],
@@ -228,7 +220,6 @@ fn items_in(part: Part, location: &Path) -> Vec<String> {
             })
             .map(|e| path_key(&e.path()))
             .collect(),
-        // Some players sort them into folders
         Part::Screenshots => files_under(location, ITEM_DEPTH, &[])
             .iter()
             .filter(|p| {
@@ -269,7 +260,6 @@ fn items_in(part: Part, location: &Path) -> Vec<String> {
             .map(|p| path_key(&p))
             .collect(),
         Part::Other => vec![path_key(location)],
-        // Counted per instance, not per thing
         Part::Servers | Part::Settings | Part::ModSettings | Part::ClientSettings => Vec::new(),
     }
 }
@@ -370,7 +360,6 @@ fn count_part(part: Part, instances: &[ExternalInstance]) -> Option<PartFinding>
                     if part != Part::Other {
                         seen.extend(items);
                     } else if !items.is_empty() {
-                        // Picked by name, one for every instance's copy
                         let name = other_name(instance, &location);
                         if !names.iter().any(|n| n.eq_ignore_ascii_case(&name)) {
                             names.push(name);
@@ -424,7 +413,6 @@ fn largest_other(
     by_name
 }
 
-/// Parts whose size is their folders' size
 fn walked(part: Part) -> bool {
     !matches!(part, Part::Mods | Part::ClientSettings)
 }
@@ -435,14 +423,12 @@ fn walked(part: Part) -> bool {
 /// new
 const SIZE_FRESH: Duration = Duration::from_secs(10 * 60);
 
-/// Folder sizes this session, by the path they were measured at
 static SIZES: LazyLock<Mutex<HashMap<PathBuf, (Instant, u64)>>> = LazyLock::new(Default::default);
 
 /// One walk at a time: the screen measures every pick and the ones that
 /// stay instances at once, and the second finds the first's sizes kept
 static WALKING: Mutex<()> = Mutex::new(());
 
-/// The size of each folder, by its path; `None` once `cancel` fires
 fn measure(folders: &[PathBuf], cancel: &CancellationToken) -> Option<HashMap<PathBuf, u64>> {
     let _walking = WALKING.lock().unwrap_or_else(PoisonError::into_inner);
     let mut known: HashMap<PathBuf, u64> = HashMap::new();
@@ -472,7 +458,6 @@ fn measure(folders: &[PathBuf], cancel: &CancellationToken) -> Option<HashMap<Pa
     Some(known)
 }
 
-/// Folders still to be read, each with the root it counts towards
 struct Walk {
     pending: Vec<(PathBuf, usize)>,
     /// Workers reading a folder now, which may add more
@@ -558,7 +543,6 @@ fn walk_worker(
             } else if meta.is_file() {
                 bytes = bytes.saturating_add(meta.len());
             } else {
-                // A link or junction: what it points at
                 match std::fs::metadata(entry.path()) {
                     Ok(target) if target.is_file() => bytes = bytes.saturating_add(target.len()),
                     Ok(target) if target.is_dir() => links.push((entry.path(), key(&entry.path()))),

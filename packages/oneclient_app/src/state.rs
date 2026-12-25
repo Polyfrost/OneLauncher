@@ -521,7 +521,6 @@ impl LaunchBlock {
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct GameState {
-    // Imports can write to the game folder shared by several versions.
     pub importing: bool,
     pub stages: HashMap<i64, LaunchStage>,
     pub error: Option<String>,

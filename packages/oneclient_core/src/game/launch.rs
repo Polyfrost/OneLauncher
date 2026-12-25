@@ -114,12 +114,10 @@ pub struct LaunchText {
     pub complete_title: fn() -> String,
     pub failed: fn(&str, &str) -> String,
     pub bundles_late_title: fn() -> String,
-    /// Takes the names of the bundles
     pub bundles_late_body: fn(&str) -> String,
     pub bundles_late_wait: fn() -> String,
     pub bundles_late_play: fn() -> String,
     pub bundles_missing_title: fn() -> String,
-    /// Takes the names of the bundles
     pub bundles_missing_body: fn(&str) -> String,
 }
 

@@ -1,6 +1,3 @@
-//! "These mods are known to cause issues", asked when going on with mods
-//! that would come along
-
 use std::collections::HashSet;
 
 use freya::prelude::*;
@@ -78,7 +75,6 @@ pub(super) fn must_ask(ctx: &ImportCtx, source: &SourcePlan) -> bool {
 #[derive(PartialEq)]
 pub(super) struct KnownIssues {
     pub(super) check: Option<ImportBadModCheck>,
-    /// Goes on, leaving the files with these hashes behind
     pub(super) on_continue: EventHandler<HashSet<String>>,
     pub(super) on_close: EventHandler<()>,
 }
@@ -232,7 +228,6 @@ impl Component for KnownIssues {
 }
 
 const NAME_HEIGHT: f32 = 30.;
-/// Past this the names scroll
 const NAMES_MAX: f32 = NAME_HEIGHT * 6.5;
 
 fn name_row(name: &str) -> Element {

@@ -89,7 +89,6 @@ fn community_folders() -> Vec<PathBuf> {
     .collect()
 }
 
-/// PCL writes its own folder into each version it ran
 fn has_pcl_versions(game_dir: &Path) -> bool {
     std::fs::read_dir(game_dir.join("versions")).is_ok_and(|mut entries| {
         entries.any(|entry| entry.is_ok_and(|e| e.path().join(PCL_DIR).is_dir()))
@@ -109,7 +108,6 @@ pub fn default_roots() -> Vec<PathBuf> {
     roots
 }
 
-/// The launcher's folder (`PCL/` next to `.minecraft`) or a game folder
 pub fn looks_like_root(root: &Path) -> bool {
     root.join(PCL_DIR).join("Setup.ini").is_file()
         || root.join(PCL_DIR).join("config.v1.yml").is_file()

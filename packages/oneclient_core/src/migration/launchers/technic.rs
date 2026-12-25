@@ -29,7 +29,6 @@ pub fn default_root() -> Option<PathBuf> {
     looks_like_root(&root).then_some(root)
 }
 
-/// `settings.json` can move everything with `directory`
 fn relocated(base: &Path) -> Option<PathBuf> {
     let text = std::fs::read_to_string(base.join("settings.json")).ok()?;
     let json: Value = serde_json::from_str(&text).ok()?;
@@ -60,15 +59,11 @@ pub async fn detect_at(root: &Path) -> LauncherResult<Option<ExternalDetection>>
             instances.push(instance);
         }
     }
-    instances.sort_by_key(|instance| instance.name.to_lowercase());
-    tracing::info!(instances = instances.len(), "detected Technic Launcher");
-
-    Ok(Some(ExternalDetection {
-        launcher: ExternalLauncher::Technic,
-        root: root.to_path_buf(),
+    Ok(Some(ExternalDetection::by_name(
+        ExternalLauncher::Technic,
+        root,
         instances,
-        problem: None,
-    }))
+    )))
 }
 
 /// `%MODPACKS%\<slug>` and `launcher\...` are relative to the root;

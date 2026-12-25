@@ -59,7 +59,6 @@ impl Component for FeaturesRow {
                     }
                     Err(err) => Err(err),
                 };
-                // Only the latest question's answer counts
                 if *asked.peek() == ask {
                     preview.set(match result {
                         Ok(found) => Preview::from(found),
@@ -74,8 +73,6 @@ impl Component for FeaturesRow {
         let on = self.on;
         let mutation = use_cluster_mutation();
         let pending = mutation_is_running(&mutation);
-        // What the last attempt tried to do, so a failure can say which and
-        // try that again
         let mut attempted = use_state(|| None::<bool>);
         let error = mutation_error(&mutation);
         let failed = error.is_some().then(|| *attempted.read()).flatten();
@@ -151,8 +148,6 @@ impl Component for FeaturesRow {
     }
 }
 
-/// A failure that more likely than not came from the connection: downloads
-/// are what turning the features on mostly does
 fn looks_like_network(error: &str) -> bool {
     let error = error.to_ascii_lowercase();
     [
@@ -182,30 +177,25 @@ enum Busy {
     Content,
 }
 
-/// What turning the features off does to the loader, in words
 #[derive(Clone, Debug, PartialEq)]
 enum LoaderAfter {
     Back(String),
     Stays(String),
 }
 
-/// Whether the features could come back on after turning them off
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Again {
     Yes,
     No,
-    /// Could not be checked: it will be when they are turned back on
     Unknown,
 }
 
-/// The dialog's fresh look at what turning the features off does
 #[derive(Clone, Debug, PartialEq)]
 enum Preview {
     Checking,
     /// The check itself failed: nothing is promised, and Turn off waits
     /// for a check that works
     Failed,
-    /// `loader` is `None` when turning them on switched nothing
     Ready {
         loader: Option<LoaderAfter>,
         again: Again,
@@ -228,17 +218,11 @@ impl From<DisablePreview> for Preview {
     }
 }
 
-/// The dialog's words beyond its first sentence, and what it lets the
-/// player do
 #[derive(Debug, PartialEq)]
 struct DialogCopy {
-    /// What happens to the loader, or that it is being (or couldn't be)
-    /// worked out
     loader: Option<String>,
-    /// Whether they can come back on; only said once it is known
     again: Option<String>,
     can_confirm: bool,
-    /// Offer to check again
     retry: bool,
 }
 
@@ -267,7 +251,6 @@ fn dialog_copy(name: &str, preview: &Preview, busy: bool) -> DialogCopy {
                     &[&name, loader],
                 ),
             }),
-            // "Any time" only when that is known to be true
             again: Some(
                 match again {
                     Again::Yes => t("oneclient.cluster.settings.features.confirm.again"),
@@ -293,24 +276,18 @@ struct FeaturesView {
     on: bool,
     pending: bool,
     busy: Option<Busy>,
-    /// The last change failed: `true` when it was turning them on
     failed: Option<bool>,
-    /// That failure looks like the connection's
     offline: bool,
     confirming: bool,
-    /// What turning them off does, checked as the dialog opened
     preview: Preview,
     on_press: EventHandler<()>,
     on_retry: EventHandler<()>,
-    /// Checks what turning them off does again, after that failed
     on_check_again: EventHandler<()>,
     on_cancel: EventHandler<()>,
     on_confirm: EventHandler<()>,
 }
 
 impl FeaturesView {
-    /// The row's second line: what the switch does, or why it can't be
-    /// used right now, never only in a tooltip
     fn description(&self) -> String {
         if self.support == FeatureSupport::BuiltIn {
             return t("oneclient.cluster.settings.features.builtin").to_owned();
@@ -364,7 +341,6 @@ impl FeaturesView {
                 "oneclient.cluster.settings.features.wrong_loader",
                 &[&self.loader, &self.version, supported],
             ),
-            // One line, like the rows it turns into while switching
             FeatureSupport::SupportedWithLoaderSwitch(loader) => tf(
                 "oneclient.cluster.settings.features.description_switch",
                 &[&loader_name(*loader)],
@@ -400,8 +376,6 @@ impl Component for FeaturesView {
         };
         let anchor = use_tooltip_anchor(tooltip, TooltipPlacement::Bottom);
 
-        // Every state's control sits in the same box, so the row keeps its
-        // height as the switch goes from off to adding to on
         let slot = |control: Element| -> Element {
             rect()
                 .height(Size::px(32.))
@@ -413,7 +387,6 @@ impl Component for FeaturesView {
         };
         let name = t("oneclient.cluster.settings.features.title").to_owned();
         let control: Element = if built_in {
-            // On, and staying on: the accent, a lock, and the words
             switch_a11y(rect(), true, false, Some(name.clone()))
                 .horizontal()
                 .cross_align(Alignment::Center)
@@ -442,7 +415,6 @@ impl Component for FeaturesView {
                 )
                 .into_element()
         } else if self.pending {
-            // Where it is going, while it gets there
             switch_a11y(rect(), !self.on, false, Some(name.clone()))
                 .a11y_builder(|node| node.set_busy())
                 .horizontal()
@@ -495,7 +467,6 @@ impl Component for FeaturesView {
     }
 }
 
-/// A switch drawn in a state it can't be moved out of right now
 fn static_switch(on: bool, opacity: f32) -> Element {
     rect()
         .width(Size::px(40.))
@@ -537,7 +508,6 @@ impl FeaturesView {
         let close = self.on_cancel.clone();
         let cancel = self.on_cancel.clone();
         let confirm = self.on_confirm.clone();
-        // The instance's name stands out in the sentence
         let body = t("oneclient.cluster.settings.features.confirm.body");
         let (before, after) = body.split_once("%s").unwrap_or((body, ""));
         let mut text = paragraph()
@@ -555,7 +525,6 @@ impl FeaturesView {
         for sentence in [copy.loader, copy.again].into_iter().flatten() {
             text = text.span(Span::new(format!(" {sentence}")));
         }
-        // Turning off waits for a fresh look at what it does
         let can_confirm = copy.can_confirm;
         let check_again = self.on_check_again.clone();
         let checking = self.preview == Preview::Checking;
@@ -610,8 +579,6 @@ impl FeaturesView {
                                     .content(Content::Flex)
                                     .cross_align(Alignment::Center)
                                     .spacing(8.)
-                                    // The check's state where the eye ends up,
-                                    // beside the button it holds back
                                     .child(
                                         rect()
                                             .horizontal()
@@ -677,8 +644,6 @@ impl Component for FocusOnOpen {
     }
 }
 
-/// "OneClient features" beside an instance's name while they are on: the
-/// same mark as everywhere else, and a way to the switch
 pub(crate) fn features_chip(cluster_id: i64) -> Element {
     Button::new()
         .small()

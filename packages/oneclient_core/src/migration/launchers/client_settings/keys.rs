@@ -1,7 +1,3 @@
-//! Key names between LWJGL 2's (`KEY_V`, Lunar), GLFW codes (Dawn) and the
-//! `key.keyboard.v` translation keys OneConfig and modern Minecraft save
-
-/// `KEY_V` → `key.keyboard.v`; `None` for unbound or unknown keys
 pub(super) fn from_lwjgl(name: &str) -> Option<String> {
     let name = name.trim().strip_prefix("KEY_")?;
     let mapped = match name {
@@ -68,7 +64,6 @@ pub(super) fn from_lwjgl(name: &str) -> Option<String> {
     Some(format!("key.keyboard.{mapped}"))
 }
 
-/// A GLFW key code → `key.keyboard.*`; `0` and negatives are unbound
 pub(super) fn from_glfw(code: i64) -> Option<String> {
     let name = match code {
         32 => "space".to_string(),

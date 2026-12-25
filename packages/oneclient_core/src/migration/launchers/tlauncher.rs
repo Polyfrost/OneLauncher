@@ -90,7 +90,6 @@ async fn read_properties(path: &Path) -> HashMap<String, String> {
         .unwrap_or_default()
 }
 
-/// The game folder a settings file names, or the default `.minecraft`
 fn game_dir(props: &HashMap<String, String>, base: &Path) -> Option<PathBuf> {
     match props
         .get("minecraft.gamedir")
@@ -134,8 +133,6 @@ fn shared_settings(props: &HashMap<String, String>, memory_key: &str) -> Externa
         ..ExternalSettings::default()
     }
 }
-
-// --------------------------------------------------------------- TLauncher
 
 pub fn default_root() -> Option<PathBuf> {
     system_dir().filter(|dir| dir.join(TL_SETTINGS).is_file())
@@ -196,29 +193,19 @@ pub async fn detect_at(root: &Path) -> LauncherResult<Option<ExternalDetection>>
                 instance.name = name.to_string();
             }
             if pack["modpackMemory"].as_bool() == Some(true) {
-                instance.settings.mem_max = pack["memory"]
-                    .as_u64()
-                    .and_then(|mb| u32::try_from(mb).ok())
-                    .filter(|mb| *mb >= 512);
+                instance.settings.mem_max = super::json_memory(&pack["memory"]);
             }
             instance.hints.client_profile = false;
-            // The version's own files, not the game's
             instance.layout.exclude = version_json::version_files(&id);
         }
         instances.push(instance);
     }
-    instances.sort_by_key(|instance| std::cmp::Reverse(instance.hints.last_played));
-    tracing::info!(instances = instances.len(), "detected TLauncher");
-
-    Ok(Some(ExternalDetection {
-        launcher: ExternalLauncher::TLauncher,
-        root: root.to_path_buf(),
+    Ok(Some(ExternalDetection::by_last_played(
+        ExternalLauncher::TLauncher,
+        root,
         instances,
-        problem: None,
-    }))
+    )))
 }
-
-// --------------------------------------------------------- Legacy Launcher
 
 pub fn default_legacy_roots() -> Vec<PathBuf> {
     let Some(system) = system_dir() else {
@@ -284,18 +271,13 @@ pub async fn detect_legacy_at(root: &Path) -> LauncherResult<Option<ExternalDete
         instance.settings = settings.clone();
         instances.push(instance);
     }
-    instances.sort_by_key(|instance| std::cmp::Reverse(instance.hints.last_played));
-    tracing::info!(instances = instances.len(), "detected Legacy Launcher");
-
-    Ok(Some(ExternalDetection {
-        launcher: ExternalLauncher::LegacyLauncher,
-        root: root.to_path_buf(),
+    Ok(Some(ExternalDetection::by_last_played(
+        ExternalLauncher::LegacyLauncher,
+        root,
         instances,
-        problem: None,
-    }))
+    )))
 }
 
-/// `home/<id>` or `home/<family>` when the version got a folder of its own
 async fn legacy_game_dir(
     game_dir: &Path,
     versions_dir: &Path,

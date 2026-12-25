@@ -238,7 +238,6 @@ pub(super) fn import_rows(
         let jobs: Vec<&PlannedImport<'_>> =
             planned.iter().filter(|j| j.source == source.id).collect();
         let name = source_label(source, &bringing);
-        // Most recently played first
         for job in jobs.iter().rev() {
             if let Some(target) = job.into {
                 rows.push((
@@ -356,8 +355,6 @@ fn source_label(source: &SourcePlan, bringing: &[&SourcePlan]) -> String {
     install_label(source.launcher, &source.id, twins)
 }
 
-/// "Screenshots, replays": the first part as it is named, the rest in
-/// sentence case
 pub(crate) fn parts_list(
     parts: &[oneclient_core::Part],
     launcher: oneclient_core::ExternalLauncher,
@@ -372,7 +369,6 @@ pub(crate) fn parts_list(
             }
             let mut chars = name.chars();
             match chars.next() {
-                // Keep names that start with a name ("Lunar Client HUD")
                 Some(first) if !name.starts_with(launcher.display_name()) => {
                     first.to_lowercase().chain(chars).collect()
                 }

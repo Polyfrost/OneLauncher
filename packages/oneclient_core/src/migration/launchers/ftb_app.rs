@@ -19,7 +19,6 @@ use super::{
     ExternalDetection, ExternalInstance, ExternalLauncher, ExternalSettings, LinkedPack, java,
 };
 
-/// The FTB App's own files inside an instance folder
 const INSTANCE_EXCLUDE: &[&str] = &[
     "instance.json",
     "instance.json.bak",
@@ -49,18 +48,13 @@ pub fn looks_like_root(root: &Path) -> bool {
     instances_dir(root).is_dir() && (root.join("storage").is_dir() || root.join("bin").is_dir())
 }
 
-/// `instanceLocation` in the settings, or `instances/`
 fn instances_dir(root: &Path) -> PathBuf {
     ["storage/settings.json", "bin/settings.json"]
         .iter()
         .find_map(|file| {
             let text = std::fs::read_to_string(root.join(file)).ok()?;
             let json: Value = serde_json::from_str(&text).ok()?;
-            json["instanceLocation"]
-                .as_str()
-                .filter(|dir| !dir.trim().is_empty())
-                .map(super::tidy_path)
-                .filter(|dir| dir.is_dir())
+            super::json_path(&json["instanceLocation"]).filter(|dir| dir.is_dir())
         })
         .unwrap_or_else(|| root.join("instances"))
 }
@@ -74,23 +68,16 @@ pub async fn detect_at(root: &Path) -> LauncherResult<Option<ExternalDetection>>
     let categories = read_categories(&instances_dir).await;
 
     let mut instances = Vec::new();
-    for dir in super::subfolders(&instances_dir).await {
-        let Some(json) = super::read_json_file(&dir.join("instance.json")).await else {
-            continue;
-        };
+    for (dir, json) in super::json_in_subfolders(&instances_dir, "instance.json").await {
         if let Some(instance) = read_instance(&dir, &json, &categories).await {
             instances.push(instance);
         }
     }
-    instances.sort_by_key(|instance| instance.name.to_lowercase());
-    tracing::info!(instances = instances.len(), "detected FTB App");
-
-    Ok(Some(ExternalDetection {
-        launcher: ExternalLauncher::FtbApp,
-        root: root.to_path_buf(),
+    Ok(Some(ExternalDetection::by_name(
+        ExternalLauncher::FtbApp,
+        root,
         instances,
-        problem: None,
-    }))
+    )))
 }
 
 async fn read_categories(instances_dir: &Path) -> HashMap<String, String> {
@@ -150,30 +137,15 @@ async fn read_instance(
         .collect();
     instance.played_secs = json["totalPlayTime"].as_u64().unwrap_or(0) / 1000;
     instance.hints.last_played = super::parse_time(&json["lastPlayed"]);
-    if json["packType"].as_u64() == Some(CURSEFORGE_PACK)
-        && let (Some(project_id), Some(version_id)) = (
-            super::json_id(&json["id"]),
-            super::json_id(&json["versionId"]),
-        )
-    {
-        instance.linked_pack = Some(LinkedPack {
-            provider: ProviderId::CurseForge,
-            project_id,
-            version_id,
-        });
+    if json["packType"].as_u64() == Some(CURSEFORGE_PACK) {
+        instance.linked_pack =
+            LinkedPack::from_ids(ProviderId::CurseForge, &json["id"], &json["versionId"]);
     }
     instance.layout.exclude = INSTANCE_EXCLUDE.iter().map(|s| (*s).to_string()).collect();
 
     let mut settings = ExternalSettings {
-        mem_max: json["memory"]
-            .as_u64()
-            .and_then(|mb| u32::try_from(mb).ok())
-            .filter(|mb| *mb >= 512),
-        jvm_args: json["jvmArgs"]
-            .as_str()
-            .map(str::trim)
-            .filter(|args| !args.is_empty())
-            .map(str::to_string),
+        mem_max: super::json_memory(&json["memory"]),
+        jvm_args: super::json_text(&json["jvmArgs"]),
         ..ExternalSettings::default()
     };
     if json["embeddedJre"].as_bool() == Some(false)

@@ -173,7 +173,6 @@ fn java_plan(
 }
 
 impl ScannedContent {
-    /// Drops what the player chose to leave behind
     fn keep_parts(&mut self, parts: PartSet) {
         self.files.retain(|file| parts.wants(file.content_type));
         self.loose.retain(|(_, relative)| {
@@ -206,7 +205,6 @@ pub struct ImportChoices {
     /// existing cluster instead of creating one. Its mods and its own mod
     /// configs stay behind: the cluster brings its own
     pub into_cluster: Option<i64>,
-    /// What comes along; narrowed to what fits the destination on import
     pub parts: PartSet,
     /// Things in [`Part::Other`] that stay behind, named as the survey names
     /// them
@@ -341,8 +339,6 @@ fn source_gone(instance: &ExternalInstance, choices: &ImportChoices) -> bool {
     }
 }
 
-/// Merge into the selected OneClient version or create an isolated instance.
-/// Only temporary archive extractions may be moved instead of copied.
 #[tracing::instrument(skip(state, instance, progress), fields(name = %instance.name, launcher = instance.launcher.id()))]
 pub async fn import_instance(
     state: &Arc<LauncherState>,
@@ -622,7 +618,6 @@ async fn populate(
     status.stage("Setting up Java");
     let mut settings = instance.settings.clone();
     if choices.parts.is_empty() {
-        // Nothing comes along, so neither do commands that may point at files left behind
         settings.drop_commands();
     }
     let java_path = settle_java(
@@ -1155,7 +1150,6 @@ pub(super) async fn list_mod_files(game_dir: &Path) -> Vec<ModFile> {
     list_mods_in(&game_dir.join(ContentType::Mod.folder_name())).await
 }
 
-/// Every jar under a mods folder, version subfolders included
 pub(super) async fn list_mods_in(root: &Path) -> Vec<ModFile> {
     list_mods_checked(root).await.0
 }
@@ -1760,7 +1754,6 @@ pub(super) fn name_matches(name: &str, pattern: &str) -> bool {
     }
 }
 
-/// Whether `name` matches any of `patterns` (see [`name_matches`])
 pub(super) fn is_left_out(name: &str, patterns: &[String]) -> bool {
     patterns.iter().any(|pattern| name_matches(name, pattern))
 }
@@ -2122,7 +2115,6 @@ async fn copy_file(src: &Path, dst: &Path) -> Result<(), polyio::IOError> {
     result
 }
 
-/// A copy of `file` beside it, before something takes its place
 async fn keep_existing(file: &Path) -> Result<(), polyio::IOError> {
     let id = uuid::Uuid::new_v4();
     let kept = file.with_added_extension(format!("{id}.bak"));

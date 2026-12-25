@@ -1,6 +1,3 @@
-//! "Where are you coming from?" and "Find your launcher": picking the
-//! first source, and the cards and choices other screens reuse
-
 use freya::prelude::*;
 use oneclient_core::{ExternalDetection, ExternalLauncher, detect_external_folder};
 
@@ -22,26 +19,19 @@ const SUPPORTED_TILE_H: f32 = 40.;
 const SUPPORTED_GAP: f32 = 6.;
 const SUPPORTED_PAD: f32 = 10.;
 
-/// Everything a source card needs to start that source's screens
 #[derive(Clone)]
 pub(crate) struct Starter {
     pub(crate) plan: State<ImportPlan>,
     pub(crate) direction: State<Option<f32>>,
     pub(crate) items: std::sync::Arc<[ClusterBundles]>,
-    /// OneClient's versions are known, so defaults can be worked out
     pub(crate) ready: bool,
-    /// Why the last folder picked could not be read
     pub(crate) folder_error: State<Option<String>>,
-    /// What the instance screens keep while showing one source; a new
-    /// source starts without them
     pub(crate) search: State<String>,
     pub(crate) menu: State<Option<ImportKey>>,
     pub(crate) show_unsupported: State<bool>,
 }
 
 impl Starter {
-    /// Picks `detection` from `on` (and goes on to its instances when the
-    /// step is ready)
     pub(crate) fn start(&self, detection: &ExternalDetection, on: Stage) {
         let mut plan = self.plan;
         let mut direction = self.direction;
@@ -87,7 +77,6 @@ pub(crate) fn highlighted(sources: &[ExternalDetection], plan: &ImportPlan) -> O
         .filter(|first| sources.iter().any(|d| source_id(d) == *first))
 }
 
-/// The readable install played most recently, featured or not
 pub(crate) fn played_last(sources: &[ExternalDetection]) -> Option<&ExternalDetection> {
     sources
         .iter()
@@ -114,8 +103,6 @@ fn grid_card_height() -> f32 {
     card_height(height, onboarding_dense())
 }
 
-/// Cards in rows, the last row's cards from the left like any other
-/// `cards` in rows, slim ones when there are many launchers to keep in view
 pub(crate) fn card_rows(cards: Vec<PickCard>, compact: bool) -> Vec<Element> {
     let height = if compact {
         SLIM_CARD_HEIGHT
@@ -135,14 +122,12 @@ pub(crate) fn card_rows(cards: Vec<PickCard>, compact: bool) -> Vec<Element> {
     rows_at_height(cards, height)
 }
 
-/// Keeps more detected installs visible without shortening their names
 pub(crate) fn many_launchers(count: usize) -> bool {
     count > 5
 }
 
 fn rows_at_height(cards: Vec<Element>, height: f32) -> Vec<Element> {
     let width = Platform::get().current_window().root_size.read().width;
-    // Keep four choices balanced instead of leaving a single card on its own.
     let per_row = if width < 1000. || cards.len() == 4 {
         2
     } else {
@@ -175,8 +160,6 @@ fn rows_at_height(cards: Vec<Element>, height: f32) -> Vec<Element> {
     rows
 }
 
-/// A launcher found on this PC, as a card to pick; `folder` tells two
-/// installs of one launcher apart
 fn launcher_card(
     detection: &ExternalDetection,
     folder: Option<String>,
@@ -348,8 +331,6 @@ pub(crate) fn more_page(
         .into_element()
 }
 
-/// "Choose your launcher's folder": a way onward rather than a launcher,
-/// so a slim row in the column's width, with what went wrong last time
 pub(crate) fn folder_action(on_press: EventHandler<()>, error: Option<String>) -> Element {
     rect()
         .vertical()
@@ -417,7 +398,6 @@ impl Component for FolderAlert {
     }
 }
 
-/// What went wrong, in a red-edged box so it is seen where it appears
 pub(crate) fn error_notice(text: String) -> Rect {
     rect()
         .horizontal()
@@ -446,8 +426,6 @@ pub(crate) fn error_notice(text: String) -> Rect {
         )
 }
 
-/// The launchers OneClient reads that were not found on this PC, by name,
-/// so a player can find theirs at a glance
 pub(crate) fn missing_launchers(sources: &[ExternalDetection]) -> Vec<ExternalLauncher> {
     let mut missing: Vec<ExternalLauncher> = ExternalLauncher::ALL
         .iter()
@@ -458,7 +436,6 @@ pub(crate) fn missing_launchers(sources: &[ExternalDetection]) -> Vec<ExternalLa
     missing
 }
 
-/// Three across, two on narrow windows so launcher names fit
 fn supported_columns() -> usize {
     if onboarding_compact() { 2 } else { 3 }
 }
@@ -493,7 +470,6 @@ pub(crate) fn supported_section(
                     },
                 ));
             }
-            // A short last row keeps the columns of the rows above
             for _ in chunk.len()..per_row {
                 line = line.child(rect().width(Size::flex(1.)));
             }
@@ -539,7 +515,6 @@ pub(crate) fn supported_section(
     )
 }
 
-/// A supported launcher that was not found: picking it asks for its folder
 #[derive(PartialEq)]
 struct SupportedTile {
     launcher: ExternalLauncher,
@@ -613,8 +588,6 @@ pub(crate) enum PickLogo {
     Icon(IconType),
 }
 
-/// One choice on the "where are you coming from" pages. Pressing it goes
-/// on at once; the one Next would go into is highlighted
 #[derive(PartialEq)]
 pub(crate) struct PickCard {
     pub(crate) logo: PickLogo,
@@ -622,9 +595,7 @@ pub(crate) struct PickCard {
     pub(crate) meta: String,
     pub(crate) active: bool,
     pub(crate) badge: Option<String>,
-    /// A way onward rather than a launcher: drawn quieter
     pub(crate) ghost: bool,
-    /// Found but unreadable: shown, not pickable
     pub(crate) disabled: bool,
     pub(crate) on_press: EventHandler<()>,
 }
@@ -813,7 +784,6 @@ fn pick_card(
         )
 }
 
-/// Every choice here goes on at once, so each ends in a chevron
 fn chevron(strong: bool) -> Element {
     rect()
         .center()
@@ -831,11 +801,8 @@ fn chevron(strong: bool) -> Element {
         .into_element()
 }
 
-/// Not importing anything: under an "or" rule, a card in the same style as
-/// the launchers, so it is a real answer and clearly a separate one
 #[derive(PartialEq)]
 pub(crate) struct FreshChoice {
-    /// It was the answer last time
     pub(crate) active: bool,
     pub(crate) on_press: EventHandler<()>,
 }
@@ -904,7 +871,6 @@ impl Component for FreshChoice {
                             .height(Size::px(if compact { 64. } else { 80. }))
                             .content(Content::Flex)
                             .cross_align(Alignment::Center)
-                            // The launcher cards' own insets, so the logos and names line up
                             .spacing(if compact { 12. } else { 14. })
                             .padding(Gaps::new_symmetric(0., if compact { 14. } else { 18. }))
                             .corner_radius(rounded(16.))
@@ -958,20 +924,13 @@ impl Component for FreshChoice {
     }
 }
 
-/// What a folder the player picked turned out to be
 #[derive(Debug)]
 pub(crate) enum FolderPick {
-    /// A launcher install with something that can come over
     Usable(ExternalDetection),
-    /// Not a launcher OneClient reads
     NotLauncher,
-    /// Another launcher's install than the one the player named
     OtherLauncher(ExternalLauncher),
-    /// It could not be read
     Unreadable,
-    /// The launcher's, with no instances in it
     Empty(ExternalLauncher),
-    /// The launcher's, but none of its instances can come over
     UnsupportedOnly(ExternalLauncher),
 }
 
@@ -1002,8 +961,6 @@ pub(crate) fn check_folder<E>(
     FolderPick::Usable(detection)
 }
 
-/// What the alert under the folder button says about `pick`; nothing for a
-/// usable one
 pub(crate) fn folder_message(
     pick: &FolderPick,
     wanted: Option<ExternalLauncher>,
@@ -1049,7 +1006,6 @@ pub(crate) fn pick_launcher_folder(
     wanted: Option<ExternalLauncher>,
 ) {
     let mut error = starter.folder_error;
-    // A new pick starts without the last one's message
     error.set_if_modified(None);
     let title = match wanted {
         Some(launcher) => tf(
@@ -1076,7 +1032,6 @@ pub(crate) fn pick_launcher_folder(
         let FolderPick::Usable(detection) = pick else {
             return;
         };
-        // The same install picked by hand is the one already listed
         let known = listed.iter().find(|d| d.covers(&detection)).cloned();
         let detection = match known {
             Some(known) => known,

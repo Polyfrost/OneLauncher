@@ -29,7 +29,6 @@ impl Component for OnboardingShell {
         let reduce_motion = use_state(|| false);
         let import_folder = use_state(|| None::<String>);
         let import_dedicated = use_state(|| false);
-        // Starting fresh is the default; importing is something the player picks
         let import_plan = use_state(crate::view::onboarding::ImportPlan::default);
         let import_extra = use_state(Vec::<oneclient_core::ExternalDetection>::new);
         let picks_location = use_state({
@@ -89,7 +88,6 @@ impl Component for OnboardingShell {
         });
 
         let chrome = *chrome_opacity.read();
-        // Compact import pages put the step indicators in the bottom row.
         let compact_import = matches!(route, Route::OnboardingImport {}) && onboarding_dense();
 
         rect()

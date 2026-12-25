@@ -30,17 +30,14 @@ pub const HANDOFF_DIR: &str = "oneclient/client-import";
 const SCREEN_W: f64 = 480.;
 const SCREEN_H: f64 = 270.;
 
-/// One HUD element as a box on the screen, every number a fraction of it
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct HudBox {
     pub kind: String,
-    /// What the element is called, short enough to fit on it
     pub label: String,
     pub x: f64,
     pub y: f64,
     pub w: f64,
     pub h: f64,
-    /// The OneClient HUD it becomes, which the game draws in its place
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hud: Option<String>,
     /// The point of it its position holds to, as fractions of its width
@@ -63,7 +60,6 @@ fn unscaled() -> f64 {
 pub struct HandoffProfile {
     #[serde(flatten)]
     pub plan: PlannedProfile,
-    /// The elements the profile shows, where it shows them
     pub preview: Vec<HudBox>,
 }
 
@@ -71,22 +67,15 @@ pub struct HandoffProfile {
 #[serde(rename_all = "camelCase")]
 pub struct Handoff {
     pub format: u32,
-    /// The client's name, as the player knows it
     pub source: String,
-    /// [`ExternalLauncher::id`]
     pub source_id: String,
-    /// Unix seconds
     pub created_at: i64,
-    /// The OneConfig profile that opens first
     pub active: String,
     pub profiles: Vec<HandoffProfile>,
-    /// Game options shared by all the profiles
     pub global: Vec<FileOp>,
-    /// Mods turned on in the client that OneClient has nothing for
     pub unmatched: Vec<String>,
 }
 
-/// The size of an element at scale 1, in GUI pixels, and what to call it
 fn element(kind: &HudKind) -> (f64, f64, &'static str) {
     match kind {
         HudKind::Fps => (44., 11., "FPS"),
@@ -154,7 +143,6 @@ pub fn hud_box(hud: &Hud) -> Option<HudBox> {
     })
 }
 
-/// The handoff bringing `profiles` from `launcher` over would leave
 pub fn handoff(
     launcher: ExternalLauncher,
     profiles: &[SettingsProfile],
@@ -182,7 +170,6 @@ pub fn handoff(
     }
 }
 
-/// The file a handoff from `launcher` waits in
 pub fn handoff_path(game_dir: &Path, launcher: ExternalLauncher) -> PathBuf {
     let mut path = game_dir.to_path_buf();
     path.extend(HANDOFF_DIR.split('/'));

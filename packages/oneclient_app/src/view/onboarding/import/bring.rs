@@ -1,6 +1,3 @@
-//! "What should come along?": what the picked instances hold, part by
-//! part, with one switch for all of it
-
 use freya::prelude::*;
 use oneclient_core::{ExternalLauncher, ImportSurvey, Part, PartFinding};
 
@@ -91,7 +88,6 @@ pub(crate) fn eligible_survey(all: &ImportSurvey, own: Option<&ImportSurvey>) ->
     }
 }
 
-/// The bytes the parts left on would copy
 pub(crate) fn copy_bytes(sizes: &ImportSurvey, source: &SourcePlan) -> u64 {
     sizes
         .findings
@@ -101,7 +97,6 @@ pub(crate) fn copy_bytes(sizes: &ImportSurvey, source: &SourcePlan) -> u64 {
         .sum()
 }
 
-/// What a part would copy: "Other files" without the single ones left out
 fn part_bytes(finding: &PartFinding, source: &SourcePlan) -> Option<u64> {
     let left: u64 = if finding.part == Part::Other && source.parts.contains(Part::Other) {
         finding
@@ -243,7 +238,6 @@ fn count_line(finding: &PartFinding, source: &SourcePlan) -> String {
             "oneclient.onboarding.import.bring.for_instances.one",
             "oneclient.onboarding.import.bring.for_instances.other",
         ),
-        // Never listed: the game's own setup asks about it
         Part::ClientSettings => String::new(),
         Part::Other => count_text(
             n,
@@ -253,8 +247,6 @@ fn count_line(finding: &PartFinding, source: &SourcePlan) -> String {
     }
 }
 
-/// How many it holds and what takes the most room ("72 items · mostly
-/// journeymap, .fabric"); `None` until measured, or for any other part
 fn other_line(finding: &PartFinding) -> Option<String> {
     if finding.part != Part::Other {
         return None;
@@ -280,7 +272,6 @@ fn other_line(finding: &PartFinding) -> Option<String> {
     ))
 }
 
-/// Named on the "Other files" row itself; the rest show when it is opened
 const OTHER_NAMED: usize = 3;
 
 /// Every pick goes into one of OneClient's versions and nothing found that
@@ -297,8 +288,6 @@ pub(crate) fn copies_nothing_now(ctx: &ImportCtx, source: &SourcePlan) -> bool {
         .any(|p| p.fits_main() && source.parts.contains(*p))
 }
 
-/// What "Everything we found" says in place of a size when nothing is on:
-/// the instances still come, or nothing does
 fn nothing_text(source: &SourcePlan) -> String {
     if source.selected().any(|(_, p)| p.main.is_none()) {
         t("oneclient.onboarding.import.bring.only_instances").to_string()
@@ -307,7 +296,6 @@ fn nothing_text(source: &SourcePlan) -> String {
     }
 }
 
-/// "For 2 new instances" in the middle of a line
 fn lower_first(text: &str) -> String {
     let mut chars = text.chars();
     chars
@@ -353,7 +341,6 @@ pub(crate) fn bring_body(ctx: &ImportCtx, source: &SourcePlan) -> Element {
                 if parts.contains(&Part::Other) {
                     source.left_files.clear();
                 }
-                // The buttons decide about distant terrain too
                 if parts.contains(&Part::FarTerrain) {
                     source.terrain_touched = true;
                 }
@@ -504,7 +491,6 @@ pub(crate) fn bring_body(ctx: &ImportCtx, source: &SourcePlan) -> Element {
         .maybe_child(warning)
         .maybe_child(disk);
 
-    // What it comes to stays put while the parts scroll
     if compact {
         rect()
             .vertical()
@@ -538,7 +524,6 @@ pub(crate) fn bring_body(ctx: &ImportCtx, source: &SourcePlan) -> Element {
 }
 
 const MEGABYTE: u64 = 1024 * 1024;
-/// What "Leave out large items" leaves out
 const LARGE_BYTES: u64 = 1 << 30;
 const SUMMARY_WIDTH: f32 = 316.;
 
@@ -563,12 +548,9 @@ fn list_order(shown: &[Part]) -> Vec<Part> {
     ORDER.into_iter().filter(|p| shown.contains(p)).collect()
 }
 
-/// What all of it comes to, and the two things worth doing in one press
 #[derive(PartialEq)]
 struct Summary {
-    /// "37 GB", or what happens when nothing is on
     size: String,
-    /// `size` is a size, worth "to copy" next to it
     sized: bool,
     picked: String,
     all: bool,
@@ -580,7 +562,6 @@ struct Summary {
 
 impl Component for Summary {
     fn render(&self) -> impl IntoElement {
-        // Read once per visit: it hardly moves while the player picks
         let free = use_hook(free_space);
         let (on_all, on_large) = (self.on_all.clone(), self.on_large.clone());
         let quiet = colors::fg_secondary_readable();
@@ -680,25 +661,20 @@ impl Component for Summary {
     }
 }
 
-/// How much room the drive OneClient keeps its instances on has
 fn free_space() -> Option<u64> {
     oneclient_common::paths::data_dir()
         .ok()
         .and_then(oneclient_core::settings::data_dir::available_space)
 }
 
-/// A yellow line under the total when what is left on would not fit
-/// on the drive OneClient keeps its instances on
 #[derive(PartialEq)]
 struct DiskWarning {
     bytes: u64,
-    /// What the other launchers finished before copy onto the same drive
     others: u64,
 }
 
 impl Component for DiskWarning {
     fn render(&self) -> impl IntoElement {
-        // Read once per visit: enough to catch a drive that is nearly full
         let free = use_hook(free_space);
         let bytes = self.bytes + self.others;
         let short = free.filter(|free| bytes > *free);
@@ -719,7 +695,6 @@ impl Component for DiskWarning {
     }
 }
 
-/// A warning's distance from the total above it
 const UNDER_TOTAL: Gaps = Gaps::new(10., 0., 0., 0.);
 
 pub(super) fn warning_line(text: String, margin: Gaps) -> Element {
@@ -764,22 +739,17 @@ fn placeholder(text: String) -> Element {
         .into_element()
 }
 
-/// One part in the list: ticked or not, what it is, how much there is
 #[derive(Clone, PartialEq)]
 pub(super) struct PartRow {
     part: Part,
     title: String,
     meta: String,
     size: Option<String>,
-    /// Its size next to the largest part's, 0 to 1
     share: f32,
     measuring: bool,
     pub(super) on: bool,
-    /// On, but not for everything it holds
     pub(super) mixed: bool,
-    /// What pressing it does, when not just the part on or off
     pub(super) on_toggle: Option<EventHandler<()>>,
-    /// Opens it to pick from what it holds, and whether it is open
     pub(super) choose: Option<(bool, EventHandler<()>)>,
     source: String,
     plan: State<ImportPlan>,
@@ -796,7 +766,6 @@ impl Component for PartRow {
         let part = self.part;
         let on = self.on;
         let quiet = colors::fg_secondary_readable();
-        // A usual player's parts fit the window without scrolling
         let short = Platform::get().current_window().root_size.read().height < 900.;
 
         rect()
@@ -873,7 +842,6 @@ impl Component for PartRow {
                     .width(Size::px(BAR))
                     .height(Size::px(4.))
                     .corner_radius(rounded(2.))
-                    // Without a size there is nothing to compare
                     .maybe(self.share > 0., |track| track.background(colors::page()))
                     .maybe_child((self.share > 0.).then(|| {
                         rect()
@@ -887,7 +855,6 @@ impl Component for PartRow {
                             })
                     })),
             )
-            // One column of sizes down the panel
             .child(
                 label()
                     .text(match (&self.size, self.measuring) {
@@ -906,11 +873,8 @@ impl Component for PartRow {
     }
 }
 
-/// How wide the largest part's bar is
 const BAR: f32 = 96.;
 
-/// The reassurance under the parts, and what a client's main versions
-/// leave behind
 pub(crate) fn bring_note(source: &SourcePlan) -> String {
     let name = source.launcher.display_name();
     let mut note = tf("oneclient.onboarding.import.bring.note", &[&name]);

@@ -189,7 +189,6 @@ pub(crate) async fn take_bundles(
     }
 }
 
-/// "Setting up X", and which one of how many it is in a batch of imports
 pub(crate) fn setting_up_title(name: &str, batch: Option<(usize, usize)>) -> String {
     match batch {
         Some((position, total)) if total > 1 => tf(

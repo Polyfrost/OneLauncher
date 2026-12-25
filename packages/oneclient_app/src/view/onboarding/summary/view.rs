@@ -16,7 +16,6 @@ use crate::view::onboarding::{
 /// window on wide windows; Back/Finish line up with it
 const COLUMN_MAX: f32 = 760. + 24. + COLUMN_RIGHT;
 const COLUMN_RIGHT: f32 = DETAILS_PAD_RIGHT - GUTTER;
-/// Keeps the scrollbar off the cards
 const GUTTER: f32 = SCROLL_GUTTER;
 
 pub(super) struct SummaryView<'a> {
@@ -28,7 +27,6 @@ pub(super) struct SummaryView<'a> {
     pub parallax: bool,
     pub account_name: String,
     pub migration: Option<(String, String, String)>,
-    /// `(profile, destination)` for every profile coming from another launcher
     pub imports: Vec<(String, String)>,
     pub ready: bool,
     /// A run is in flight both buttons stay down until it settles
@@ -99,7 +97,6 @@ pub(super) fn summary_view(
         None => None,
     };
 
-    // Absent sections take no room, so every gap between sections is the same
     let imports_section: Option<Element> = (!imports.is_empty()).then(|| {
         summary_section(
             t("oneclient.onboarding.summary.imports.title"),
@@ -135,7 +132,6 @@ pub(super) fn summary_view(
         (Some(general), imports_section)
     };
 
-    // A gutter keeps the scrollbar off the cards
     let review = rect()
         .vertical()
         .width(Size::fill())
@@ -195,8 +191,6 @@ pub(super) fn summary_view(
             t("oneclient.onboarding.summary.subtitle"),
         ))
         .child(
-            // Fades at the bottom while there is more below, so a cut-off
-            // list reads as "keep going"
             rect()
                 .width(Size::fill())
                 .height(Size::flex(1.0))
@@ -285,7 +279,6 @@ pub(super) fn summary_view(
                 })
                 .child(Icon::new(IconType::Check).size(16.)),
         );
-    // Finish ends where the review's cards end, on any window
     let footer = if compact {
         rect()
             .horizontal()
@@ -431,7 +424,6 @@ fn import_line(label_text: &str, value: &str) -> Element {
         .into_element()
 }
 
-/// A name and its value; long values wrap rather than push the name away
 fn summary_line(label_text: &str, value: &str) -> Element {
     rect()
         .horizontal()

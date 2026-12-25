@@ -1,13 +1,8 @@
-//! Lunar's own version posters, as Lunar keeps them on this PC, so its
-//! versions look here the way they do in Lunar
-
 use std::path::PathBuf;
 
 use freya::prelude::*;
 use oneclient_core::{ExternalInstance, ExternalLauncher};
 
-/// The poster Lunar shows for this version, when it is one of Lunar's own
-/// (or a Badlion or vanilla one Lunar runs) and Lunar has it here
 pub(crate) fn own_poster(instance: &ExternalInstance) -> Option<PathBuf> {
     series_poster(instance).filter(|_| instance.hints.client_profile)
 }
@@ -19,7 +14,6 @@ pub(crate) fn series_poster(instance: &ExternalInstance) -> Option<PathBuf> {
     (instance.launcher == ExternalLauncher::Lunar).then_some(poster)
 }
 
-/// The poster, filling its box
 #[derive(PartialEq)]
 pub(crate) struct Poster {
     pub(crate) path: PathBuf,

@@ -22,7 +22,6 @@ const APP_DIR: &str = "xmcl";
 const INSTANCE_FILE: &str = "instance.json";
 const ICON_EXTENSIONS: &[&str] = &["png", "gif", "ico", "jpg", "webp"];
 
-/// XMCL's own files inside an instance folder
 const INSTANCE_EXCLUDE: &[&str] = &[INSTANCE_FILE, "icon.*", "server.json"];
 
 fn app_dir() -> Option<PathBuf> {
@@ -34,7 +33,6 @@ fn app_dir() -> Option<PathBuf> {
     Some(dir)
 }
 
-/// The game data folder XMCL is set to use
 fn configured_root() -> Option<PathBuf> {
     let app = app_dir()?;
     let root = std::fs::read_to_string(app.join("root"))
@@ -52,8 +50,7 @@ pub fn default_root() -> Option<PathBuf> {
 fn is_instance(dir: &Path) -> bool {
     // ATLauncher and the FTB App also write `instance.json`; XMCL's alone
     // has `runtime`
-    std::fs::read_to_string(dir.join(INSTANCE_FILE))
-        .is_ok_and(|text| text.contains("\"runtime\""))
+    std::fs::read_to_string(dir.join(INSTANCE_FILE)).is_ok_and(|text| text.contains("\"runtime\""))
 }
 
 pub fn looks_like_root(root: &Path) -> bool {
@@ -61,8 +58,7 @@ pub fn looks_like_root(root: &Path) -> bool {
         .is_ok_and(|mut entries| entries.any(|entry| entry.is_ok_and(|e| is_instance(&e.path()))));
     // Every instance can be kept elsewhere. The app folder's list only speaks
     // for the root XMCL uses, not for any folder the player points at
-    own || lists_instance(root)
-        || listing_dir_of_app(root).is_some_and(|app| lists_instance(&app))
+    own || lists_instance(root) || listing_dir_of_app(root).is_some_and(|app| lists_instance(&app))
 }
 
 /// The app folder, when `root` is the one XMCL uses
@@ -71,7 +67,6 @@ fn listing_dir_of_app(root: &Path) -> Option<PathBuf> {
     app_dir()
 }
 
-/// Whether the `instances.json` in `dir` names an instance that is there
 fn lists_instance(dir: &Path) -> bool {
     std::fs::read_to_string(dir.join("instances.json"))
         .ok()
@@ -139,15 +134,11 @@ pub async fn detect_at(root: &Path) -> LauncherResult<Option<ExternalDetection>>
             instances.push(instance);
         }
     }
-    instances.sort_by_key(|instance| instance.name.to_lowercase());
-    tracing::info!(instances = instances.len(), "detected X Minecraft Launcher");
-
-    Ok(Some(ExternalDetection {
-        launcher: ExternalLauncher::Xmcl,
-        root: root.to_path_buf(),
+    Ok(Some(ExternalDetection::by_name(
+        ExternalLauncher::Xmcl,
+        root,
         instances,
-        problem: None,
-    }))
+    )))
 }
 
 async fn read_instance(dir: &Path, json: &Value) -> Option<ExternalInstance> {
@@ -155,20 +146,10 @@ async fn read_instance(dir: &Path, json: &Value) -> Option<ExternalInstance> {
         return None;
     }
     let runtime = &json["runtime"];
-    let present = |key: &str| {
-        runtime[key]
-            .as_str()
-            .map(str::trim)
-            .filter(|v| !v.is_empty())
-            .map(str::to_string)
-    };
+    let present = |key: &str| super::json_text(&runtime[key]);
     let mc_version = present("minecraft")?;
     let folder = dir.file_name()?.to_string_lossy().into_owned();
-    let name = json["name"]
-        .as_str()
-        .filter(|name| !name.trim().is_empty())
-        .unwrap_or(&folder)
-        .to_string();
+    let name = super::json_text(&json["name"]).unwrap_or_else(|| folder.clone());
     let mut instance = ExternalInstance::blank(
         ExternalLauncher::Xmcl,
         folder,
@@ -200,10 +181,7 @@ async fn read_instance(dir: &Path, json: &Value) -> Option<ExternalInstance> {
         .iter()
         .map(|ext| dir.join(format!("icon.{ext}")))
         .find(|icon| icon.is_file());
-    instance.notes = json["description"]
-        .as_str()
-        .filter(|notes| !notes.trim().is_empty())
-        .map(str::to_string);
+    instance.notes = super::json_text(&json["description"]);
     instance.played_secs = json["playtime"].as_u64().unwrap_or(0) / 1000;
     instance.hints.last_played = super::parse_time(&json["lastPlayedDate"]);
     instance.linked_pack = linked_pack(&json["upstream"]);
@@ -233,25 +211,23 @@ async fn read_instance(dir: &Path, json: &Value) -> Option<ExternalInstance> {
             .unwrap_or_default(),
         ..ExternalSettings::default()
     };
-    if let Some(java) = json["java"].as_str().filter(|p| !p.is_empty()) {
-        settings.java_major = java::major_from_install(Path::new(java)).await;
-    }
+    settings.java_major = java::major_named(&json["java"]).await;
     instance.settings = settings;
     Some(instance)
 }
 
 fn linked_pack(upstream: &Value) -> Option<LinkedPack> {
     match upstream["type"].as_str()? {
-        "modrinth-modpack" => Some(LinkedPack {
-            provider: ProviderId::Modrinth,
-            project_id: super::json_id(&upstream["projectId"])?,
-            version_id: super::json_id(&upstream["versionId"])?,
-        }),
-        "curseforge-modpack" => Some(LinkedPack {
-            provider: ProviderId::CurseForge,
-            project_id: super::json_id(&upstream["modId"])?,
-            version_id: super::json_id(&upstream["fileId"])?,
-        }),
+        "modrinth-modpack" => LinkedPack::from_ids(
+            ProviderId::Modrinth,
+            &upstream["projectId"],
+            &upstream["versionId"],
+        ),
+        "curseforge-modpack" => LinkedPack::from_ids(
+            ProviderId::CurseForge,
+            &upstream["modId"],
+            &upstream["fileId"],
+        ),
         _ => None,
     }
 }

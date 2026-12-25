@@ -30,15 +30,11 @@ pub(super) fn version_file(versions_dir: &Path, id: &str) -> PathBuf {
     versions_dir.join(id).join(format!("{id}.json"))
 }
 
-/// The version `id` in `versions_dir`, following `inheritsFrom` to the
-/// versions it builds on
 pub(super) async fn read_version(versions_dir: &Path, id: &str) -> Option<VersionInfo> {
     let json = read_json(&version_file(versions_dir, id)).await?;
     Some(read_chain(versions_dir, json).await)
 }
 
-/// A version file read on its own, with any parents it names looked up in
-/// `versions_dir`
 pub(super) async fn read_version_file(path: &Path, versions_dir: &Path) -> Option<VersionInfo> {
     let json = read_json(path).await?;
     Some(read_chain(versions_dir, json).await)
@@ -267,8 +263,6 @@ pub(super) fn game_version_in_id(id: &str) -> Option<String> {
         .map(str::to_string)
 }
 
-/// A profile for version `id`, run in `game_dir`: its game version and
-/// loader filled in, and counted as a client profile when it runs no loader
 pub(super) async fn version_instance(
     launcher: super::ExternalLauncher,
     versions_dir: &Path,
@@ -319,7 +313,6 @@ pub(super) fn version_files(id: &str) -> Vec<String> {
     files
 }
 
-/// Every id in `versions_dir` that has its version file
 pub(super) async fn list_versions(versions_dir: &Path) -> Vec<String> {
     let Ok(mut entries) = polyio::read_dir(versions_dir).await else {
         return Vec::new();

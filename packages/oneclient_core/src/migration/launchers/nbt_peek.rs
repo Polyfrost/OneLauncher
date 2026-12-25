@@ -123,10 +123,8 @@ impl<'a> Reader<'a> {
 }
 
 struct ServerList {
-    /// Where the number of entries is, and what follows the last one starts
     count_at: usize,
     end: usize,
-    /// Each entry's bytes, and its address when the game lists it
     entries: Vec<(Range<usize>, Option<String>)>,
 }
 

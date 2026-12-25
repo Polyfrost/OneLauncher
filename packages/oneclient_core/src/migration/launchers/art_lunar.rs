@@ -7,7 +7,6 @@ use std::path::{Path, PathBuf};
 
 use super::art::keep;
 
-/// What a poster's address ends with: `.../versions/thumbnails/1_21.png`
 const ADDRESS: &str = "/versions/thumbnails/";
 const HEADER: usize = 8192;
 const BLOCK: usize = 256;
@@ -28,7 +27,6 @@ pub(super) fn series(version: &str) -> Option<String> {
     }
 }
 
-/// Lunar's posters by series, copied into `cache`
 pub(super) async fn posters(cache: &Path) -> HashMap<String, PathBuf> {
     match web_cache() {
         Some(dir) => posters_from(&dir, cache).await,
@@ -78,7 +76,6 @@ async fn read_up_to(path: &Path, limit: u64) -> Option<Vec<u8>> {
     polyio::read(path).await.ok()
 }
 
-/// A poster's series, body file and size, when that is what the entry is
 fn poster(entry: &[u8]) -> Option<(String, u32, usize)> {
     let number = |at: usize| Some(u32::from_le_bytes(entry.get(at..at + 4)?.try_into().ok()?));
     let length = usize::try_from(number(32)?).ok()?;

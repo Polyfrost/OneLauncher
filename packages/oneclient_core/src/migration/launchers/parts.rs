@@ -8,7 +8,6 @@ use oneclient_common::domain::ContentType;
 
 use super::ExternalInstance;
 
-/// One kind of thing a game folder holds
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum Part {
     Worlds,
@@ -42,7 +41,6 @@ pub enum Part {
 }
 
 impl Part {
-    /// In the order the import screens list them
     pub const ALL: [Self; 14] = [
         Self::Worlds,
         Self::MapData,
@@ -102,7 +100,6 @@ impl Part {
         }
     }
 
-    /// The package-store content this part brings
     pub fn content_type(self) -> Option<ContentType> {
         match self {
             Self::ResourcePacks => Some(ContentType::ResourcePack),
@@ -118,7 +115,6 @@ impl Part {
         !matches!(self, Self::Mods | Self::ModSettings | Self::Other)
     }
 
-    /// Whether this part only means something in a main version
     pub fn main_only(self) -> bool {
         self == Self::ClientSettings
     }
@@ -179,7 +175,6 @@ impl Part {
         }
     }
 
-    /// Whether copying this part reads the shared folder at all
     pub(super) fn needs_shared(self) -> bool {
         self == Self::Other || self.reads_shared()
     }
@@ -265,7 +260,6 @@ pub(super) fn other_name(instance: &ExternalInstance, location: &Path) -> String
         .replace('\\', "/")
 }
 
-/// Which [`Part`]s come along; every one unless the player says otherwise
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct PartSet(u16);
 
@@ -340,7 +334,6 @@ impl PartSet {
             .collect()
     }
 
-    /// Whether store content of this kind comes along
     pub fn wants(self, content_type: ContentType) -> bool {
         match content_type {
             ContentType::Mod => self.contains(Part::Mods),
@@ -351,7 +344,6 @@ impl PartSet {
         }
     }
 
-    /// How the game folder is copied for this set
     pub(super) fn copy_plan(self) -> CopyPlan {
         let mut plan = CopyPlan {
             allow: (!self.contains(Part::Other)).then(Vec::new),
@@ -425,18 +417,12 @@ pub(super) fn world_terrain(saves: &Path) -> Vec<PathBuf> {
         .collect()
 }
 
-/// What `copy_game` lays down, worked out from a [`PartSet`]
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub(super) struct CopyPlan {
-    /// When set, only these top-level names are copied
     pub(super) allow: Option<Vec<&'static str>>,
-    /// Top-level names left behind
     pub(super) exclude: Vec<&'static str>,
-    /// Paths inside other folders that come along on their own
     pub(super) nested: Vec<&'static str>,
-    /// Paths inside copied folders that stay behind
     pub(super) skip: Vec<&'static str>,
-    /// Single "Other files" the player left out, as [`other_name`] has them
     pub(super) leave_out: Vec<String>,
 }
 

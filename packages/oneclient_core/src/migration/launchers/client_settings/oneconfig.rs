@@ -23,36 +23,26 @@ use serde_json::{Map, Value};
 use super::model::{AutoTextMacro, SettingsProfile};
 use super::mods;
 
-/// The name OneConfig shows for `config/`
 pub(super) const DEFAULT_PROFILE: &str = "Default";
 
-/// What carrying a plan out wrote
 #[cfg(test)]
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct AppliedSettings {
-    /// OneConfig profile names, the active one first
     pub profiles: Vec<String>,
     pub active: String,
     pub huds: usize,
     pub unmatched: Vec<String>,
-    /// Where the files this run replaced were copied, if any were
     pub backup: Option<std::path::PathBuf>,
 }
 
-/// Every file one profile gets, relative to its folder
 #[derive(Debug, Clone, Default, PartialEq)]
 pub(super) struct ProfileFiles {
-    /// `(file name in huds/, contents)`
     pub huds: Vec<(String, Map<String, Value>)>,
-    /// HUD classes this profile decided about, shown or not
     pub known_huds: BTreeSet<String>,
-    /// `<id>.json` → the keys to merge into it
     pub configs: BTreeMap<String, Map<String, Value>>,
-    /// `<id>.toml` → the lines (`key = value`) to set in it
     pub toml: BTreeMap<String, Vec<(String, String)>>,
     /// Mods OneConfig switches through `disabled-mods`: `true` turns one off
     pub disabled_mods: BTreeMap<String, bool>,
-    /// AutoText's macros, added to the ones there
     pub auto_text: Vec<AutoTextMacro>,
     /// VanillaHUD files moved off their vanilla spot; VanillaHUD puts any
     /// element not listed in the profile's `vanillahud-customized` back
@@ -65,11 +55,8 @@ pub(super) struct ProfileFiles {
 /// What mods outside OneConfig read, and PolyPlus's first-run choices
 #[derive(Debug, Clone, Default, PartialEq)]
 pub(super) struct Global {
-    /// `config/<file>` JSON merged in
     pub json: BTreeMap<String, Map<String, Value>>,
-    /// `options.txt` lines (`key:value`) set
     pub options: Vec<(String, String)>,
-    /// Empty files under `config/` whose presence tells a mod it was set up
     pub markers: Vec<String>,
     /// Keys merged into the active profile's PolyPlus config, so its
     /// in-game setup starts from what the player had
@@ -155,7 +142,6 @@ pub enum FileOp {
         classes: Vec<String>,
         keep: Vec<String>,
     },
-    /// Replaces the file with `value`
     WriteJson {
         path: String,
         value: Map<String, Value>,
@@ -188,8 +174,10 @@ pub enum FileOp {
         values: Vec<String>,
         defaults: Map<String, Value>,
     },
-    /// Writes `text` unless the file is there
-    CreateFile { path: String, text: String },
+    CreateFile {
+        path: String,
+        text: String,
+    },
     /// Adds `macros` to AutoText's in the file and turns AutoText on. Keys
     /// are names: whoever carries it out turns them into the key codes of
     /// the game it runs in, which differ between versions
@@ -199,19 +187,15 @@ pub enum FileOp {
     },
 }
 
-/// Where one source profile lands and what lands there
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PlannedProfile {
     /// The OneConfig profile name; [`DEFAULT_PROFILE`] is `config/`
     pub name: String,
-    /// What the player called it in the other client
     pub source_name: String,
-    /// The profile's folder
     pub dir: String,
     pub is_default: bool,
     pub active: bool,
-    /// HUD elements shown
     pub huds: usize,
     pub ops: Vec<FileOp>,
     /// Game-wide settings and PolyPlus choices used when this profile opens first
@@ -219,21 +203,17 @@ pub struct PlannedProfile {
     pub opening_ops: Vec<FileOp>,
 }
 
-/// Every change an import makes, before any is made
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SettingsPlan {
     pub profiles: Vec<PlannedProfile>,
-    /// Settings shared by all profiles, such as copied game options
     pub global: Vec<FileOp>,
-    /// The profile that opens first
     pub active: String,
     pub unmatched: Vec<String>,
 }
 
 #[cfg(test)]
 impl SettingsPlan {
-    /// What the plan brings
     pub fn summary(&self) -> AppliedSettings {
         let mut names: Vec<String> = self.profiles.iter().map(|p| p.name.clone()).collect();
         names.sort_by_key(|name| *name != self.active);
@@ -252,7 +232,6 @@ impl SettingsPlan {
     }
 }
 
-/// A profile's folder under the game folder, as a relative path
 fn profile_dir(name: &str) -> String {
     if name == DEFAULT_PROFILE {
         "config".to_string()

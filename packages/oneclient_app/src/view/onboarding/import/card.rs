@@ -39,46 +39,30 @@ pub(crate) const BODY_H: f32 = 86.;
 pub(crate) const FOOTER_H: f32 = 44.;
 pub(crate) const DENSE_H: f32 = 62.;
 pub(crate) const DENSE_FOOTER_H: f32 = 36.;
-/// Lunar's version cards: its poster down the side, 3:4 as in Lunar
 pub(crate) const POSTER_H: f32 = 204.;
 const POSTER_W: f32 = 153.;
 const AVATAR: f32 = 44.;
-/// A modpack's card: its icon and words on its own art, blurred
 pub(crate) const SHOWCASE_H: f32 = 100.;
 /// Modrinth's library tile: the icon square across the card, text under it.
 /// The row is `card width + TILE_EXTRA` tall, which keeps the icon square
 pub(crate) const TILE_EXTRA: f32 = 72.;
 const TILE_PAD: f32 = 12.;
-/// Prism's icon view: the icon, the name under it
 pub(crate) const CELL_H: f32 = 156.;
 const CELL_ICON: f32 = 64.;
-/// Where it goes and the features switch, one above the other, under a
-/// tile or a cell
 pub(crate) const STACK_FOOTER_H: f32 = 68.;
 
-/// The Minecraft Launcher's installations: a row each
 pub(crate) const ROW_H: f32 = 84.;
 
 /// How a source's instances are drawn: the way their own launcher draws
 /// them, so they are recognised at a glance
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum CardLook {
-    /// A wide picture over the name: Lunar's modpacks, with their art
     Banner,
-    /// Lunar's version poster beside the name
     Poster,
-    /// Modrinth App's library tile: a big icon, the name under it
     Tile,
-    /// Prism's icon view: a small icon, the name centred under it
     Cell,
-    /// Dawn's (and Feather's) profile card: a banner with the profile's
-    /// icon in its corner, the name, and the loader under it
     Dawn,
-    /// A modpack or custom profile beside a client's versions: its icon on
-    /// its own art, blurred, as Home draws modpacks
     Showcase,
-    /// The Minecraft Launcher's list: the block, the name and version, and
-    /// at the right what is done with it
     Row,
 }
 
@@ -106,10 +90,8 @@ impl CardLook {
         }
     }
 }
-/// Cards after this many arrive with the grid instead of one by one
 const STAGGERED: usize = 12;
 
-/// How tall a row of cards is, so every card in it lines up
 pub(crate) fn row_height(any_selected: bool) -> f32 {
     if onboarding_dense() {
         DENSE_H + if any_selected { DENSE_FOOTER_H } else { 0. }
@@ -124,20 +106,14 @@ pub(crate) struct InstanceCard {
     pub(crate) source: SourceId,
     pub(crate) key: ImportKey,
     pub(crate) pick: InstancePick,
-    /// The OneClient version it can be the main one of: `(id, version)`
     pub(crate) target: Option<(i64, String)>,
-    /// Who has that version now, when it is someone else
     pub(crate) claimed_by: Option<String>,
     pub(crate) support: Option<FeatureSupport>,
     pub(crate) plan: State<ImportPlan>,
-    /// The card whose destination menu is open
     pub(crate) menu: State<Option<ImportKey>>,
-    /// A short note under the grid
     pub(crate) toast: State<Option<Toast>>,
-    /// Names by import key, for saying who lost a version
     pub(crate) names: std::sync::Arc<[(ImportKey, String)]>,
     pub(crate) index: usize,
-    /// How the source's own launcher draws it
     pub(crate) look: CardLook,
 }
 
@@ -169,7 +145,6 @@ impl Component for InstanceCard {
             (colors::component_bg(), colors::component_border())
         };
 
-        // One after another as the screen comes in
         let delay = self.index.min(STAGGERED) as f32 * 20.;
         let total = 220. + delay;
         let entrance = use_animation(move |conf| {
@@ -243,7 +218,6 @@ impl Component for InstanceCard {
                 .height(Size::px(footer_h * footer_p))
                 .overflow(Overflow::Clip)
                 .opacity(footer_p)
-                // Leaving: seen, not used
                 .interactive(selected)
                 .child(self.footer(dense))
                 .into_element()
@@ -384,8 +358,6 @@ impl InstanceCard {
             .into_element()
     }
 
-    /// Lunar's poster for the version, as Lunar shows it, left whole: the
-    /// tick sits beside the name, the loader of a vanilla one at its foot
     fn poster_art(&self) -> Element {
         let instance = &self.instance;
         let art = own_poster(instance)
@@ -405,8 +377,6 @@ impl InstanceCard {
             .into_element()
     }
 
-    /// Beside the poster: the client's logo and the version's name, what it
-    /// has, when it was played, and once picked where it goes
     fn poster_side(&self, selected: bool, footer_p: f32) -> Element {
         let instance = &self.instance;
         let client = instance.hints.badge.unwrap_or(instance.launcher);
@@ -454,7 +424,6 @@ impl InstanceCard {
                             .spacing(3.)
                             .padding(Gaps::new(3., 0., 0., 0.))
                             .child(detail_label(poster_details(instance)))
-                            // A client doesn't always say when a build was last played
                             .maybe_child(
                                 (!is_client_build(instance)
                                     || instance.hints.last_played.is_some()
@@ -507,8 +476,6 @@ impl InstanceCard {
         })
     }
 
-    /// Modrinth App's library tile: the icon square across the top, the
-    /// name, "Fabric 1.21.11", and what it has and when it was played
     fn tile(&self, selected: bool) -> Element {
         let instance = &self.instance;
         let unsupported = instance.unsupported_loader.is_some();
@@ -576,8 +543,6 @@ impl InstanceCard {
             .into_element()
     }
 
-    /// Prism's icon view: the instance's icon, its name under it, centred,
-    /// and "Fabric 1.21.4" under that
     fn cell(&self, selected: bool) -> Element {
         let instance = &self.instance;
         let unsupported = instance.unsupported_loader.is_some();
@@ -623,8 +588,6 @@ impl InstanceCard {
             .into_element()
     }
 
-    /// The Minecraft Launcher's installation row. Where it goes and the
-    /// features switch stand where the launcher has its buttons
     fn row(&self, selected: bool, controls_p: f32) -> Element {
         let instance = &self.instance;
         let quiet = colors::fg_secondary_readable();
@@ -717,7 +680,6 @@ impl InstanceCard {
             .into_element()
     }
 
-    /// The icon, name, loader and when it was played, on the pack's own art
     fn showcase(&self, selected: bool) -> Element {
         let instance = &self.instance;
         let words = colors::on_media();
@@ -904,7 +866,6 @@ impl InstanceCard {
             round: true,
             backdrop: true,
         };
-        // Lunar's own versions show a small copy of their poster
         let poster = own_poster(instance)
             .or_else(|| series_poster(instance).filter(|_| !avatar.has_picture()))
             .map(|path| Poster { path }.into_element());
@@ -918,7 +879,6 @@ impl InstanceCard {
         } else if avatar.has_picture() {
             avatar.into_element()
         } else {
-            // Without one, as its launcher stands in for it elsewhere
             avatar.into_element()
         };
         rect()
@@ -998,7 +958,6 @@ fn version_art(version: &str) -> DynamicArt {
     .max_edge(ART_PREVIEW_EDGE)
 }
 
-/// The last line of a modpack's card, short enough to never be cut off
 fn pack_status(instance: &ExternalInstance) -> String {
     if instance.hints.not_installed && instance.unsupported_loader.is_none() {
         return t("oneclient.onboarding.import.card.not_downloaded").to_string();
@@ -1006,17 +965,12 @@ fn pack_status(instance: &ExternalInstance) -> String {
     tile_status(instance)
 }
 
-/// Where a modpack's picture is drawn on its card
 #[derive(Clone, Copy, PartialEq)]
 enum PackPlace {
-    /// Across the card, blurred and dimmed
     Behind,
-    /// Beside the name
     Icon,
 }
 
-/// A modpack's own picture. Beside the name: its icon, else its art, else
-/// the version's poster. Behind it: the same, its art first
 #[derive(PartialEq)]
 struct PackArt {
     instance: ExternalInstance,
@@ -1086,7 +1040,6 @@ impl Component for PackArt {
                         .height(Size::fill())
                         .position(Position::new_absolute())
                         .overflow(Overflow::Clip)
-                        // Above the picture however deep it is nested
                         .layer(Layer::Relative(12))
                         .backdrop_blur(26.)
                         .background(Color::from_af32rgb(0.62, 11, 16, 19)),
@@ -1095,7 +1048,6 @@ impl Component for PackArt {
     }
 }
 
-/// "Fabric 1.21.11" with the loader's mark, as Modrinth and Prism say it
 fn loader_line(instance: &ExternalInstance, small: bool, color: Color) -> Element {
     // Dawn names the loader its profiles run; elsewhere a client's own
     // build is named after the client and has no loader mark
@@ -1127,7 +1079,6 @@ fn loader_line(instance: &ExternalInstance, small: bool, color: Color) -> Elemen
         .into_element()
 }
 
-/// `32 mods · played 70d ago`
 fn tile_status(instance: &ExternalInstance) -> String {
     let status = status_text(instance);
     if instance.unsupported_loader.is_some() || instance.hints.mods == 0 {
@@ -1141,7 +1092,6 @@ fn tile_status(instance: &ExternalInstance) -> String {
     format!("{mods} · {status}")
 }
 
-/// `26.2 · 14 mods · 32 worlds`: the client is in the logo and name beside
 fn poster_details(instance: &ExternalInstance) -> String {
     let hints = &instance.hints;
     let mut parts = vec![instance.mc_version.clone()];
@@ -1180,7 +1130,6 @@ fn meta_line(instance: &ExternalInstance) -> Element {
         .into_element()
 }
 
-/// The last line: when it was played, or why it can't come
 pub(crate) fn status_text(instance: &ExternalInstance) -> String {
     match &instance.unsupported_loader {
         Some(loader) => tf("oneclient.onboarding.import.unsupported", &[&loader]),
@@ -1204,7 +1153,6 @@ pub(crate) fn detail_label(text: String) -> Element {
 }
 
 pub(crate) fn check_box(checked: bool) -> Element {
-    // An empty box is the only sign it can be ticked: a firm outline
     let (bg, border) = if checked {
         (colors::brand(), colors::brand())
     } else {
@@ -1226,7 +1174,6 @@ pub(crate) fn check_box(checked: bool) -> Element {
         .into_element()
 }
 
-/// A box over several things of which only some are ticked
 pub(crate) fn check_box_some() -> Element {
     rect()
         .center()
@@ -1248,9 +1195,7 @@ pub(crate) fn check_box_some() -> Element {
 #[derive(PartialEq)]
 struct Avatar {
     instance: ExternalInstance,
-    /// `None` fills its box
     size: Option<f32>,
-    /// Rounded and on a backing, as an avatar; else drawn as it is
     round: bool,
     /// Without a picture, a cube on a dark tile as Modrinth shows it, rather
     /// than nothing
@@ -1300,7 +1245,6 @@ impl Component for Avatar {
         });
 
         let picture: Element = match (&local, loaded_image(url.as_deref(), &icon_query)) {
-            // Prism's newer icons
             (Some((key, bytes, _)), _) if key.ends_with(".svg") => {
                 SvgViewer::new((key.clone(), bytes.clone()))
                     .width(Size::fill())
@@ -1347,7 +1291,6 @@ impl Component for Avatar {
                     },
                 )
                 .into_element(),
-            // Nothing behind it: the launcher's logo, as it is
             (None, None) => {
                 let logo = self.instance.hints.badge;
                 launcher_logo(
@@ -1371,7 +1314,6 @@ impl Component for Avatar {
     }
 }
 
-/// The width of a PNG, read from its header
 fn image_edge(bytes: &[u8]) -> Option<u32> {
     let header = bytes.get(16..20)?;
     bytes
@@ -1379,25 +1321,22 @@ fn image_edge(bytes: &[u8]) -> Option<u32> {
         .then(|| u32::from_be_bytes([header[0], header[1], header[2], header[3]]))
 }
 
-/// What sits under the grid and must stay clear of the menu: the tally
-/// and Back/Next
 fn bottom_reserve() -> f32 {
     if onboarding_dense() { 104. } else { 128. }
 }
 
-/// What the card's features control is showing
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum FeaturesState {
-    /// Into one of OneClient's own versions: always on
     Included,
     /// The check has not answered yet: the switch waits, keeping the
     /// player's choice as it was
     Checking,
-    /// Can't have them, with why
     Unavailable,
     /// A switch the player can use; `confirmed` when the version is known
     /// to have them, rather than the check having failed to tell
-    Switch { confirmed: bool },
+    Switch {
+        confirmed: bool,
+    },
 }
 
 /// The control's state for a card going to `main` (a OneClient version)
@@ -1473,10 +1412,7 @@ impl Component for FeaturesControl {
     fn render(&self) -> impl IntoElement {
         let state = features_state(self.main, self.support.as_ref());
         let tip = features_explanation(&self.instance, &state, self.support.as_ref());
-        // Right-aligned to the switch at the card's right edge, so it never
-        // reaches past the column
         let tooltip = use_tooltip_anchor(Some(tip.clone().into()), TooltipPlacement::BottomEnd);
-        // The loader change is worth a look: the button says so in the accent
         let notable = matches!(
             self.support,
             Some(FeatureSupport::SupportedWithLoaderSwitch(_))
@@ -1547,8 +1483,6 @@ impl Component for FeaturesControl {
                 let source = self.source.clone();
                 let key = self.key.clone();
                 let on = self.on;
-                // The mark and a short word, like "Features included", so the
-                // destination beside it keeps its words
                 area.child(mark())
                     .child(words(
                         t("oneclient.onboarding.import.card.features.label").to_string(),
@@ -1571,12 +1505,9 @@ impl Component for FeaturesControl {
     }
 }
 
-/// An "i" that opens the full explanation beside it, by pointer or by
-/// keyboard, and closes with Escape or a press anywhere else
 #[derive(PartialEq)]
 struct InfoTip {
     text: String,
-    /// Drawn in the accent: there is something specific to read
     notable: bool,
 }
 
@@ -1716,8 +1647,6 @@ impl Component for InfoTip {
     }
 }
 
-/// "Features need Fabric": what the card says when it can't have them,
-/// in the words of what would be needed
 fn short_unsupported(instance: &ExternalInstance, support: Option<&FeatureSupport>) -> String {
     match support {
         Some(FeatureSupport::Unsupported(UnsupportedReason::WrongLoader { supported })) => tf(
@@ -1731,7 +1660,6 @@ fn short_unsupported(instance: &ExternalInstance, support: Option<&FeatureSuppor
     }
 }
 
-/// Why an instance can't have OneClient's features
 pub(crate) fn unsupported_text(
     instance: &ExternalInstance,
     support: Option<&FeatureSupport>,

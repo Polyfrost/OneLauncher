@@ -1,5 +1,3 @@
-//! The installs the step offers and the words and pictures used for them
-
 use freya::prelude::*;
 use oneclient_common::domain::GameLoader;
 use oneclient_core::{ExternalDetection, ExternalInstance, ExternalLauncher};
@@ -23,7 +21,6 @@ pub(crate) fn source_id(detection: &ExternalDetection) -> String {
     format!("{}|{}", detection.launcher.id(), detection.root.display())
 }
 
-/// The folder an install is in ("PrismLauncher-2"), from its source id
 pub(crate) fn install_folder_of(id: &str) -> Option<String> {
     id.split_once('|')
         .and_then(|(_, root)| std::path::Path::new(root).file_name())
@@ -40,8 +37,6 @@ pub(crate) fn install_label(launcher: ExternalLauncher, id: &str, twins: bool) -
     }
 }
 
-/// The install's folder, only when another install of its launcher is in
-/// `all` and the folder is what tells them apart
 pub(crate) fn install_folder(
     detection: &ExternalDetection,
     all: &[ExternalDetection],
@@ -54,7 +49,6 @@ pub(crate) fn install_folder(
     install_folder_of(&source_id(detection)).filter(|_| twins)
 }
 
-/// The install's name among `all`, with its folder when it has a twin there
 pub(crate) fn install_name(detection: &ExternalDetection, all: &[ExternalDetection]) -> String {
     let name = detection.launcher.display_name().to_string();
     match install_folder(detection, all) {
@@ -63,8 +57,6 @@ pub(crate) fn install_name(detection: &ExternalDetection, all: &[ExternalDetecti
     }
 }
 
-/// A card's second line: the folder first when it tells two installs
-/// apart (so it is never the part cut off), then `rest`
 pub(crate) fn with_folder(folder: Option<String>, rest: String) -> String {
     match folder {
         Some(folder) => format!("{folder}  ·  {rest}"),
@@ -106,8 +98,6 @@ pub(crate) fn launcher_rank(launcher: ExternalLauncher) -> u8 {
     }
 }
 
-/// The launchers worth offering, in the order above, each listing what was
-/// played last first
 pub(crate) fn import_sources(found: Vec<ExternalDetection>) -> Vec<ExternalDetection> {
     let mut found: Vec<ExternalDetection> = found
         .into_iter()
@@ -122,8 +112,6 @@ pub(crate) fn import_sources(found: Vec<ExternalDetection>) -> Vec<ExternalDetec
     found
 }
 
-/// What the step lists: the installs found on this PC plus any the player
-/// pointed at by hand, each install once
 pub(crate) fn onboarding_sources(
     found: Option<Vec<ExternalDetection>>,
     extra: &[ExternalDetection],
@@ -184,7 +172,6 @@ pub(crate) fn newest_of(detection: &ExternalDetection) -> Option<i64> {
         .max()
 }
 
-/// Where the launcher's own logo is bundled
 pub(crate) fn logo_asset(launcher: ExternalLauncher) -> String {
     match launcher {
         ExternalLauncher::MinecraftLauncher => "launchers/minecraft.png".to_string(),
@@ -192,7 +179,6 @@ pub(crate) fn logo_asset(launcher: ExternalLauncher) -> String {
     }
 }
 
-/// The launcher's own logo
 pub(crate) fn launcher_logo(launcher: ExternalLauncher, size: f32) -> Element {
     let asset = logo_asset(launcher);
     match AppAssets::get_bytes(&asset) {
@@ -218,7 +204,6 @@ pub(crate) fn launcher_logo(launcher: ExternalLauncher, size: f32) -> Element {
 
 pub(crate) fn played_ago(secs: Option<i64>) -> Option<String> {
     let at = chrono::DateTime::from_timestamp(secs?, 0)?;
-    // "played just now": the time reads mid-sentence here
     let since = relative_since(at);
     let mut chars = since.chars();
     let since: String = match chars.next() {
@@ -244,8 +229,6 @@ pub(crate) fn count_text(n: usize, one: &'static str, many: &'static str) -> Str
     }
 }
 
-/// What an instance runs: its loader, or for a client's built-in versions
-/// the client itself
 pub(crate) fn loader_text(instance: &ExternalInstance) -> String {
     // Lunar runs Badlion and plain vanilla profiles too
     let client = instance.hints.badge.unwrap_or(instance.launcher);
@@ -265,8 +248,6 @@ pub(crate) fn is_client_build(instance: &ExternalInstance) -> bool {
     instance.hints.client_profile && client.kind() == oneclient_core::SourceKind::Client
 }
 
-/// The short chip on a card's picture; a client's own builds have none,
-/// their meta line names the client
 pub(crate) fn loader_chip(instance: &ExternalInstance) -> Option<String> {
     if is_client_build(instance) {
         return None;
@@ -289,7 +270,6 @@ pub(crate) fn loader_mark(instance: &ExternalInstance) -> Option<&'static str> {
     loader_asset(instance.loader)
 }
 
-/// A loader's mark, when OneClient ships one
 pub(crate) fn loader_asset(loader: GameLoader) -> Option<&'static str> {
     match loader {
         GameLoader::Vanilla => Some("icons/vanilla.png"),
@@ -300,7 +280,6 @@ pub(crate) fn loader_asset(loader: GameLoader) -> Option<&'static str> {
     }
 }
 
-/// A loader's mark at the size it has beside its name
 pub(crate) fn loader_image(asset: &'static str) -> Option<Element> {
     let bytes = AppAssets::get_bytes(asset)?;
     Some(
@@ -312,8 +291,6 @@ pub(crate) fn loader_image(asset: &'static str) -> Option<Element> {
     )
 }
 
-/// The chip itself: the loader's mark and its name, on a dark pill so it
-/// reads over any picture
 pub(crate) fn loader_pill(instance: &ExternalInstance) -> Option<Element> {
     use crate::theme::{colors, rounded, text_size};
     let text = loader_chip(instance)?;
@@ -344,7 +321,6 @@ pub(crate) fn loader_pill(instance: &ExternalInstance) -> Option<Element> {
     )
 }
 
-/// `1.21.4 · 84 mods · 2 worlds`
 pub(crate) fn details_line(instance: &ExternalInstance) -> String {
     let hints = &instance.hints;
     let mut parts = vec![instance.mc_version.clone(), loader_text(instance)];
@@ -365,7 +341,6 @@ pub(crate) fn details_line(instance: &ExternalInstance) -> String {
     parts.join(" · ")
 }
 
-/// `2.4 GB`, `310 MB`
 pub(crate) fn size_text(bytes: u64) -> String {
     const UNITS: [&str; 4] = ["KB", "MB", "GB", "TB"];
     let mut value = bytes as f64 / 1024.;

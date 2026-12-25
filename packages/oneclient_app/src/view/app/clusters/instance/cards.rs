@@ -12,7 +12,6 @@ pub const VERSION_ROW_H: f32 = 48.;
 pub const VERSION_ROW_SPACING: f32 = 4.;
 pub const LOADER_MARK_SIZE: f32 = 22.;
 pub const BUNDLE_COLUMNS: usize = 3;
-/// Fits a three-line blurb with air above the package count
 pub const BUNDLE_CARD_H: f32 = 144.;
 pub const LOADER_COLUMNS: usize = 2;
 pub const LOADER_CARD_H: f32 = 124.;

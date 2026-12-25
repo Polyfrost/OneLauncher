@@ -74,23 +74,16 @@ pub async fn detect_at(root: &Path) -> LauncherResult<Option<ExternalDetection>>
         return Ok(None);
     }
     let mut instances = Vec::new();
-    for dir in super::subfolders(&root.join("instances")).await {
-        let Some(json) = super::read_json_file(&dir.join(PROFILE)).await else {
-            continue;
-        };
+    for (dir, json) in super::json_in_subfolders(&root.join("instances"), PROFILE).await {
         if let Some(instance) = read_instance(&dir, &json).await {
             instances.push(instance);
         }
     }
-    instances.sort_by_key(|instance| instance.name.to_lowercase());
-    tracing::info!(instances = instances.len(), "detected Polymerium");
-
-    Ok(Some(ExternalDetection {
-        launcher: ExternalLauncher::Polymerium,
-        root: root.to_path_buf(),
+    Ok(Some(ExternalDetection::by_name(
+        ExternalLauncher::Polymerium,
+        root,
         instances,
-        problem: None,
-    }))
+    )))
 }
 
 async fn read_instance(dir: &Path, json: &Value) -> Option<ExternalInstance> {
@@ -149,17 +142,11 @@ async fn read_instance(dir: &Path, json: &Value) -> Option<ExternalInstance> {
     };
     let mut settings = ExternalSettings {
         mem_max: number("java.max_memory").filter(|mb| *mb >= 512),
-        jvm_args: overrides["java.additional_arguments"]
-            .as_str()
-            .map(str::trim)
-            .filter(|args| !args.is_empty())
-            .map(str::to_string),
+        jvm_args: super::json_text(&overrides["java.additional_arguments"]),
         resolution,
         ..ExternalSettings::default()
     };
-    if let Some(java) = overrides["java.home"].as_str().filter(|p| !p.is_empty()) {
-        settings.java_major = java::major_from_install(Path::new(java)).await;
-    }
+    settings.java_major = java::major_named(&overrides["java.home"]).await;
     instance.settings = settings;
     Some(instance)
 }

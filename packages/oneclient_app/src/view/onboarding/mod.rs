@@ -52,13 +52,11 @@ use crate::theme::{colors, rounded, text_size};
 use crate::ui::{border_all_color, entrance_motion_layer};
 use oneclient_core::{ExternalLauncher, MigrationSource};
 
-/// Which optional steps this run shows
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct OnboardingFlow {
     /// OneClient's own earlier install, or a bare `.minecraft` without the
     /// Minecraft Launcher's profiles
     pub migration: bool,
-    /// Profiles from other launchers to bring over
     pub imports: bool,
 }
 
@@ -113,8 +111,6 @@ static LAST_STEP: AtomicUsize = AtomicUsize::new(0);
 
 const SLIDE_DISTANCE: f32 = 44.;
 
-/// Which way the current step slides in: forward from the right, back from
-/// the left. Read once when the step mounts
 pub(crate) fn use_step_direction() -> f32 {
     let route = use_route::<Route>();
     let flow = use_onboarding_flow();
@@ -229,7 +225,6 @@ const DETAILS_PAD_LEFT: f32 = 24.;
 const DETAILS_PAD_RIGHT: f32 = 80.;
 /// The buttons' own space at either side
 const NAV_INSET: f32 = 40.;
-/// Either side of a step on narrow windows: the import step's column
 const COMPACT_LEFT: f32 = 28.;
 const COMPACT_RIGHT: f32 = 44.;
 
@@ -523,7 +518,6 @@ pub(crate) fn version_chip(
 }
 
 pub(crate) fn step_heading(title: &str, subtitle: &str) -> impl IntoElement {
-    // The import step's heading, so steps keep their shape
     let dense = onboarding_dense();
     rect()
         .vertical()

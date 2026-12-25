@@ -25,7 +25,6 @@ use super::{
 const DB_FILE: &str = "profiles.db";
 const PROFILES_DIR: &str = "profiles";
 
-/// Lunar's own files inside a profile folder, never part of the game
 const PROFILE_EXCLUDE: &[&str] = &[
     "logs",
     "game-versions",

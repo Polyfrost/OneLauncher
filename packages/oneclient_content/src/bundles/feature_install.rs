@@ -200,7 +200,6 @@ pub(super) async fn install(
         if taken {
             overrides::sync_feature_overrides(&archive.bundle.path, bundle, &cluster).await?;
         }
-        // An earlier bundle may have brought it by now
         let present = PresentContent::load(cluster_id, ctx).await?;
         for (file, (artifact, name)) in downloads {
             if !present.contains(file) {

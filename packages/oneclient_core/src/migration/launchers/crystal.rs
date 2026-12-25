@@ -21,7 +21,6 @@ use super::{ExternalDetection, ExternalInstance, ExternalLauncher, version_json}
 const INSTANCE_XML: &str = "instance.xml";
 const GAME_DIR: &str = ".minecraft";
 
-/// Loader marker files and the loader each stands for
 const MARKERS: &[(&str, GameLoader)] = &[
     (".nfmlversion", GameLoader::NeoForge),
     (".fmlversion", GameLoader::Forge),
@@ -65,15 +64,11 @@ pub async fn detect_at(root: &Path) -> LauncherResult<Option<ExternalDetection>>
             instances.push(instance);
         }
     }
-    instances.sort_by_key(|instance| instance.name.to_lowercase());
-    tracing::info!(instances = instances.len(), "detected Crystal Launcher");
-
-    Ok(Some(ExternalDetection {
-        launcher: ExternalLauncher::Crystal,
-        root: root.to_path_buf(),
+    Ok(Some(ExternalDetection::by_name(
+        ExternalLauncher::Crystal,
+        root,
         instances,
-        problem: None,
-    }))
+    )))
 }
 
 /// `<key>value</key>` or `key="value"`, whichever the file uses

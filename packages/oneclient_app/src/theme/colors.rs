@@ -308,7 +308,6 @@ const ON_LIGHT_BG: Rgb = (22, 30, 54);
 const ON_DARK_BG: Rgb = (213, 219, 255);
 
 const MIN_LIGHT_TEXT_CONTRAST: f32 = 3.;
-/// What labels on a filled control must reach against its fill
 const MIN_TEXT_CONTRAST: f32 = 4.5;
 
 fn luminance((r, g, b): Rgb) -> f32 {

@@ -53,7 +53,6 @@ pub fn default_roots() -> Vec<PathBuf> {
     {
         roots.push(dir);
     }
-    // The "Home" profile runs the regular `.minecraft`
     if let Some(mc) = super::super::vanilla::old_root()
         && has_hmcl_versions(&mc)
     {
@@ -62,7 +61,6 @@ pub fn default_roots() -> Vec<PathBuf> {
     roots
 }
 
-/// HMCL leaves its settings files in the versions it ran
 fn has_hmcl_versions(game_dir: &Path) -> bool {
     std::fs::read_dir(game_dir.join("versions")).is_ok_and(|mut entries| {
         entries.any(|entry| {
@@ -82,7 +80,6 @@ pub fn looks_like_root(root: &Path) -> bool {
         || has_hmcl_versions(&root.join(".minecraft"))
 }
 
-/// Every game folder the configs name, plus the obvious ones
 async fn game_dirs(root: &Path) -> Vec<PathBuf> {
     let resolve = |path: &str| {
         let path = super::tidy_path(path);
@@ -141,18 +138,13 @@ pub async fn detect_at(root: &Path) -> LauncherResult<Option<ExternalDetection>>
             }
         }
     }
-    instances.sort_by_key(|instance| std::cmp::Reverse(instance.hints.last_played));
-    tracing::info!(instances = instances.len(), "detected HMCL");
-
-    Ok(Some(ExternalDetection {
-        launcher: ExternalLauncher::Hmcl,
-        root: root.to_path_buf(),
+    Ok(Some(ExternalDetection::by_last_played(
+        ExternalLauncher::Hmcl,
+        root,
         instances,
-        problem: None,
-    }))
+    )))
 }
 
-/// Where a version runs and the settings it overrides
 struct VersionSetup {
     run_dir: RunDir,
     settings: ExternalSettings,
@@ -244,11 +236,7 @@ async fn new_settings(json: &Value) -> VersionSetup {
         settings.mem_max = memory(&json["maxMemory"]);
     }
     if has("jvmOptions") {
-        settings.jvm_args = json["jvmOptions"]
-            .as_str()
-            .map(str::trim)
-            .filter(|a| !a.is_empty())
-            .map(str::to_string);
+        settings.jvm_args = super::json_text(&json["jvmOptions"]);
     }
     if has("width") || has("height") {
         settings.resolution = size(&json["width"], &json["height"]);
@@ -285,18 +273,12 @@ async fn legacy_settings(json: &Value) -> VersionSetup {
         mem_max: (json["autoMemory"].as_bool() != Some(true))
             .then(|| memory(&json["maxMemory"]))
             .flatten(),
-        jvm_args: json["javaArgs"]
-            .as_str()
-            .map(str::trim)
-            .filter(|a| !a.is_empty())
-            .map(str::to_string),
+        jvm_args: super::json_text(&json["javaArgs"]),
         resolution: size(&json["width"], &json["height"]),
         fullscreen: json["fullscreen"].as_bool().filter(|f| *f),
         ..ExternalSettings::default()
     };
-    if let Some(java) = json["javaDir"].as_str().filter(|p| !p.is_empty()) {
-        settings.java_major = java::major_from_install(Path::new(java)).await;
-    }
+    settings.java_major = java::major_named(&json["javaDir"]).await;
     // An ordinal or the name, depending on the version that wrote it
     let kind = match &json["gameDirType"] {
         Value::Number(n) => n.as_u64(),

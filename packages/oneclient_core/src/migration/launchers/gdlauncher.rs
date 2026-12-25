@@ -14,7 +14,7 @@ use std::path::{Path, PathBuf};
 use serde_json::Value;
 
 use crate::LauncherResult;
-use oneclient_common::domain::{GameLoader, ProviderId};
+use oneclient_common::domain::ProviderId;
 
 use super::{
     ExternalDetection, ExternalInstance, ExternalLauncher, ExternalSettings, LinkedPack, java,
@@ -22,15 +22,12 @@ use super::{
 
 const CARBON_DIR: &str = "gdlauncher_carbon";
 const LEGACY_DIR: &str = "gdlauncher_next";
-/// Legacy GDLauncher's own files inside an instance folder
 const LEGACY_EXCLUDE: &[&str] = &[
     "config.json",
     "manifest.json",
     "installing.lock",
     "background.*",
 ];
-
-// ------------------------------------------------------------------ Carbon
 
 /// Electron's `appData` holds Carbon's `userData` on Windows and macOS;
 /// Linux uses the XDG data folder
@@ -68,23 +65,17 @@ pub async fn detect_at(root: &Path) -> LauncherResult<Option<ExternalDetection>>
     };
 
     let mut instances = Vec::new();
-    for dir in super::subfolders(&runtime.join("instances")).await {
-        let Some(json) = super::read_json_file(&dir.join("instance.json")).await else {
-            continue;
-        };
+    for (dir, json) in super::json_in_subfolders(&runtime.join("instances"), "instance.json").await
+    {
         if let Some(instance) = read_carbon_instance(&dir, &json).await {
             instances.push(instance);
         }
     }
-    instances.sort_by_key(|instance| instance.name.to_lowercase());
-    tracing::info!(instances = instances.len(), "detected GDLauncher");
-
-    Ok(Some(ExternalDetection {
-        launcher: ExternalLauncher::GdLauncher,
-        root: runtime,
+    Ok(Some(ExternalDetection::by_name(
+        ExternalLauncher::GdLauncher,
+        &runtime,
         instances,
-        problem: None,
-    }))
+    )))
 }
 
 async fn read_carbon_instance(dir: &Path, json: &Value) -> Option<ExternalInstance> {
@@ -110,15 +101,7 @@ async fn read_carbon_instance(dir: &Path, json: &Value) -> Option<ExternalInstan
             .as_str()
             .or_else(|| loader["type_"].as_str())
             .unwrap_or_default();
-        match super::loader_named(kind) {
-            Some(found) => {
-                instance.loader = found;
-                instance.loader_version = loader["version"]
-                    .as_str()
-                    .map(|v| super::strip_mc_prefix(v, &mc_version));
-            }
-            None => instance.unsupported_loader = Some(kind.to_string()),
-        }
+        instance.set_loader(kind, loader["version"].as_str());
     }
 
     instance.icon = json["icon"]
@@ -126,30 +109,17 @@ async fn read_carbon_instance(dir: &Path, json: &Value) -> Option<ExternalInstan
         .filter(|icon| !icon.contains("..") && !Path::new(icon).is_absolute())
         .map(|icon| dir.join(icon))
         .filter(|icon| icon.is_file());
-    instance.notes = json["notes"]
-        .as_str()
-        .filter(|notes| !notes.trim().is_empty())
-        .map(str::to_string);
+    instance.notes = super::json_text(&json["notes"]);
     instance.played_secs = json["seconds_played"].as_u64().unwrap_or(0);
     instance.hints.last_played = super::parse_time(&json["last_played"]);
     instance.linked_pack = carbon_pack(&json["modpack"]);
 
-    let text = |value: &Value| {
-        value
-            .as_str()
-            .map(str::trim)
-            .filter(|text| !text.is_empty())
-            .map(str::to_string)
-    };
     let mut settings = ExternalSettings {
-        mem_max: config["memory"]["max_mb"]
-            .as_u64()
-            .and_then(|mb| u32::try_from(mb).ok())
-            .filter(|mb| *mb >= 512),
-        jvm_args: text(&config["extra_java_args"]),
-        hook_pre: text(&json["pre_launch_hook"]),
-        hook_wrapper: text(&json["wrapper_command"]),
-        hook_post: text(&json["post_exit_hook"]),
+        mem_max: super::json_memory(&config["memory"]["max_mb"]),
+        jvm_args: super::json_text(&config["extra_java_args"]),
+        hook_pre: super::json_text(&json["pre_launch_hook"]),
+        hook_wrapper: super::json_text(&json["wrapper_command"]),
+        hook_post: super::json_text(&json["post_exit_hook"]),
         ..ExternalSettings::default()
     };
     if let Some(java) = config["java_override"]["Path"].as_str() {
@@ -173,8 +143,6 @@ fn carbon_pack(pack: &Value) -> Option<LinkedPack> {
         version_id,
     })
 }
-
-// ------------------------------------------------------------------ legacy
 
 /// Electron's `appData`: Roaming on Windows, Application Support on macOS,
 /// `~/.config` on Linux
@@ -223,15 +191,11 @@ pub async fn detect_legacy_at(root: &Path) -> LauncherResult<Option<ExternalDete
             instances.push(instance);
         }
     }
-    instances.sort_by_key(|instance| instance.name.to_lowercase());
-    tracing::info!(instances = instances.len(), "detected legacy GDLauncher");
-
-    Ok(Some(ExternalDetection {
-        launcher: ExternalLauncher::GdLauncherLegacy,
-        root: root.to_path_buf(),
+    Ok(Some(ExternalDetection::by_name(
+        ExternalLauncher::GdLauncherLegacy,
+        root,
         instances,
-        problem: None,
-    }))
+    )))
 }
 
 async fn read_legacy_instance(dir: &Path, json: &Value) -> Option<ExternalInstance> {
@@ -247,41 +211,23 @@ async fn read_legacy_instance(dir: &Path, json: &Value) -> Option<ExternalInstan
     );
 
     let kind = loader["loaderType"].as_str().unwrap_or("vanilla");
-    match super::loader_named(kind) {
-        Some(found) => {
-            instance.loader = found;
-            if found != GameLoader::Vanilla {
-                instance.loader_version = loader["loaderVersion"]
-                    .as_str()
-                    .map(|v| super::strip_mc_prefix(v, &mc_version));
-            }
-        }
-        None => instance.unsupported_loader = Some(kind.to_string()),
-    }
+    instance.set_loader(kind, loader["loaderVersion"].as_str());
 
     instance.icon = json["background"]
         .as_str()
         .filter(|icon| !icon.contains(['/', '\\']))
         .map(|icon| dir.join(icon))
         .filter(|icon| icon.is_file());
-    instance.notes = json["notes"]
-        .as_str()
-        .filter(|notes| !notes.trim().is_empty())
-        .map(str::to_string);
+    instance.notes = super::json_text(&json["notes"]);
     // Counted in minutes
     instance.played_secs = json["timePlayed"].as_u64().unwrap_or(0) * 60;
     instance.hints.last_played = super::parse_time(&json["lastPlayed"]);
-    if loader["source"].as_str() == Some("curseforge")
-        && let (Some(project_id), Some(version_id)) = (
-            super::json_id(&loader["projectID"]),
-            super::json_id(&loader["fileID"]),
-        )
-    {
-        instance.linked_pack = Some(LinkedPack {
-            provider: ProviderId::CurseForge,
-            project_id,
-            version_id,
-        });
+    if loader["source"].as_str() == Some("curseforge") {
+        instance.linked_pack = LinkedPack::from_ids(
+            ProviderId::CurseForge,
+            &loader["projectID"],
+            &loader["fileID"],
+        );
     }
     instance.layout.exclude = LEGACY_EXCLUDE.iter().map(|s| (*s).to_string()).collect();
 
@@ -304,17 +250,12 @@ async fn read_legacy_instance(dir: &Path, json: &Value) -> Option<ExternalInstan
         _ => None,
     };
     let mut settings = ExternalSettings {
-        mem_max: json["javaMemory"]
-            .as_u64()
-            .and_then(|mb| u32::try_from(mb).ok())
-            .filter(|mb| *mb >= 512),
+        mem_max: super::json_memory(&json["javaMemory"]),
         jvm_args,
         resolution,
         ..ExternalSettings::default()
     };
-    if let Some(java) = json["customJavaPath"].as_str().filter(|p| !p.is_empty()) {
-        settings.java_major = java::major_from_install(Path::new(java)).await;
-    }
+    settings.java_major = java::major_named(&json["customJavaPath"]).await;
     instance.settings = settings;
     Some(instance)
 }
@@ -322,6 +263,7 @@ async fn read_legacy_instance(dir: &Path, json: &Value) -> Option<ExternalInstan
 #[cfg(test)]
 mod tests {
     use super::*;
+    use oneclient_common::domain::GameLoader;
 
     async fn write(path: PathBuf, body: &str) {
         polyio::create_dir_all(path.parent().unwrap())

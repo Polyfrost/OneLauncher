@@ -12,11 +12,9 @@ use super::art::keep;
 
 const MAX_PROGRAM_BYTES: u64 = 256 * 1024 * 1024;
 const MAX_ICON_BYTES: u64 = 2 * 1024 * 1024;
-/// A tree entry: name, flags, two numbers and a date
 const NODE: usize = 22;
 const COMPRESSED: u16 = 1;
 const FOLDER: u16 = 2;
-/// The icon's folders, best first
 const SIZES: [&str; 4] = ["scalable", "128x128", "50x50", "32x32"];
 
 /// The program's own icons by name (`grass`, `steve_legacy`), copied into
@@ -123,7 +121,6 @@ fn index_at(b: &[u8], at: usize) -> Option<usize> {
     usize::try_from(u32_at(b, at)?).ok()
 }
 
-/// Qt's hash of a resource's name
 fn hash(name: &str) -> u32 {
     name.encode_utf16().fold(0u32, |h, c| {
         let h = (h << 4).wrapping_add(u32::from(c));
@@ -131,7 +128,6 @@ fn hash(name: &str) -> u32 {
     })
 }
 
-/// An entry of the name table: its length, hash and letters
 fn name_entry(name: &str) -> Vec<u8> {
     let letters: Vec<u16> = name.encode_utf16().collect();
     let mut entry = (letters.len() as u16).to_be_bytes().to_vec();
@@ -154,11 +150,8 @@ fn name_at(b: &[u8], at: usize) -> Option<String> {
     (u32_at(b, at + 2)? == hash(&name)).then_some(name)
 }
 
-/// A file in the tree: its path, whether it is compressed, where its
-/// contents start among all contents
 type File = (String, bool, usize);
 
-/// Every file under the folder at `node`, or `None` when this isn't a tree
 fn walk(
     b: &[u8],
     tree: usize,
@@ -245,7 +238,6 @@ fn contents_start(b: &[u8], files: &[File]) -> Option<usize> {
         })
 }
 
-/// The instance icons in a program, by name, as (extension, contents)
 fn read(b: &[u8]) -> HashMap<String, (&'static str, Vec<u8>)> {
     let mut icons = HashMap::new();
     let Some(known) = find_all(b, &name_entry("instances")).next() else {

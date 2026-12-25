@@ -1,6 +1,3 @@
-//! "Other files" on the "What should come along?" screen: one row like the
-//! rest, which opens to pick single files and folders
-
 use freya::prelude::*;
 
 use super::bring::{PartRow, size_or_small};
@@ -11,21 +8,16 @@ use crate::components::{Icon, IconType};
 use crate::i18n::{t, tf};
 use crate::theme::{colors, rounded, text_size};
 
-/// A folder with more than this is not one anyone picks through
 const ITEMS_SHOWN: usize = 150;
 
 #[derive(PartialEq)]
 pub(super) struct OtherFiles {
-    /// The row itself, as any other part's
     pub(super) row: PartRow,
-    /// Everything it holds with its size, largest first; empty until measured
     pub(super) items: Vec<(String, u64)>,
-    /// Whether each of `items` comes along
     pub(super) on: Vec<bool>,
     pub(super) source: SourceId,
     pub(super) plan: State<ImportPlan>,
     pub(super) scroll: ScrollController,
-    /// Where the list's content starts, in the window
     pub(super) anchors: State<(f32, Option<f32>)>,
 }
 
@@ -104,13 +96,11 @@ impl Component for OtherFiles {
     }
 }
 
-/// One file or folder in "Other files"
 #[derive(PartialEq)]
 struct FileRow {
     name: String,
     bytes: u64,
     on: bool,
-    /// Every name in the list
     all: Vec<String>,
     source: SourceId,
     plan: State<ImportPlan>,
@@ -177,7 +167,6 @@ impl Component for FileRow {
     }
 }
 
-/// The row's box: everything, some of it, or nothing
 pub(super) fn row_box(on: bool, mixed: bool) -> Element {
     if mixed {
         check_box_some()
@@ -186,7 +175,6 @@ pub(super) fn row_box(on: bool, mixed: bool) -> Element {
     }
 }
 
-/// "Choose", which opens the row
 #[derive(PartialEq)]
 pub(super) struct ChooseButton {
     pub(super) open: bool,

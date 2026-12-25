@@ -405,7 +405,6 @@ impl Component for InstanceHeader {
                 }
             });
         let title = branded.unwrap_or_else(|| cluster.display_name());
-        // Its own versions always have them; elsewhere it is news
         let features = cluster.uses_bundles() && cluster.kind != ClusterKind::OneClient;
 
         header
@@ -429,7 +428,6 @@ impl Component for InstanceHeader {
                             .spacing(10.)
                             .width(Size::fill())
                             .child(
-                                // A long name gives way to the chip beside it
                                 label()
                                     .text(title)
                                     .font_size(text_size(title_size))

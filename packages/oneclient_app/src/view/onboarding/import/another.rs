@@ -1,6 +1,3 @@
-//! "Any other launchers to bring over?": what is already coming, and the
-//! other installs on this PC
-
 use freya::prelude::*;
 use oneclient_core::{ExternalDetection, ExternalLauncher, Part};
 
@@ -19,11 +16,8 @@ use crate::theme::{colors, rounded, text_size};
 use crate::ui::border_all_color;
 use crate::view::onboarding::{onboarding_compact, onboarding_dense};
 
-/// Wide enough for "Modrinth App" and "Prism Launcher", so every summary
-/// starts on the same line
 const NAME_COLUMN: f32 = 160.;
 
-/// The installs not brought over yet
 pub(crate) fn remaining(ctx: &ImportCtx) -> Vec<&ExternalDetection> {
     let plan = ctx.plan.read();
     ctx.sources
@@ -37,7 +31,6 @@ pub(crate) fn remaining(ctx: &ImportCtx) -> Vec<&ExternalDetection> {
         .collect()
 }
 
-/// A part's name inside a sentence: "screenshots", but "Lunar Client HUD"
 fn in_sentence(part: Part, launcher: ExternalLauncher) -> String {
     let name = part_label(part, launcher);
     if name.starts_with(launcher.display_name()) {
@@ -50,14 +43,12 @@ fn in_sentence(part: Part, launcher: ExternalLauncher) -> String {
         .unwrap_or_default()
 }
 
-/// `3 instances · all files` / `· no screenshots or replays`
 pub(crate) fn summary(source: &SourcePlan) -> String {
     let n = source.selected_count();
     if n == 0 || source.copies_nothing() {
         return t("oneclient.onboarding.import.another.skipped").to_string();
     }
     let off = source.left_out();
-    // Not whole parts: single files, and mods with known issues
     let some = usize::from(source.leaves_some_other()) + usize::from(!source.skip_mods.is_empty());
     let what = if off.is_empty() && some > 0 {
         t("oneclient.onboarding.import.another.some_left_out").to_string()
@@ -224,15 +215,11 @@ pub(crate) fn another_body(ctx: &ImportCtx) -> Element {
 
 #[derive(PartialEq)]
 struct DoneRow {
-    /// Rows after the first are ruled off from the one above
     first: bool,
-    /// Gone through with nothing coming
     skipped: bool,
     launcher: ExternalLauncher,
-    /// Led by its folder when two installs of the launcher came along
     summary: String,
     on_edit: EventHandler<()>,
-    /// The only one coming: leaving it out starts the step over
     last: bool,
     on_remove: EventHandler<()>,
 }
@@ -249,7 +236,6 @@ impl Component for DoneRow {
         let x_id = use_a11y();
         let x_focus = use_focus(x_id);
         let cancel_id = use_a11y();
-        // Narrow windows put the summary under the name instead of cutting it
         let stacked = onboarding_compact();
         let mut row = rect()
             .horizontal()
@@ -362,7 +348,6 @@ impl Component for DoneRow {
                     .on_press(move |_| on_edit.call(()))
                     .child(
                         label()
-                            // Nothing to change on one that was skipped
                             .text(if self.skipped {
                                 t("oneclient.onboarding.import.another.pick")
                             } else {
@@ -374,7 +359,6 @@ impl Component for DoneRow {
                     ),
             )
             .child(
-                // Leave it out, after a word on what that does
                 rect()
                     .center()
                     .width(Size::px(30.))
@@ -412,7 +396,6 @@ impl Component for DoneRow {
 }
 
 impl DoneRow {
-    /// "Leave Lunar Client out?": what leaving it out does, before it does
     fn confirm(
         &self,
         mut confirming: State<bool>,
@@ -513,7 +496,6 @@ impl DoneRow {
     }
 }
 
-/// Puts focus on the safe choice, Cancel, once the dialog has opened
 #[derive(PartialEq)]
 pub(super) struct FocusOnOpen {
     pub(super) id: AccessibilityId,

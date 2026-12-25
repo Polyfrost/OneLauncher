@@ -10,19 +10,14 @@ use image::{Rgba, RgbaImage};
 use sha2::{Digest, Sha256};
 
 const TEXTURES: &str = "assets/minecraft/textures/block/";
-/// The picture's edge, and half the block's width in it
 const EDGE: u32 = 144;
 const HALF: f32 = 62.;
-/// How many game versions are looked through for textures
 const JARS_TRIED: usize = 6;
-/// A player's own icon larger than this is not read
 const MAX_CUSTOM_BYTES: usize = 4 * 1024 * 1024;
 /// The launcher's grass, and how it lights a block's top, left and right
 const GRASS: [f32; 3] = [0.76, 1.14, 0.55];
 const LIGHT: [f32; 3] = [1.39, 1.0, 0.42];
 
-/// The icon `key` names, as a picture in OneClient's caches; `None` when it
-/// can't be drawn here
 pub(super) async fn icon(root: &Path, key: &str, cache: &Path) -> Option<PathBuf> {
     if key.starts_with("data:") {
         return custom(key, cache).await;
@@ -47,7 +42,6 @@ pub(super) async fn icon(root: &Path, key: &str, cache: &Path) -> Option<PathBuf
     None
 }
 
-/// `data:image/png;base64,...`
 async fn custom(uri: &str, cache: &Path) -> Option<PathBuf> {
     let data = uri.split_once(";base64,")?.1;
     if data.len() > MAX_CUSTOM_BYTES {
@@ -69,7 +63,6 @@ async fn custom(uri: &str, cache: &Path) -> Option<PathBuf> {
     Some(out)
 }
 
-/// The game jars in `versions`, newest first
 fn jars(root: &Path) -> Vec<PathBuf> {
     let mut found: Vec<(std::time::SystemTime, PathBuf)> = std::fs::read_dir(root.join("versions"))
         .into_iter()
@@ -90,7 +83,6 @@ fn jars(root: &Path) -> Vec<PathBuf> {
         .collect()
 }
 
-/// A face's texture, and one laid over it in the grass's colour
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Face {
     texture: String,
@@ -108,7 +100,6 @@ impl Face {
     }
 }
 
-/// Top, left and right of the block an icon names
 fn faces(key: &str) -> Option<[Face; 3]> {
     let name = key.to_ascii_lowercase();
     if name.is_empty() || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {

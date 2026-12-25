@@ -39,7 +39,6 @@ pub fn default_root() -> Option<PathBuf> {
     looks_like_root(&root).then_some(root)
 }
 
-/// Dawn can move its data elsewhere and leaves a pointer behind
 fn relocated(base: &Path) -> Option<PathBuf> {
     let text = std::fs::read_to_string(base.join(HOME_POINTER)).ok()?;
     let json: Value = serde_json::from_str(&text).ok()?;

@@ -8,7 +8,6 @@ use std::path::{Path, PathBuf};
 
 use super::{ExternalDetection, ExternalLauncher, art_lunar, art_prism, block_icon, dawn};
 
-/// Fills in what the launcher shows for each instance
 pub(super) async fn fill(detection: &mut ExternalDetection) {
     let Ok(cache) = oneclient_common::paths::caches_dir() else {
         return;

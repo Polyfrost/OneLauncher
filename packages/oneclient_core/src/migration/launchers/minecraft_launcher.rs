@@ -293,7 +293,6 @@ fn neoforge_mc_version(version: &str) -> String {
     }
 }
 
-/// `-Xmx4G`, `-Xmx4096M` and `-Xmx4096m` in megabytes
 pub(super) fn max_memory_mb(args: &str) -> Option<u32> {
     let value = args
         .split_whitespace()

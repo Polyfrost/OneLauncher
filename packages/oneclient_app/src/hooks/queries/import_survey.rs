@@ -8,7 +8,6 @@ use oneclient_core::{
     survey_import_sizes,
 };
 
-/// What the picked instances of one source hold, part by part
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct ImportSurveyQuery {
     instances: Vec<ExternalInstance>,
@@ -41,7 +40,6 @@ impl QueryCapability for ImportSurveyQuery {
     }
 }
 
-/// Counts when `sizes` is false (a few folder listings), sizes otherwise
 pub fn use_import_survey(
     instances: Vec<ExternalInstance>,
     sizes: bool,
@@ -61,8 +59,6 @@ pub fn import_survey(query: &UseQuery<ImportSurveyQuery>) -> Option<ImportSurvey
     super::state::settled_or_loading(query)
 }
 
-/// Whether OneClient's features can go on top of instances that don't
-/// exist yet: `(version, loader, has mods)` each
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct FeatureSupportQuery;
 
@@ -109,7 +105,6 @@ pub fn use_import_feature_support(
     ))
 }
 
-/// Each instance's support, once known
 pub fn feature_support(
     query: &UseQuery<FeatureSupportQuery>,
     instance: &ExternalInstance,

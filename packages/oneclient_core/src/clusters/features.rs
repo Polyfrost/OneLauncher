@@ -266,11 +266,8 @@ pub async fn enable_with_progress(
     Ok(())
 }
 
-/// What turning the features off does to the instance's loader, when
-/// turning them on switched it
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LoaderAfterDisable {
-    /// It goes back to this loader
     Back(GameLoader),
     /// It stays on this one: the player has added mods of their own since
     Stays(GameLoader),

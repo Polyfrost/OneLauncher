@@ -20,7 +20,6 @@ use crate::theme::{colors, rounded, text_size};
 use crate::ui::border_all_color;
 use crate::view::onboarding::onboarding_dense;
 
-/// Past this many, a search box helps find one
 const SEARCH_FROM: usize = 12;
 
 /// Three across in the step's column, two on narrow windows, so a card's
@@ -33,7 +32,6 @@ fn per_row(look: CardLook) -> usize {
     look.per_row()
 }
 
-/// Launchers that draw their instances as Prism does
 fn prism_like(launcher: ExternalLauncher) -> bool {
     matches!(
         launcher,
@@ -47,8 +45,6 @@ fn look_for(launcher: ExternalLauncher, members: &[&ExternalInstance]) -> CardLo
         return CardLook::Banner;
     }
     match launcher {
-        // Lunar's versions on their posters; its modpacks and custom
-        // profiles on their own art, logo, icon or version's poster
         ExternalLauncher::Lunar
             if !members.is_empty() && members.iter().all(|i| i.hints.client_profile) =>
         {
@@ -59,7 +55,6 @@ fn look_for(launcher: ExternalLauncher, members: &[&ExternalInstance]) -> CardLo
         ExternalLauncher::Dawn | ExternalLauncher::Feather => CardLook::Dawn,
         launcher if prism_like(launcher) => CardLook::Cell,
         ExternalLauncher::MinecraftLauncher => CardLook::Row,
-        // Everyone else: the instance's own icon, never a stand-in banner
         _ => CardLook::Tile,
     }
 }
@@ -68,8 +63,6 @@ fn look_for(launcher: ExternalLauncher, members: &[&ExternalInstance]) -> CardLo
 /// sort; a handful reads better as one grid
 const GROUP_FROM: usize = 9;
 
-/// The groups the grid is split into: a client's own versions apart from
-/// its modpacks; a launcher's own groups when it has several
 fn groups<'a>(
     detection: &'a ExternalDetection,
     shown: &[&'a ExternalInstance],
@@ -167,13 +160,11 @@ pub(crate) fn instances_body(
     let grouped = groups(detection, &shown);
     let flat = grouped.iter().all(|g| g.0.is_none());
     let client = detection.launcher.kind() == SourceKind::Client;
-    // A client's modpacks are their own group, below its own versions
     let packs_group = client && grouped.len() == 2;
     let mut index = 0usize;
     let collapsible = prism_like(detection.launcher);
     for (i, (name, members)) in grouped.iter().enumerate() {
         if let Some(name) = name {
-            // The client's own versions carry its logo, as in the client
             let logo = (client && members.iter().all(|m| m.hints.client_profile))
                 .then_some(detection.launcher);
             body.push(group_header(
@@ -185,7 +176,6 @@ pub(crate) fn instances_body(
                 logo,
                 collapsible,
             ));
-            // A folded group, as in Prism, keeps its cards out of sight
             if collapsible && ctx.collapsed.read().contains(name) {
                 index += members.len();
                 continue;
@@ -451,7 +441,6 @@ fn toolbar(
             .maybe_child(
                 (flat && !searching || searching && !shown_keys.is_empty()).then(|| {
                     if searching {
-                        // With a search, the action only touches what is shown
                         select_all(ctx, source, shown_keys, true)
                     } else {
                         select_all(ctx, source, keys, false)
@@ -462,7 +451,6 @@ fn toolbar(
     )
 }
 
-/// A word that does something, in the accent's readable text colour
 fn text_action(text: String, mut on_press: impl FnMut() + 'static) -> Element {
     TextAction {
         text,
@@ -502,7 +490,6 @@ impl Component for TextAction {
     }
 }
 
-/// "Can't be brought over (1)", which opens to say why
 #[derive(PartialEq)]
 pub(crate) struct Disclosure {
     pub(crate) open: bool,
@@ -546,8 +533,6 @@ impl Component for Disclosure {
     }
 }
 
-/// Select all / Clear selection for `keys`; "these" when they are what a
-/// search matched
 fn select_all(ctx: &ImportCtx, source: &SourcePlan, keys: Vec<ImportKey>, these: bool) -> Element {
     let chosen = keys
         .iter()
@@ -583,7 +568,6 @@ fn group_header(
         .count();
     let mut anchors = ctx.anchors;
     rect()
-        // Where "2 modpacks selected" goes
         .maybe(packs, |el| {
             el.on_sized(move |e: Event<SizedEventData>| {
                 anchors.write().1 = Some(e.area.min_y());
@@ -633,7 +617,6 @@ fn group_header(
         .into_element()
 }
 
-/// "▾ SMP": a Prism group's name, which folds the group away as in Prism
 #[derive(PartialEq)]
 struct GroupToggle {
     name: String,
@@ -826,7 +809,6 @@ impl Component for CardRow {
                     .child(card.clone()),
             );
         }
-        // A short last row keeps the columns of the rows above
         for _ in self.cards.len()..self.per_row {
             line = line.child(rect().width(Size::flex(1.)));
         }
@@ -889,7 +871,6 @@ fn client_split(
             &[&source.selected_count(), &supported.len()],
         )];
     }
-    // No modpacks to point at: the line ends with what is already said
     let lead = match (parts.is_empty(), packs.is_empty()) {
         (true, _) => String::new(),
         (false, true) => parts.join(" · "),
@@ -913,8 +894,6 @@ fn client_split(
         .maybe_child((!lead.is_empty()).then(|| words(lead)))
         .child(if packs_group {
             text_action(packs_text, move || {
-                // The group's heading to the top of the grid, its cards
-                // under it
                 let (top, packs) = *anchors.peek();
                 if let Some(at) = packs {
                     scroll.scroll_to_y(-((at - top - 2.).max(0.).round() as i32));
@@ -978,8 +957,6 @@ pub(crate) fn tally_text(source: &SourcePlan, bytes: Option<u64>, client: bool) 
     }
 }
 
-/// The tally with a warning beside it, not under it: a taller note would
-/// push the switch that was just pressed out of the grid
 fn tally_with_warning(tally: String, warning: String) -> Element {
     rect()
         .horizontal()
@@ -1015,8 +992,6 @@ fn tally_with_warning(tally: String, warning: String) -> Element {
         .into_element()
 }
 
-/// The note under the grid: the tally, and above it a just-moved version
-/// with a way back
 pub(crate) fn instances_note(ctx: &ImportCtx, source: &SourcePlan) -> Element {
     let client = source.launcher.kind() == SourceKind::Client;
     let text = tally(ctx, source, client);

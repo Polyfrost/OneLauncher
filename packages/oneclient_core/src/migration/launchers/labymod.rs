@@ -68,10 +68,7 @@ pub async fn detect_at(root: &Path) -> LauncherResult<Option<ExternalDetection>>
     let config = super::read_json_file(&root.join(CONFIG))
         .await
         .unwrap_or(Value::Null);
-    let shared_game_dir = config["gameDirectory"]
-        .as_str()
-        .filter(|dir| !dir.trim().is_empty())
-        .map(super::tidy_path)
+    let shared_game_dir = super::json_path(&config["gameDirectory"])
         .or_else(super::super::vanilla::old_root)
         .unwrap_or_else(|| root.to_path_buf());
 
@@ -101,15 +98,11 @@ pub async fn detect_at(root: &Path) -> LauncherResult<Option<ExternalDetection>>
             instances.push(instance);
         }
     }
-    instances.sort_by_key(|instance| std::cmp::Reverse(instance.hints.last_played));
-    tracing::info!(instances = instances.len(), "detected LabyMod");
-
-    Ok(Some(ExternalDetection {
-        launcher: ExternalLauncher::LabyMod,
-        root: root.to_path_buf(),
+    Ok(Some(ExternalDetection::by_last_played(
+        ExternalLauncher::LabyMod,
+        root,
         instances,
-        problem: None,
-    }))
+    )))
 }
 
 struct Source<'a> {
@@ -147,10 +140,7 @@ async fn read_instance(entry: &Value, source: &Source<'_>) -> Option<ExternalIns
     let kind = entry["type"].as_str().unwrap_or("vanilla");
     let labymod = kind == "labymod";
 
-    let own_dir = entry["gameDirectory"]
-        .as_str()
-        .filter(|dir| !dir.trim().is_empty())
-        .map(super::tidy_path);
+    let own_dir = super::json_path(&entry["gameDirectory"]);
     let separate = entry["separateGameDirectory"].as_bool() == Some(true);
     let game_dir = match own_dir.clone() {
         Some(dir) => dir,
@@ -196,11 +186,8 @@ async fn read_instance(entry: &Value, source: &Source<'_>) -> Option<ExternalIns
         instance.unsupported_loader = Some("LiteLoader".to_string());
     }
 
-    let labymod_dir = entry["loaderRoot"]
-        .as_str()
-        .filter(|dir| !dir.trim().is_empty())
-        .map(super::tidy_path)
-        .unwrap_or_else(|| game_dir.join(LABYMOD_DIR));
+    let labymod_dir =
+        super::json_path(&entry["loaderRoot"]).unwrap_or_else(|| game_dir.join(LABYMOD_DIR));
     let mods_dir = if labymod {
         let loader = entry["labyModLoader"].as_str().unwrap_or("fabric");
         labymod_dir.join(loader).join(&mc_version).join("mods")
@@ -259,30 +246,16 @@ fn linked_pack(pack: &Value) -> Option<LinkedPack> {
         "curseforge" => ProviderId::CurseForge,
         _ => return None,
     };
-    Some(LinkedPack {
-        provider,
-        project_id: super::json_id(&pack["projectId"])?,
-        version_id: super::json_id(&pack["versionId"])?,
-    })
+    LinkedPack::from_ids(provider, &pack["projectId"], &pack["versionId"])
 }
 
-/// The instance's own values; the launcher-wide ones are left to OneClient's
 async fn settings(entry: &Value) -> ExternalSettings {
     let mut settings = ExternalSettings {
-        mem_max: entry["ram"]
-            .as_u64()
-            .and_then(|mb| u32::try_from(mb).ok())
-            .filter(|mb| *mb >= 512),
-        jvm_args: entry["jvmArguments"]
-            .as_str()
-            .map(str::trim)
-            .filter(|args| !args.is_empty())
-            .map(str::to_string),
+        mem_max: super::json_memory(&entry["ram"]),
+        jvm_args: super::json_text(&entry["jvmArguments"]),
         ..ExternalSettings::default()
     };
-    if let Some(java) = entry["customJavaPath"].as_str().filter(|p| !p.is_empty()) {
-        settings.java_major = java::major_from_install(Path::new(java)).await;
-    }
+    settings.java_major = java::major_named(&entry["customJavaPath"]).await;
     settings
 }
 

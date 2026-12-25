@@ -21,10 +21,7 @@ use tokio::io::AsyncReadExt;
 use crate::LauncherResult;
 use oneclient_common::domain::ContentType;
 
-use super::{
-    ExternalDetection, ExternalInstance, ExternalLauncher, ExternalSettings, GameLayout,
-    ImportHints, java,
-};
+use super::{ExternalDetection, ExternalInstance, ExternalLauncher, ExternalSettings, java};
 
 const CONFIG: &str = "config.json";
 const DATA_DIR: &str = "Data";
@@ -54,7 +51,6 @@ pub fn looks_like_root(root: &Path) -> bool {
                 .is_some_and(|name| name.eq_ignore_ascii_case("Badlion Client")))
 }
 
-/// When a version was last played and for how long, in seconds
 #[derive(Default, Clone, Copy)]
 struct Played {
     last: Option<i64>,
@@ -70,11 +66,8 @@ pub async fn detect_at(root: &Path) -> LauncherResult<Option<ExternalDetection>>
         .await
         .unwrap_or(Value::Null);
 
-    let configured_dir = config["client_mc_path"]
-        .as_str()
-        .filter(|dir| !dir.trim().is_empty())
-        .map(super::tidy_path)
-        .filter(|dir| super::there_or_unplugged(dir));
+    let configured_dir =
+        super::json_path(&config["client_mc_path"]).filter(|dir| super::there_or_unplugged(dir));
     let game_dir = match configured_dir {
         Some(dir) => dir,
         None => match logged_game_dir(root).await {
@@ -132,35 +125,21 @@ pub async fn detect_at(root: &Path) -> LauncherResult<Option<ExternalDetection>>
         );
         instance.played_secs = played.total;
         instance.settings = settings.clone();
-        instance.layout = GameLayout {
-            // `.minecraft/mods` belongs to the other launchers sharing the
-            // folder; Badlion has none of its own to read
-            content_dirs: vec![(ContentType::Mod, root.join(DATA_DIR).join("mods"))],
-            shared_dir: None,
-            fallback_files: Vec::new(),
-            settings_dir: None,
-            exclude: Vec::new(),
-        };
-        instance.hints = ImportHints {
-            client_profile: true,
-            last_played: played.last,
-            ..ImportHints::default()
-        };
+        // `.minecraft/mods` belongs to the other launchers sharing the
+        // folder; Badlion has none of its own to read
+        instance.layout.content_dirs = vec![(ContentType::Mod, root.join(DATA_DIR).join("mods"))];
+        instance.hints.client_profile = true;
+        instance.hints.last_played = played.last;
         instances.push(instance);
     }
 
-    instances.sort_by_key(|instance| std::cmp::Reverse(instance.hints.last_played));
-    tracing::info!(instances = instances.len(), "detected Badlion Client");
-
-    Ok(Some(ExternalDetection {
-        launcher: ExternalLauncher::Badlion,
-        root: root.to_path_buf(),
+    Ok(Some(ExternalDetection::by_last_played(
+        ExternalLauncher::Badlion,
+        root,
         instances,
-        problem: None,
-    }))
+    )))
 }
 
-/// One set of launch settings shared by every version
 async fn settings(config: &Value) -> ExternalSettings {
     let number = |key: &str| config[key].as_u64().and_then(|n| u32::try_from(n).ok());
     let resolution = match (
@@ -175,16 +154,10 @@ async fn settings(config: &Value) -> ExternalSettings {
         resolution,
         ..ExternalSettings::default()
     };
-    if let Some(java) = config["client_java_path"]
-        .as_str()
-        .filter(|p| !p.is_empty())
-    {
-        settings.java_major = java::major_from_install(Path::new(java)).await;
-    }
+    settings.java_major = java::major_named(&config["client_java_path"]).await;
     settings
 }
 
-/// The game folder the newest launcher log says it set
 async fn logged_game_dir(root: &Path) -> Option<PathBuf> {
     let mut logs = Vec::new();
     let mut entries = polyio::read_dir(root.join(LAUNCHER_LOGS)).await.ok()?;
@@ -227,7 +200,6 @@ async fn read_log(path: &Path) -> Option<String> {
     }
 }
 
-/// The version the game log was written by
 async fn logged_version(log: &Path) -> Option<String> {
     let text = polyio::read_to_string(log).await.ok()?;
     text.lines()

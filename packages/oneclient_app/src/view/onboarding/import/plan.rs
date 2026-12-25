@@ -15,36 +15,26 @@ use oneclient_core::{
 use super::sources::{import_key, merge_target, source_id};
 use crate::hooks::ClusterBundles;
 
-/// Played within this long counts as "still played" for the defaults
 pub(crate) const RECENT_SECS: i64 = 180 * 86_400;
-/// A client's modpacks come along by default only when played this lately
 pub(crate) const RECENT_PACK_SECS: i64 = 30 * 86_400;
 /// Distant terrain over this size starts left out: it fills in again
 pub(crate) const LARGE_TERRAIN_BYTES: u64 = 1 << 30;
 
 pub(crate) type ImportKey = String;
-/// `launcher|root`, one per install
 pub(crate) type SourceId = String;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) enum Stage {
-    /// "Where are you coming from?"
     Source,
-    /// "Find your launcher": the less common launchers and a folder picker
     More,
-    /// "Which instances would you like to bring over?"
     Instances,
-    /// "What should come along?"
     Bring,
-    /// "Any other launchers to bring over?"
     Another,
 }
 
-/// One screen of the step: a stage, and the source it is about
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(crate) struct Screen {
     pub(crate) stage: Stage,
-    /// The source the loop is on; for `Another`, the one just finished
     pub(crate) source: Option<SourceId>,
     /// Which time the source was opened. Every screen of one walk through
     /// it (its instances, what comes along, "Any other launchers?") shares
@@ -62,7 +52,6 @@ impl Screen {
         }
     }
 
-    /// Another screen of the same visit
     pub(crate) fn then(&self, stage: Stage) -> Self {
         Self {
             stage,
@@ -71,7 +60,6 @@ impl Screen {
         }
     }
 
-    /// Remounts (and so replays the entrance) per stage and source
     pub(crate) fn key(&self) -> String {
         format!(
             "{:?}:{}",
@@ -81,28 +69,22 @@ impl Screen {
     }
 }
 
-/// What happens to one instance
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct InstancePick {
     pub(crate) selected: bool,
-    /// Goes into this OneClient version instead of becoming an instance
     pub(crate) main: Option<i64>,
     /// The OneClient version it goes into by itself when ticked while nobody
     /// has that version yet; gone once the player picks a place for it
     pub(crate) fits: Option<i64>,
-    /// OneClient's features on top, for an instance of its own
     pub(crate) features: bool,
 }
 
-/// A version that moved from one instance to another, for Undo
 #[derive(Debug, Clone, Default, PartialEq)]
 pub(crate) struct MainUndo {
     source: SourceId,
     key: ImportKey,
-    /// The instance that took the version, as it was
     was: InstancePick,
     main: i64,
-    /// Who had the version
     pub(crate) other: ImportKey,
 }
 
@@ -110,24 +92,18 @@ pub(crate) struct MainUndo {
 pub(crate) struct SourcePlan {
     pub(crate) id: SourceId,
     pub(crate) launcher: ExternalLauncher,
-    /// Every instance of the source, picked or not, by import key
     pub(crate) picks: HashMap<ImportKey, InstancePick>,
-    /// What comes along with every picked instance of this source
     pub(crate) parts: PartSet,
     /// Single "Other files" left out, by lowercase name; only means
     /// something while the part itself is on
     pub(crate) left_files: HashSet<String>,
-    /// Mods with known issues the player agreed to leave behind, by hash
     pub(crate) skip_mods: HashSet<String>,
     /// Set once the player decides about distant terrain, on its own tile or
     /// with "Everything we found": only then does its size stop setting the
     /// default. Other tiles never count
     pub(crate) terrain_touched: bool,
-    /// Walked to the end (or skipped with nothing picked)
     pub(crate) done: bool,
-    /// How big what was found is, once measured
     pub(crate) sizes: Option<ImportSurvey>,
-    /// The instances with HUD settings to hand over
     pub(crate) huds: HashSet<ImportKey>,
     /// What "What should come along?" found and offered, once it was left;
     /// `None` until then, when every part counts
@@ -143,14 +119,12 @@ impl SourcePlan {
         self.selected().count()
     }
 
-    /// The OneClient versions its picks fill, apart from `except`
     fn filled(&self, except: &str) -> HashMap<i64, ImportKey> {
         let mut claims = self.claims(except);
         claims.retain(|_, key| self.fills_version(key));
         claims
     }
 
-    /// The OneClient versions its picks go into, apart from `except`
     fn claims(&self, except: &str) -> HashMap<i64, ImportKey> {
         self.selected()
             .filter(|(key, _)| *key != except)
@@ -178,7 +152,6 @@ impl SourcePlan {
         self.sizes = None;
     }
 
-    /// The parts offered for this source that the player turned off
     pub(crate) fn left_out(&self) -> Vec<Part> {
         let found = self.found.unwrap_or_else(PartSet::all);
         Part::ALL
@@ -187,15 +160,12 @@ impl SourcePlan {
             .collect()
     }
 
-    /// Whether this one of the "Other files" comes along
     pub(crate) fn brings_other(&self, name: &str) -> bool {
         self.parts.contains(Part::Other) && !self.left_files.contains(&name.to_ascii_lowercase())
     }
 
-    /// "Other files" comes along without some of what it holds
     pub(crate) fn leaves_some_other(&self) -> bool {
         let found = self.found.unwrap_or_else(PartSet::all);
-        // Names remembered for instances not picked now don't count
         let left_here = match self.sizes.as_ref().and_then(|s| s.get(Part::Other)) {
             Some(other) => other
                 .largest
@@ -209,7 +179,6 @@ impl SourcePlan {
     /// Ticks or unticks one of the "Other files", `all` being every name
     /// found. With none left on the part itself is off
     pub(crate) fn set_other(&mut self, name: &str, all: &[String], on: bool) {
-        // Names of instances not picked right now keep their choice
         let mut left = std::mem::take(&mut self.left_files);
         if !self.parts.contains(Part::Other) {
             left.extend(all.iter().map(|other| other.to_ascii_lowercase()));
@@ -226,7 +195,6 @@ impl SourcePlan {
         self.left_files = left;
     }
 
-    /// The part's own box: ticks everything, unless everything is already
     pub(crate) fn toggle_other(&mut self, all: &[String]) {
         let whole =
             self.parts.contains(Part::Other) && all.iter().all(|name| self.brings_other(name));
@@ -270,13 +238,9 @@ impl SourcePlan {
 
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct ImportPlan {
-    /// The source picked on the first page; `None` is "Start fresh"
     pub(crate) first: Option<SourceId>,
-    /// Every source the player went into, in the order they did
     pub(crate) sources: Vec<SourcePlan>,
-    /// The screens walked so far; the last one is showing
     pub(crate) history: Vec<Screen>,
-    /// The screen each visit was opened from, by visit
     pub(crate) openers: Vec<(u32, Screen)>,
 }
 
@@ -345,8 +309,6 @@ impl ImportPlan {
         });
     }
 
-    /// Opens `source` again from the current screen ("Edit" on the screen
-    /// listing what is coming)
     pub(crate) fn reopen(&mut self, source: &str) {
         self.begin_visit(source);
     }
@@ -380,7 +342,6 @@ impl ImportPlan {
         }
     }
 
-    /// The screen a visit was opened from
     pub(crate) fn opener(&self, visit: u32) -> Option<&Screen> {
         self.openers
             .iter()
@@ -417,7 +378,6 @@ impl ImportPlan {
         claims
     }
 
-    /// Starts a source's plan with its defaults unless it has one already
     pub(crate) fn open_source(
         &mut self,
         detection: &ExternalDetection,
@@ -451,7 +411,6 @@ impl ImportPlan {
         self.first = first;
     }
 
-    /// "Start fresh": nothing comes along
     pub(crate) fn start_fresh(&mut self) {
         self.choose_first(None);
     }
@@ -475,14 +434,12 @@ impl ImportPlan {
         if added && pick.main.is_none() {
             pick.main = pick.fits.filter(|main| !taken.contains_key(main));
         }
-        // One fewer has nothing new to find
         plan.sizes = None;
         if added {
             plan.forget_survey();
         }
     }
 
-    /// Ticks or unticks every instance in `keys`
     pub(crate) fn set_all(&mut self, source: &str, keys: &[ImportKey], on: bool) {
         for key in keys {
             self.set_selected(source, key, on);
@@ -563,7 +520,6 @@ impl ImportPlan {
         if let Some(pick) = plan.picks.get_mut(&undo.key) {
             pick.main = undo.was.main.filter(|main| !taken.contains_key(main));
             pick.fits = undo.was.fits;
-            // Unticked since, it stays that way
             pick.selected &= undo.was.selected;
         }
         // Within the launcher only its own picks stand in the way; another
@@ -630,7 +586,6 @@ pub(crate) fn find_instance<'a>(
         .find(|i| import_key(i) == key)
 }
 
-/// Whether an instance can come along at all
 pub(crate) fn importable(instance: &ExternalInstance) -> bool {
     instance.unsupported_loader.is_none()
 }
@@ -677,8 +632,6 @@ fn fitting_version(instance: &ExternalInstance, items: &[ClusterBundles]) -> Opt
         .map(|cb| cb.cluster.id)
 }
 
-/// What the screens start with for a source, the way someone coming from
-/// it would most likely want it
 pub(crate) fn default_source_plan(
     detection: &ExternalDetection,
     items: &[ClusterBundles],
@@ -809,7 +762,6 @@ pub(crate) fn default_source_plan(
     }
 }
 
-/// Whether the features switch can be on for this support
 pub(crate) fn features_possible(support: Option<&FeatureSupport>) -> bool {
     matches!(
         support,
@@ -830,17 +782,13 @@ pub(crate) fn features_confirmed(support: Option<&FeatureSupport>) -> bool {
     )
 }
 
-/// One import the summary hands to the background importer
 #[derive(Debug, Clone)]
 pub(crate) struct PlannedImport<'a> {
-    /// The install it comes from
     pub(crate) source: SourceId,
     pub(crate) instance: &'a ExternalInstance,
     pub(crate) into: Option<&'a ClusterBundles>,
     pub(crate) parts: PartSet,
-    /// Single "Other files" left out
     pub(crate) leave_out: Vec<String>,
-    /// Mods left out, by hash
     pub(crate) skip: HashSet<String>,
     pub(crate) features: Option<BundleSelection>,
     /// The features were asked for and are known to be available; when

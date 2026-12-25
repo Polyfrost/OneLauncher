@@ -97,7 +97,6 @@ pub enum ExternalLauncher {
 }
 
 impl ExternalLauncher {
-    /// Every launcher OneClient can import from
     pub const ALL: &[Self] = &[
         Self::Prism,
         Self::PolyMc,
@@ -233,7 +232,6 @@ impl ExternalLauncher {
     }
 }
 
-/// What kind of product an install is, for the import screens
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum SourceKind {
     /// Players run its built-in features; its versions become OneClient's own
@@ -286,6 +284,20 @@ pub struct LinkedPack {
     pub version_id: String,
 }
 
+impl LinkedPack {
+    pub(super) fn from_ids(
+        provider: ProviderId,
+        project_id: &serde_json::Value,
+        version_id: &serde_json::Value,
+    ) -> Option<Self> {
+        Some(Self {
+            provider,
+            project_id: json_id(project_id)?,
+            version_id: json_id(version_id)?,
+        })
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct ExternalInstance {
     pub launcher: ExternalLauncher,
@@ -325,7 +337,6 @@ pub struct GameLayout {
     /// sync group). Its worlds and settings are laid down first and the
     /// profile's own files win over them; its content folders are not read
     pub shared_dir: Option<PathBuf>,
-    /// Top-level entries of `game_dir` that belong to the launcher
     pub exclude: Vec<String>,
     /// `(source, relative destination)` copied only where the profile has
     /// no file of its own (Dawn keeps synced options in
@@ -370,7 +381,6 @@ pub struct ImportHints {
     /// for it: Prism's `grass`, the Minecraft Launcher's `Furnace` (or a
     /// picture of the player's, as a `data:` address)
     pub builtin_icon: Option<String>,
-    /// Lunar's poster for the version, from Lunar's own files
     pub poster: Option<PathBuf>,
     /// The loader the launcher says the profile runs, when the import takes
     /// it as plain (Dawn's own features ride on Fabric)
@@ -380,7 +390,6 @@ pub struct ImportHints {
     pub drawn_icon: Option<PathBuf>,
 }
 
-/// See [`ExternalInstance::key`]
 pub type InstanceKey = (PathBuf, String);
 
 impl ExternalInstance {
@@ -393,7 +402,6 @@ impl ExternalInstance {
         )
     }
 
-    /// Where `content_type` lives for this profile
     pub fn content_dir(&self, content_type: ContentType) -> PathBuf {
         self.layout
             .content_dirs
@@ -460,7 +468,6 @@ impl ExternalInstance {
     }
 }
 
-/// Unix seconds a file was last written
 pub(crate) async fn modified_secs(path: &Path) -> Option<i64> {
     let modified = tokio::fs::metadata(path).await.ok()?.modified().ok()?;
     let secs = modified
@@ -480,6 +487,39 @@ pub struct ExternalDetection {
 }
 
 impl ExternalDetection {
+    /// For launchers whose instances the player names
+    pub(super) fn by_name(
+        launcher: ExternalLauncher,
+        root: &Path,
+        mut instances: Vec<ExternalInstance>,
+    ) -> Self {
+        instances.sort_by_key(|instance| instance.name.to_lowercase());
+        Self::found(launcher, root, instances)
+    }
+
+    pub(super) fn by_last_played(
+        launcher: ExternalLauncher,
+        root: &Path,
+        mut instances: Vec<ExternalInstance>,
+    ) -> Self {
+        instances.sort_by_key(|instance| std::cmp::Reverse(instance.hints.last_played));
+        Self::found(launcher, root, instances)
+    }
+
+    fn found(launcher: ExternalLauncher, root: &Path, instances: Vec<ExternalInstance>) -> Self {
+        tracing::info!(
+            instances = instances.len(),
+            "detected {}",
+            launcher.display_name()
+        );
+        Self {
+            launcher,
+            root: root.to_path_buf(),
+            instances,
+            problem: None,
+        }
+    }
+
     fn unreadable(launcher: ExternalLauncher, root: PathBuf, err: &LauncherError) -> Self {
         Self {
             launcher,
@@ -500,7 +540,6 @@ impl ExternalDetection {
                 || (!other.instances.is_empty() && other.instances.iter().all(|i| self.lists(i))))
     }
 
-    /// Whether this install already lists that profile
     fn lists(&self, instance: &ExternalInstance) -> bool {
         self.launcher == instance.launcher
             && self.instances.iter().any(|ours| {
@@ -559,108 +598,46 @@ pub async fn detect_all() -> Vec<ExternalDetection> {
         push_detection(&mut found, ExternalLauncher::Dawn, root, detected);
     }
 
-    // Each install once, however many ways its folder was found
     macro_rules! detect {
-        ($launcher:expr, $roots:expr, $detect:path) => {
-            for root in $roots {
-                if found
-                    .iter()
-                    .any(|d| d.launcher == $launcher && same_folder(&d.root, &root))
-                {
+        ($launcher:ident, $roots:path, $detect:path) => {
+            for root in $roots() {
+                if found.iter().any(|d| {
+                    d.launcher == ExternalLauncher::$launcher && same_folder(&d.root, &root)
+                }) {
                     continue;
                 }
                 let detected = $detect(&root).await;
-                push_detection(&mut found, $launcher, root, detected);
+                push_detection(&mut found, ExternalLauncher::$launcher, root, detected);
             }
         };
     }
 
+    detect!(Badlion, badlion::default_root, badlion::detect_at);
+    detect!(Feather, feather::default_root, feather::detect_at);
+    detect!(CurseForge, curseforge::default_roots, curseforge::detect_at);
+    detect!(AtLauncher, atlauncher::default_roots, atlauncher::detect_at);
+    detect!(GdLauncher, gdlauncher::default_root, gdlauncher::detect_at);
     detect!(
-        ExternalLauncher::Badlion,
-        badlion::default_root(),
-        badlion::detect_at
-    );
-    detect!(
-        ExternalLauncher::Feather,
-        feather::default_root(),
-        feather::detect_at
-    );
-    detect!(
-        ExternalLauncher::CurseForge,
-        curseforge::default_roots(),
-        curseforge::detect_at
-    );
-    detect!(
-        ExternalLauncher::AtLauncher,
-        atlauncher::default_roots(),
-        atlauncher::detect_at
-    );
-    detect!(
-        ExternalLauncher::GdLauncher,
-        gdlauncher::default_root(),
-        gdlauncher::detect_at
-    );
-    detect!(
-        ExternalLauncher::GdLauncherLegacy,
-        gdlauncher::default_legacy_root(),
+        GdLauncherLegacy,
+        gdlauncher::default_legacy_root,
         gdlauncher::detect_legacy_at
     );
+    detect!(FtbApp, ftb_app::default_roots, ftb_app::detect_at);
+    detect!(Technic, technic::default_root, technic::detect_at);
+    detect!(LabyMod, labymod::default_roots, labymod::detect_at);
+    detect!(NoRisk, norisk::default_root, norisk::detect_at);
+    detect!(Xmcl, xmcl::default_root, xmcl::detect_at);
+    detect!(Polymerium, polymerium::default_roots, polymerium::detect_at);
+    detect!(Crystal, crystal::default_roots, crystal::detect_at);
+    detect!(TLauncher, tlauncher::default_root, tlauncher::detect_at);
     detect!(
-        ExternalLauncher::FtbApp,
-        ftb_app::default_roots(),
-        ftb_app::detect_at
-    );
-    detect!(
-        ExternalLauncher::Technic,
-        technic::default_root(),
-        technic::detect_at
-    );
-    detect!(
-        ExternalLauncher::LabyMod,
-        labymod::default_roots(),
-        labymod::detect_at
-    );
-    detect!(
-        ExternalLauncher::NoRisk,
-        norisk::default_root(),
-        norisk::detect_at
-    );
-    detect!(
-        ExternalLauncher::Xmcl,
-        xmcl::default_root(),
-        xmcl::detect_at
-    );
-    detect!(
-        ExternalLauncher::Polymerium,
-        polymerium::default_roots(),
-        polymerium::detect_at
-    );
-    detect!(
-        ExternalLauncher::Crystal,
-        crystal::default_roots(),
-        crystal::detect_at
-    );
-    detect!(
-        ExternalLauncher::TLauncher,
-        tlauncher::default_root(),
-        tlauncher::detect_at
-    );
-    detect!(
-        ExternalLauncher::LegacyLauncher,
-        tlauncher::default_legacy_roots(),
+        LegacyLauncher,
+        tlauncher::default_legacy_roots,
         tlauncher::detect_legacy_at
     );
-    detect!(
-        ExternalLauncher::SkLauncher,
-        sklauncher::default_roots(),
-        sklauncher::detect_at
-    );
-    detect!(
-        ExternalLauncher::Hmcl,
-        hmcl::default_roots(),
-        hmcl::detect_at
-    );
-    detect!(ExternalLauncher::Pcl, pcl::default_roots(), pcl::detect_at);
+    detect!(SkLauncher, sklauncher::default_roots, sklauncher::detect_at);
+    detect!(Hmcl, hmcl::default_roots, hmcl::detect_at);
+    detect!(Pcl, pcl::default_roots, pcl::detect_at);
     drop_borrowed_profiles(&mut found);
 
     for detection in &mut found {
@@ -804,8 +781,6 @@ fn same_folder(a: &Path, b: &Path) -> bool {
 }
 
 impl ExternalInstance {
-    /// A profile with nothing but its identity filled in, for readers to
-    /// build on
     pub(super) fn blank(
         launcher: ExternalLauncher,
         id: impl Into<String>,
@@ -833,6 +808,18 @@ impl ExternalInstance {
             hints: ImportHints::default(),
         }
     }
+
+    /// Takes the loader as the launcher spells it, or marks it unsupported
+    pub(super) fn set_loader(&mut self, kind: &str, version: Option<&str>) {
+        match loader_named(kind) {
+            Some(GameLoader::Vanilla) => self.loader = GameLoader::Vanilla,
+            Some(loader) => {
+                self.loader = loader;
+                self.loader_version = version.map(|v| strip_mc_prefix(v, &self.mc_version));
+            }
+            None => self.unsupported_loader = Some(kind.to_string()),
+        }
+    }
 }
 
 /// A JSON file, read leniently: .NET writers put a byte-order mark first
@@ -841,13 +828,28 @@ pub(super) async fn read_json_file(path: &Path) -> Option<serde_json::Value> {
     serde_json::from_str(text.trim_start_matches('\u{feff}')).ok()
 }
 
-/// An id launchers write either as a number or as a string
 pub(super) fn json_id(value: &serde_json::Value) -> Option<String> {
     match value {
         serde_json::Value::String(id) if !id.trim().is_empty() => Some(id.trim().to_string()),
         serde_json::Value::Number(id) => Some(id.to_string()).filter(|id| id != "0"),
         _ => None,
     }
+}
+
+/// Text that says something, trimmed
+pub(super) fn json_text(value: &serde_json::Value) -> Option<String> {
+    let text = value.as_str()?.trim();
+    (!text.is_empty()).then(|| text.to_string())
+}
+
+pub(super) fn json_path(value: &serde_json::Value) -> Option<PathBuf> {
+    json_text(value).map(|path| tidy_path(&path))
+}
+
+/// Megabytes for the game, unless too few for it to start
+pub(super) fn json_memory(value: &serde_json::Value) -> Option<u32> {
+    let mb = u32::try_from(value.as_u64()?).ok()?;
+    (mb >= 512).then_some(mb)
 }
 
 /// A point in time as launchers record it, in Unix seconds: epoch
@@ -876,7 +878,6 @@ pub(super) fn parse_time(value: &serde_json::Value) -> Option<i64> {
     (secs > 1_230_000_000).then_some(secs)
 }
 
-/// `forge`, `NeoForge`, `fabric`, ... as launchers spell their loaders
 pub(super) fn loader_named(name: &str) -> Option<GameLoader> {
     match name.trim().to_ascii_lowercase().as_str() {
         "forge" | "minecraftforge" => Some(GameLoader::Forge),
@@ -896,7 +897,6 @@ pub(super) fn strip_mc_prefix(version: &str, mc_version: &str) -> String {
         .to_string()
 }
 
-/// Every folder directly inside `dir`
 pub(super) async fn subfolders(dir: &Path) -> Vec<PathBuf> {
     let mut found = Vec::new();
     let Ok(mut entries) = polyio::read_dir(dir).await else {
@@ -909,6 +909,19 @@ pub(super) async fn subfolders(dir: &Path) -> Vec<PathBuf> {
         }
     }
     found.sort();
+    found
+}
+
+pub(super) async fn json_in_subfolders(
+    dir: &Path,
+    file: &str,
+) -> Vec<(PathBuf, serde_json::Value)> {
+    let mut found = Vec::new();
+    for dir in subfolders(dir).await {
+        if let Some(json) = read_json_file(&dir.join(file)).await {
+            found.push((dir, json));
+        }
+    }
     found
 }
 
@@ -951,7 +964,6 @@ pub(super) fn broken_link(dir: &Path) -> bool {
         .any(|part| part.is_symlink() && !part.exists())
 }
 
-/// Whether drives are mounted right inside `dir` on macOS or Linux
 fn holds_drives(dir: &Path) -> bool {
     let parts: Vec<_> = dir
         .iter()
@@ -965,7 +977,6 @@ fn holds_drives(dir: &Path) -> bool {
     )
 }
 
-/// Whether `dir` holds a mod jar, enabled or not
 pub(super) async fn has_jars(dir: &Path) -> bool {
     let Ok(mut entries) = polyio::read_dir(dir).await else {
         return false;
@@ -1045,7 +1056,7 @@ mod tests {
         assert_eq!(ExternalLauncher::Badlion.kind(), SourceKind::Client);
         assert_eq!(
             ExternalLauncher::ALL.len(),
-            29,
+            27,
             "a new launcher needs a class"
         );
     }

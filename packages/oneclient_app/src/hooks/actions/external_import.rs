@@ -134,8 +134,6 @@ pub struct ExternalImportJob {
     pub choices: ImportChoices,
     pub alternatives: Vec<AlternativePick>,
     pub workdir: Option<PathBuf>,
-    /// OneClient's features to turn on once it is in, for an instance of
-    /// its own
     pub features: Option<BundleSelection>,
     pub reviewed: Option<(u64, Vec<UnpublishedFile>)>,
 }
@@ -314,7 +312,6 @@ impl Actions {
                             find_unpublished_mods(&state, &instance, &skip).await
                         }
                     };
-                    // Mods the player already chose to leave out aren't asked about again
                     check
                         .mods
                         .retain(|file| !skip.contains(&polyio::normalize_hash(&file.hash)));
@@ -755,7 +752,6 @@ fn unpublished_view(
 /// Copies and imports on their way that `import_running` doesn't know of
 static UPCOMING: AtomicUsize = AtomicUsize::new(0);
 
-/// Keeps the launcher from quitting under an import that has yet to start
 pub(super) struct UpcomingImport;
 
 impl UpcomingImport {
@@ -771,12 +767,10 @@ impl Drop for UpcomingImport {
     }
 }
 
-/// Whether an import still has work to do without the player
 pub fn imports_unfinished() -> bool {
     import_running() || UPCOMING.load(Ordering::Acquire) > 0
 }
 
-/// Whether imports wait for the player to say what to do about their mods
 pub fn imports_to_confirm() -> bool {
     !confirming().is_empty()
 }

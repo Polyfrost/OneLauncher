@@ -49,6 +49,11 @@ pub async fn major_from_install(java_path: &Path) -> Option<u32> {
     None
 }
 
+pub async fn major_named(java_path: &serde_json::Value) -> Option<u32> {
+    let path = java_path.as_str().filter(|path| !path.is_empty())?;
+    major_from_install(Path::new(path)).await
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

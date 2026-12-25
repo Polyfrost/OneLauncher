@@ -20,7 +20,6 @@ use super::{ExternalDetection, ExternalInstance, ExternalLauncher, ExternalSetti
 const INSTANCES_DIR: &str = "Instances";
 const INSTANCE_FILE: &str = "minecraftinstance.json";
 
-/// CurseForge's own files inside an instance folder
 const INSTANCE_EXCLUDE: &[&str] = &[
     INSTANCE_FILE,
     "manifest.json",
@@ -84,7 +83,6 @@ fn storage_root() -> Option<PathBuf> {
     })
 }
 
-/// The modding root, or its `Instances` folder picked by hand
 pub fn looks_like_root(root: &Path) -> bool {
     instances_dir(root).is_some()
 }
@@ -107,23 +105,16 @@ pub async fn detect_at(root: &Path) -> LauncherResult<Option<ExternalDetection>>
     };
 
     let mut instances = Vec::new();
-    for dir in super::subfolders(&instances_dir).await {
-        let Some(json) = super::read_json_file(&dir.join(INSTANCE_FILE)).await else {
-            continue;
-        };
+    for (dir, json) in super::json_in_subfolders(&instances_dir, INSTANCE_FILE).await {
         if let Some(instance) = read_instance(&dir, &json) {
             instances.push(instance);
         }
     }
-    instances.sort_by_key(|instance| instance.name.to_lowercase());
-    tracing::info!(instances = instances.len(), "detected CurseForge");
-
-    Ok(Some(ExternalDetection {
-        launcher: ExternalLauncher::CurseForge,
-        root: root.to_path_buf(),
+    Ok(Some(ExternalDetection::by_name(
+        ExternalLauncher::CurseForge,
+        root,
         instances,
-        problem: None,
-    }))
+    )))
 }
 
 fn read_instance(dir: &Path, json: &Value) -> Option<ExternalInstance> {
@@ -132,11 +123,7 @@ fn read_instance(dir: &Path, json: &Value) -> Option<ExternalInstance> {
         .or_else(|| json["baseModLoader"]["minecraftVersion"].as_str())?
         .to_string();
     let folder = dir.file_name()?.to_string_lossy().into_owned();
-    let name = json["name"]
-        .as_str()
-        .filter(|name| !name.trim().is_empty())
-        .unwrap_or(&folder)
-        .to_string();
+    let name = super::json_text(&json["name"]).unwrap_or_else(|| folder.clone());
     let mut instance = ExternalInstance::blank(
         ExternalLauncher::CurseForge,
         folder,
@@ -170,11 +157,7 @@ fn read_instance(dir: &Path, json: &Value) -> Option<ExternalInstance> {
             .flatten()
             .and_then(|mb| u32::try_from(mb).ok())
             .filter(|mb| *mb >= 512),
-        jvm_args: json["javaArgsOverride"]
-            .as_str()
-            .map(str::trim)
-            .filter(|args| !args.is_empty())
-            .map(str::to_string),
+        jvm_args: super::json_text(&json["javaArgsOverride"]),
         ..ExternalSettings::default()
     };
     Some(instance)
@@ -202,10 +185,7 @@ fn read_loader(base: &Value, mc_version: &str) -> (Result<GameLoader, String>, O
         }),
     };
 
-    let version = base["forgeVersion"]
-        .as_str()
-        .filter(|v| !v.trim().is_empty())
-        .map(str::to_string)
+    let version = super::json_text(&base["forgeVersion"])
         .or_else(|| {
             let rest = super::strip_mc_prefix(rest, mc_version);
             let rest = rest

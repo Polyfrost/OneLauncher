@@ -38,7 +38,6 @@ const PRISM_FORKS: &[(&str, &str)] = &[
     ("UltimMC", "ultimmc.cfg"),
 ];
 
-/// The config file `root` actually has, for this launcher or a Prism fork
 fn config_in(root: &Path, launcher: ExternalLauncher) -> &'static str {
     let own = config_file(launcher);
     if launcher != ExternalLauncher::Prism || root.join(own).is_file() {
@@ -462,7 +461,6 @@ fn find_icon(icons_dir: &Path, key: &str) -> Option<PathBuf> {
         .or_else(|| Some(icons_dir.join(key)).filter(|path| is_image_file(path)))
 }
 
-/// Whether a file without an extension is a picture, by its first bytes
 fn is_image_file(path: &Path) -> bool {
     use std::io::Read;
     let mut head = [0u8; 12];

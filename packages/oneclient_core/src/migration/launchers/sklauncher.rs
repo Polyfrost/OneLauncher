@@ -56,7 +56,6 @@ pub fn looks_like_root(root: &Path) -> bool {
     root.join(V4_INSTANCES).is_file() || (v3_game_dir(root).is_some())
 }
 
-/// The `.minecraft` an SKLauncher 3 folder belongs to
 fn v3_game_dir(root: &Path) -> Option<PathBuf> {
     let candidates = [
         root.parent().map(Path::to_path_buf).filter(|_| {
@@ -125,10 +124,7 @@ async fn read_v4(root: &Path) -> Vec<ExternalInstance> {
 async fn read_v4_instance(entry: &Value, data_dir: &Path) -> Option<ExternalInstance> {
     let id = super::json_id(&entry["id"])?;
     let mc_version = entry["minecraftVersion"].as_str()?.to_string();
-    let game_dir = entry["directory"]
-        .as_str()
-        .filter(|dir| !dir.trim().is_empty())
-        .map(super::tidy_path)
+    let game_dir = super::json_path(&entry["directory"])
         .map(|dir| {
             if dir.is_absolute() {
                 dir
@@ -152,23 +148,10 @@ async fn read_v4_instance(entry: &Value, data_dir: &Path) -> Option<ExternalInst
         .as_str()
         .or_else(|| entry["type"].as_str())
         .unwrap_or("vanilla");
-    match super::loader_named(kind) {
-        Some(loader) => {
-            instance.loader = loader;
-            if loader != GameLoader::Vanilla {
-                instance.loader_version = entry["loaderVersion"]
-                    .as_str()
-                    .map(|v| super::strip_mc_prefix(v, &mc_version));
-            }
-        }
-        None => instance.unsupported_loader = Some(kind.to_string()),
-    }
+    instance.set_loader(kind, entry["loaderVersion"].as_str());
     instance.hints.client_profile = instance.loader == GameLoader::Vanilla;
     instance.hints.last_played = super::modified_secs(&game_dir.join("options.txt")).await;
-    instance.settings.mem_max = entry["memoryMax"]
-        .as_u64()
-        .and_then(|mb| u32::try_from(mb).ok())
-        .filter(|mb| *mb >= 512);
+    instance.settings.mem_max = super::json_memory(&entry["memoryMax"]);
     Some(instance)
 }
 

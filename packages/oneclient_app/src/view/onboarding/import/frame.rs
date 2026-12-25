@@ -1,6 +1,3 @@
-//! What every screen of the step shares: the column it sits in, the
-//! breadcrumb for the source being brought over, and Back/Next
-
 use freya::prelude::*;
 use oneclient_core::ExternalLauncher;
 
@@ -12,8 +9,6 @@ use crate::theme::{colors, rounded, text_size};
 use crate::ui::border_all_color;
 use crate::view::onboarding::onboarding_dense;
 
-/// Wide windows keep the step in a comfortable column instead of
-/// stretching cards across the screen
 pub(crate) const STAGE_MAX_WIDTH: f32 = 1080.;
 /// Keeps a scrollbar off the cards; Next lines up with the cards' edge
 pub(crate) const SCROLL_GUTTER: f32 = 16.;
@@ -22,9 +17,7 @@ pub(crate) const SCROLL_GUTTER: f32 = 16.;
 /// its heading, so the heading never jumps between screens
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum BodyFit {
-    /// Scrolls as one when it is taller than the window
     Scroll,
-    /// Fills the height; the body scrolls itself
     Fill,
 }
 
@@ -32,7 +25,6 @@ pub(crate) fn side_padding() -> f32 {
     if onboarding_dense() { 28. } else { 48. }
 }
 
-/// Heading, body and an optional note in one column, capped in width
 pub(crate) fn stage_frame(
     key: String,
     crumbs: Option<Element>,
@@ -111,8 +103,6 @@ impl Component for FadedScroll {
     }
 }
 
-/// A [`FadedScroll`] the screen can move itself, to show a group further
-/// down. It starts at the top whenever it appears
 #[derive(PartialEq)]
 pub(crate) struct JumpScroll {
     pub(crate) content: Element,
@@ -188,9 +178,6 @@ impl Component for BottomFade {
     }
 }
 
-/// The title's size: the step's usual size when the title fits on one line
-/// of the column, smaller (down to a floor) when it names a long source,
-/// so "over?" never sits alone on a second line
 fn title_size(title: &str, base: f32, floor: f32) -> f32 {
     let window = Platform::get().current_window().root_size.read().width;
     let column = (window - 2. * side_padding()).min(STAGE_MAX_WIDTH) - SCROLL_GUTTER;
@@ -245,7 +232,6 @@ pub(crate) fn keyboard_ring(focus: Focus) -> Option<Border> {
     (focus == Focus::Keyboard).then(focus_ring)
 }
 
-/// A quiet line under the body: an icon and a sentence
 pub(crate) fn note_line(icon: IconType, text: String, accent: Option<Color>) -> Element {
     rect()
         .horizontal()
@@ -268,9 +254,6 @@ pub(crate) fn note_line(icon: IconType, text: String, accent: Option<Color>) -> 
         .into_element()
 }
 
-/// Back and the step's way onward, whose words change with the screen. It
-/// sits under the column, its right edge on the cards' right edge. A screen
-/// whose choices are the way onward has no Next
 pub(crate) fn import_nav(
     leading: Option<Element>,
     next: Option<(bool, String)>,
@@ -299,7 +282,6 @@ pub(crate) fn import_nav(
                 .cross_align(Alignment::Center)
                 .spacing(12.)
                 .padding(Gaps::new(0., SCROLL_GUTTER, 0., 0.))
-                // The compact breadcrumb of small windows, at the row's start
                 .child(rect().width(Size::flex(1.)).maybe_child(leading))
                 .child(
                     Button::new()
@@ -311,7 +293,6 @@ pub(crate) fn import_nav(
                 .maybe_child(next.map(|(enabled, label)| {
                     Button::new()
                         .primary()
-                        // Without the icon and padding: 140 in all for "Next", like the other steps
                         .min_width(Size::px(90.))
                         .enabled(enabled)
                         .on_press(move |_| on_next())
@@ -377,8 +358,6 @@ pub(crate) fn crumbs(
         let here = i == at;
         row = row.child(Crumb {
             index: i,
-            // Small windows name only the step the player is on; the rest
-            // keep their names for assistive technology
             show_text: !compact || here,
             text,
             logo: (i == 0).then_some(launcher),
@@ -397,11 +376,9 @@ struct Crumb {
     index: usize,
     show_text: bool,
     text: String,
-    /// The source's own crumb shows its logo instead of a number
     logo: Option<ExternalLauncher>,
     done: bool,
     here: bool,
-    /// The exact screen it goes back to
     target: Option<Screen>,
     plan: State<ImportPlan>,
     direction: State<Option<f32>>,
@@ -429,8 +406,6 @@ impl Component for Crumb {
                 .into_element()
         };
         let mark: Element = match (self.logo, done) {
-            // One picture for the source: its logo, with a small tick once
-            // its screens are under way
             (Some(launcher), _) => rect()
                 .width(Size::px(18.))
                 .height(Size::px(18.))

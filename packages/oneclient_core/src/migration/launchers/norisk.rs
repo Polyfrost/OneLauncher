@@ -57,7 +57,6 @@ fn profiles_dir(root: &Path) -> PathBuf {
         .unwrap_or_else(|| root.join("data").join("profiles"))
 }
 
-/// A profile however it was stored
 struct Profile {
     id: String,
     name: String,
@@ -92,15 +91,11 @@ pub async fn detect_at(root: &Path) -> LauncherResult<Option<ExternalDetection>>
             instances.push(instance);
         }
     }
-    instances.sort_by_key(|instance| std::cmp::Reverse(instance.hints.last_played));
-    tracing::info!(instances = instances.len(), "detected NoRisk Client");
-
-    Ok(Some(ExternalDetection {
-        launcher: ExternalLauncher::NoRisk,
-        root: root.to_path_buf(),
+    Ok(Some(ExternalDetection::by_last_played(
+        ExternalLauncher::NoRisk,
+        root,
         instances,
-        problem: None,
-    }))
+    )))
 }
 
 async fn read_db(meta: &Path) -> LauncherResult<Vec<Profile>> {
@@ -179,13 +174,7 @@ async fn read_json(root: &Path) -> Vec<Profile> {
     };
     list.into_iter()
         .filter_map(|p| {
-            let text = |key: &str| {
-                p[key]
-                    .as_str()
-                    .map(str::trim)
-                    .filter(|v| !v.is_empty())
-                    .map(str::to_string)
-            };
+            let text = |key: &str| super::json_text(&p[key]);
             Some(Profile {
                 id: text("id")?,
                 name: text("name")?,
@@ -245,15 +234,8 @@ async fn to_instance(profiles_dir: &Path, profile: Profile) -> Option<ExternalIn
 
     let settings = &profile.settings;
     let mut external = ExternalSettings {
-        mem_max: settings["memory"]["max"]
-            .as_u64()
-            .and_then(|mb| u32::try_from(mb).ok())
-            .filter(|mb| *mb >= 512),
-        jvm_args: settings["custom_jvm_args"]
-            .as_str()
-            .map(str::trim)
-            .filter(|args| !args.is_empty())
-            .map(str::to_string),
+        mem_max: super::json_memory(&settings["memory"]["max"]),
+        jvm_args: super::json_text(&settings["custom_jvm_args"]),
         ..ExternalSettings::default()
     };
     if settings["use_custom_java_path"].as_bool() == Some(true)
@@ -268,16 +250,16 @@ async fn to_instance(profiles_dir: &Path, profile: Profile) -> Option<ExternalIn
 fn linked_pack(info: &Value) -> Option<LinkedPack> {
     let source = &info["source"];
     match source["source"].as_str()? {
-        "modrinth" => Some(LinkedPack {
-            provider: ProviderId::Modrinth,
-            project_id: super::json_id(&source["project_id"])?,
-            version_id: super::json_id(&source["version_id"])?,
-        }),
-        "curse_forge" | "curseforge" => Some(LinkedPack {
-            provider: ProviderId::CurseForge,
-            project_id: super::json_id(&source["project_id"])?,
-            version_id: super::json_id(&source["file_id"])?,
-        }),
+        "modrinth" => LinkedPack::from_ids(
+            ProviderId::Modrinth,
+            &source["project_id"],
+            &source["version_id"],
+        ),
+        "curse_forge" | "curseforge" => LinkedPack::from_ids(
+            ProviderId::CurseForge,
+            &source["project_id"],
+            &source["file_id"],
+        ),
         _ => None,
     }
 }

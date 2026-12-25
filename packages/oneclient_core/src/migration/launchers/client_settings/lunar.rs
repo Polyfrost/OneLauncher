@@ -157,7 +157,6 @@ fn key_name(value: Option<&Value>) -> Option<Option<String>> {
     Some(keys::from_lwjgl(raw))
 }
 
-/// Lunar's anchor, and the point of the element that sits on it
 fn anchor(name: &str) -> Option<(Anchor, Anchor)> {
     Some(match name {
         "topLeft" => (Anchor::TopLeft, Anchor::TopLeft),
@@ -176,7 +175,6 @@ fn anchor(name: &str) -> Option<(Anchor, Anchor)> {
     })
 }
 
-/// Where Lunar first puts each element: `(anchor, x, y)`
 fn default_spot(id: &str) -> (&'static str, f64, f64) {
     match id {
         "DIRECTION_HUD" | "DAY_COUNTER" | "ITEM_COUNTER" => ("topCenter", 0.0, 0.0),
@@ -381,7 +379,6 @@ fn tab_list(entry: &Map<String, Value>) -> Hud {
         header: flag("disableHeader", false).map(|off| !off),
         footer: flag("disableFooter", false).map(|off| !off),
         heads: flag("displayPlayerHead", true),
-        // Flat heads, as the game draws them
         hat_layer: Some(false),
         ping: flag("hidePing", false).map(|off| !off),
         number_ping: flag("displayPingAsNumber", false),
@@ -631,7 +628,6 @@ fn auto_text(entry: &Map<String, Value>) -> Vec<AutoTextMacro> {
         .collect()
 }
 
-/// The profile's `general.json`: the title screen and cosmetics
 fn general(f: &mut Features, general: &Map<String, Value>) {
     f.vanilla_main_menu = general
         .get("mainMenuStyle")
@@ -687,7 +683,6 @@ pub(super) fn read_profile(
     }
 }
 
-/// Every Lunar mod that draws an element OneClient has
 const HUD_MODS: &[&str] = &[
     "FPS",
     "CPS",

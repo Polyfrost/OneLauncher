@@ -25,7 +25,6 @@ const EVERGREEN: &str = "org.polyfrost.evergreenhud.client.hud";
 const VANILLA: &str = "org.polyfrost.vanillahud.hud";
 const SPRINT_HUD: &str = "org.polyfrost.polysprint.client.PolySprintHud";
 
-/// The OneConfig HUD class an element becomes
 pub(super) fn hud_class_name(kind: &HudKind) -> String {
     hud_class(kind).0
 }
@@ -96,7 +95,6 @@ pub(super) fn is_replaceable_hud(class: &str) -> bool {
     })
 }
 
-/// Every class [`is_replaceable_hud`] says yes to
 pub(super) fn replaceable_hud_classes() -> Vec<String> {
     MANAGED
         .iter()
@@ -295,7 +293,6 @@ fn style(style: &TextStyle, out: &mut Map<String, Value>) {
         out.insert("staticWidth".into(), json!(true));
         out.insert("staticW".into(), json!(width.max(1.0)));
         out.insert("staticH".into(), json!(height.max(1.0)));
-        // Centred in the box
         out.insert("textAlign".into(), json!(1));
     }
 }
@@ -342,7 +339,6 @@ fn options(hud: &Hud, out: &mut Map<String, Value>) {
             }
             put("rows", json!(rows));
             put("cpsMode", json!(if cps.unwrap_or(false) { 1 } else { 0 }));
-            // Each key draws its own box; the element itself has none
             put("showBackground", json!(false));
             put("keyRadius", json!(0.0));
             if let Some(color) = hud.style.background_color {
@@ -366,7 +362,6 @@ fn options(hud: &Hud, out: &mut Map<String, Value>) {
             spacing,
             offhand,
         } => {
-            // Lunar lists the pieces top to bottom with their durability
             put("direction", json!(1));
             put("style", json!(0));
             if let Some(held) = held_item {
@@ -700,7 +695,6 @@ fn features(f: &Features, files: &mut ProfileFiles, legacy: bool) {
         .polyplus
         .insert("onboardingMotionBlur".into(), json!(strength as i64));
 
-    // Time changer
     set(
         files,
         "polytime.json",
@@ -795,7 +789,6 @@ fn features(f: &Features, files: &mut ProfileFiles, legacy: bool) {
         json!(!hurt_cam),
     );
 
-    // Freelook: OneConfig switches it through disabled-mods
     files
         .disabled_mods
         .insert("freelook".into(), !f.freelook.unwrap_or(true));
@@ -1009,7 +1002,6 @@ fn features(f: &Features, files: &mut ProfileFiles, legacy: bool) {
     if let Some(hide) = f.hide_own_particles {
         set(files, "overflowparticles.json", "isCleanView", json!(hide));
     }
-    // Food values: AppleSkin's tooltips and hunger bar preview
     let food = [
         ("showFoodValuesInTooltip", f.food_tooltip),
         ("showFoodValuesInTooltipAlways", f.food_tooltip_always),

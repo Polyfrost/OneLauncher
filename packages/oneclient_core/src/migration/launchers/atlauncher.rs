@@ -19,7 +19,6 @@ use super::{
     ExternalDetection, ExternalInstance, ExternalLauncher, ExternalSettings, LinkedPack, java,
 };
 
-/// ATLauncher's files inside an instance folder
 const INSTANCE_EXCLUDE: &[&str] = &["instance.json", "instance.png", "disabledmods"];
 
 pub fn default_roots() -> Vec<PathBuf> {
@@ -63,35 +62,24 @@ pub async fn detect_at(root: &Path) -> LauncherResult<Option<ExternalDetection>>
     };
 
     let mut instances = Vec::new();
-    for dir in super::subfolders(&instances_dir).await {
-        let Some(json) = super::read_json_file(&dir.join("instance.json")).await else {
-            continue;
-        };
+    for (dir, json) in super::json_in_subfolders(&instances_dir, "instance.json").await {
         if let Some(instance) = read_instance(&dir, &json).await {
             instances.push(instance);
         }
     }
 
-    instances.sort_by_key(|instance| instance.name.to_lowercase());
-    tracing::info!(instances = instances.len(), "detected ATLauncher");
-
-    Ok(Some(ExternalDetection {
-        launcher: ExternalLauncher::AtLauncher,
-        root: root.to_path_buf(),
+    Ok(Some(ExternalDetection::by_name(
+        ExternalLauncher::AtLauncher,
+        root,
         instances,
-        problem: None,
-    }))
+    )))
 }
 
 async fn read_instance(dir: &Path, json: &Value) -> Option<ExternalInstance> {
     let launcher = json.get("launcher")?;
     let mc_version = json["id"].as_str()?.to_string();
     let folder = dir.file_name()?.to_string_lossy().into_owned();
-    let name = launcher["name"]
-        .as_str()
-        .filter(|name| !name.trim().is_empty())
-        .unwrap_or(&folder)
-        .to_string();
+    let name = super::json_text(&launcher["name"]).unwrap_or_else(|| folder.clone());
 
     let mut instance = ExternalInstance::blank(
         ExternalLauncher::AtLauncher,
@@ -118,29 +106,17 @@ async fn read_instance(dir: &Path, json: &Value) -> Option<ExternalInstance> {
     }
 
     instance.icon = Some(dir.join("instance.png")).filter(|icon| icon.is_file());
-    instance.notes = launcher["description"]
-        .as_str()
-        .filter(|notes| !notes.trim().is_empty())
-        .map(str::to_string);
+    instance.notes = super::json_text(&launcher["description"]);
     instance.hints.last_played = super::parse_time(&launcher["lastPlayed"]);
     instance.linked_pack = linked_pack(launcher);
     instance.layout.exclude = INSTANCE_EXCLUDE.iter().map(|s| (*s).to_string()).collect();
 
     let mut settings = ExternalSettings {
-        mem_max: launcher["maximumMemory"]
-            .as_u64()
-            .and_then(|mb| u32::try_from(mb).ok())
-            .filter(|mb| *mb >= 512),
-        jvm_args: launcher["javaArguments"]
-            .as_str()
-            .map(str::trim)
-            .filter(|args| !args.is_empty())
-            .map(str::to_string),
+        mem_max: super::json_memory(&launcher["maximumMemory"]),
+        jvm_args: super::json_text(&launcher["javaArguments"]),
         ..ExternalSettings::default()
     };
-    if let Some(java_home) = launcher["javaPath"].as_str().filter(|p| !p.is_empty()) {
-        settings.java_major = java::major_from_install(Path::new(java_home)).await;
-    }
+    settings.java_major = java::major_named(&launcher["javaPath"]).await;
     if launcher["enableCommands"].as_bool() == Some(true) {
         let hook = |key: &str| {
             launcher[key]
@@ -159,27 +135,18 @@ async fn read_instance(dir: &Path, json: &Value) -> Option<ExternalInstance> {
 }
 
 fn linked_pack(launcher: &Value) -> Option<LinkedPack> {
-    if let (Some(project_id), Some(version_id)) = (
-        super::json_id(&launcher["modrinthProject"]["id"]),
-        super::json_id(&launcher["modrinthVersion"]["id"]),
-    ) {
-        return Some(LinkedPack {
-            provider: ProviderId::Modrinth,
-            project_id,
-            version_id,
-        });
-    }
-    if let (Some(project_id), Some(version_id)) = (
-        super::json_id(&launcher["curseForgeProject"]["id"]),
-        super::json_id(&launcher["curseForgeFile"]["id"]),
-    ) {
-        return Some(LinkedPack {
-            provider: ProviderId::CurseForge,
-            project_id,
-            version_id,
-        });
-    }
-    None
+    LinkedPack::from_ids(
+        ProviderId::Modrinth,
+        &launcher["modrinthProject"]["id"],
+        &launcher["modrinthVersion"]["id"],
+    )
+    .or_else(|| {
+        LinkedPack::from_ids(
+            ProviderId::CurseForge,
+            &launcher["curseForgeProject"]["id"],
+            &launcher["curseForgeFile"]["id"],
+        )
+    })
 }
 
 #[cfg(test)]

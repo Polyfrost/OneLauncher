@@ -226,7 +226,6 @@ fn hud_kind(id: &str, obj: &Map<String, Value>) -> Option<HudKind> {
     })
 }
 
-/// Mods that only toggle a feature, handled in [`features`]
 #[cfg(test)]
 const FEATURE_MODS: &[&str] = &[
     "zoom",
@@ -366,7 +365,6 @@ fn features(mods: &Map<String, Value>) -> Features {
     f
 }
 
-/// Reads one profile file's mods
 pub(super) fn read_profile(
     name: &str,
     is_default: bool,
@@ -466,7 +464,6 @@ pub(super) fn read_profile(
     }
 }
 
-/// Every settings profile under a `feather` folder
 pub(super) fn read_all(feather: &Path) -> Vec<SettingsProfile> {
     let config = feather.join("configuration");
     let current = std::fs::read_to_string(config.join("current.profile"))

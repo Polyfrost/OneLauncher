@@ -20,7 +20,6 @@ pub enum Anchor {
 }
 
 impl Anchor {
-    /// `0.0`, `0.5` or `1.0` across the screen (and the element)
     pub fn fx(self) -> f64 {
         match self {
             Self::TopLeft | Self::CenterLeft | Self::BottomLeft => 0.0,
@@ -29,7 +28,6 @@ impl Anchor {
         }
     }
 
-    /// `0.0`, `0.5` or `1.0` down the screen (and the element)
     pub fn fy(self) -> f64 {
         match self {
             Self::TopLeft | Self::TopCenter | Self::TopRight => 0.0,
@@ -65,7 +63,6 @@ impl Placement {
     }
 }
 
-/// How a text element looks. `None` keeps OneClient's own default
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct TextStyle {
     pub text_color: Option<Argb>,
@@ -83,7 +80,6 @@ pub struct TextStyle {
     pub fixed_box: Option<(f64, f64)>,
 }
 
-/// The HUD elements that have a OneClient counterpart
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum HudKind {
     Fps,
@@ -99,12 +95,9 @@ pub enum HudKind {
     },
     Armor {
         held_item: Option<bool>,
-        /// Durability as a percentage rather than points
         percent: Option<bool>,
         durability_left: Option<bool>,
-        /// Durability written next to the pieces at all
         durability: Option<bool>,
-        /// The gap between pieces, in GUI pixels
         spacing: Option<f64>,
         offhand: Option<bool>,
     },
@@ -137,34 +130,28 @@ pub enum HudKind {
     },
     Scoreboard {
         numbers: Option<bool>,
-        /// The title row's background
         header_color: Option<Argb>,
     },
     BossBar,
     TabList(TabListLook),
     ActionBar,
     Title,
-    /// The toggle sprint/sneak status line
     SprintStatus(SprintTexts),
 }
 
-/// How the player list looks. `None` keeps OneClient's own default
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct TabListLook {
     pub header_color: Option<Argb>,
     pub footer_color: Option<Argb>,
-    /// Drawn behind each player's row
     pub row_color: Option<Argb>,
     pub header: Option<bool>,
     pub footer: Option<bool>,
     pub heads: Option<bool>,
-    /// Heads with their hat layer raised off the face
     pub hat_layer: Option<bool>,
     pub ping: Option<bool>,
     pub number_ping: Option<bool>,
     pub hide_false_ping: Option<bool>,
     pub self_at_top: Option<bool>,
-    /// Opened and closed by its key rather than shown while held
     pub toggle: Option<bool>,
 }
 
@@ -185,16 +172,13 @@ impl TabListLook {
     };
 }
 
-/// How the potion effect list looks. `None` keeps OneClient's own default
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct PotionLook {
-    /// The game's own effect icons in the top right hidden
     pub hide_vanilla: Option<bool>,
     /// 1 left, 2 centred, 3 right; `None` follows the element's side
     pub text_align: Option<u8>,
     pub icon_blink: Option<bool>,
     pub name_blink: Option<bool>,
-    /// Seconds left when an effect starts blinking
     pub blink_seconds: Option<f64>,
 }
 
@@ -208,7 +192,6 @@ impl PotionLook {
     };
 }
 
-/// What the sprint status line says in each state. `None` keeps OneClient's
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SprintTexts {
     pub sprint_toggled: Option<String>,
@@ -231,7 +214,6 @@ impl SprintTexts {
 }
 
 impl HudKind {
-    /// A short stable name, used for file names and tests
     pub fn slug(&self) -> &'static str {
         match self {
             Self::Fps => "fps",
@@ -315,7 +297,6 @@ impl Hud {
 pub struct FixedScale {
     pub scale: f64,
     pub gui_scale: f64,
-    /// `gui_scale` divided by Minecraft's effective GUI scale
     pub factor: f64,
 }
 
@@ -356,49 +337,32 @@ pub struct Features {
     pub item_physics: Option<bool>,
     pub chat_stacking: Option<bool>,
     pub fov_changer: Option<bool>,
-    /// Resource-pack skies
     pub custom_skies: Option<bool>,
-    /// The pause menu fading and rising in as it opens
     pub menu_animations: Option<bool>,
-    /// The game's own title screen rather than OneClient's
     pub vanilla_main_menu: Option<bool>,
-    /// Other players' aura cosmetics
     pub auras: Option<bool>,
-    /// Capes that move like cloth
     pub cloth_capes: Option<bool>,
     /// Old (1.7-style) animations; `false` keeps the game's own
     pub old_animations: Option<bool>,
-    /// Blur behind menus and inventories
     pub menu_blur: Option<bool>,
     /// Chat's background opacity, `0.0..=1.0`
     pub chat_background: Option<f64>,
-    /// Chat messages sliding in and scrolling smoothly
     pub chat_animations: Option<bool>,
-    /// How long a chat message takes to slide in, in milliseconds
     pub chat_animation_ms: Option<f64>,
-    /// Food values in item tooltips, at least while shift is held
     pub food_tooltip: Option<bool>,
-    /// Food values in item tooltips without holding shift
     pub food_tooltip_always: Option<bool>,
-    /// What the held food would fill, shown on the hunger bar
     pub food_overlay: Option<bool>,
-    /// Chat messages sent with a key, in the order the other client lists them
     pub auto_text: Option<Vec<AutoTextMacro>>,
-    /// A shield's colour fading between its states rather than switching
     pub shield_color_fade: Option<bool>,
     /// Fog over distant terrain; `false` clears it
     pub terrain_fog: Option<bool>,
-    /// Skin layers drawn in 3D
     pub skin_layers_3d: Option<bool>,
-    /// Your own potion particles hidden in first person
     pub hide_own_particles: Option<bool>,
 }
 
-/// One message the other client sends when a key is pressed
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AutoTextMacro {
     pub text: String,
-    /// `None` when the other client had no key for it
     pub key: Option<KeyName>,
     /// Held with the key, as AutoText keeps them: shift 1, control 2, alt 4
     pub modifiers: u8,
@@ -407,7 +371,6 @@ pub struct AutoTextMacro {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Crosshair {
     pub enabled: bool,
-    /// A square grid of pixels, row by row, when the other client drew one
     pub grid: Option<CrosshairGrid>,
     pub color: Option<Argb>,
     pub scale: Option<f64>,
@@ -428,10 +391,8 @@ pub struct BlockOutline {
     pub fill_color: Option<Argb>,
 }
 
-/// One settings profile of the other client
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SettingsProfile {
-    /// What the player called it, shown as the OneConfig profile's name
     pub name: String,
     /// The profile the other client falls back to; it becomes OneConfig's
     /// own default profile

@@ -17,10 +17,7 @@ use serde_json::Value;
 use crate::LauncherResult;
 use oneclient_common::domain::{ContentType, GameLoader};
 
-use super::{
-    ExternalDetection, ExternalInstance, ExternalLauncher, ExternalSettings, GameLayout,
-    ImportHints,
-};
+use super::{ExternalDetection, ExternalInstance, ExternalLauncher, ExternalSettings};
 
 const SETTINGS: &str = "settings.json";
 const USER_MODS: &str = "user-mods";
@@ -30,7 +27,6 @@ pub fn default_root() -> Option<PathBuf> {
     let dirs = directories::BaseDirs::new()?;
     #[cfg(target_os = "windows")]
     let root = dirs.data_dir().join(".feather");
-    // No dot on macOS
     #[cfg(target_os = "macos")]
     let root = dirs.data_dir().join("feather");
     #[cfg(not(any(target_os = "windows", target_os = "macos")))]
@@ -123,16 +119,9 @@ fn shared_settings(settings: &Value) -> ExternalSettings {
         (width > 0 && height > 0).then_some((width, height))
     });
     ExternalSettings {
-        mem_max: settings["allocatedRamMb"]
-            .as_u64()
-            .and_then(|mb| u32::try_from(mb).ok())
-            .filter(|mb| *mb >= 512),
+        mem_max: super::json_memory(&settings["allocatedRamMb"]),
         // Feather's own spelling
-        jvm_args: settings["jwmArgs"]
-            .as_str()
-            .map(str::trim)
-            .filter(|args| !args.is_empty())
-            .map(str::to_string),
+        jvm_args: super::json_text(&settings["jwmArgs"]),
         resolution,
         ..ExternalSettings::default()
     }
@@ -181,35 +170,19 @@ async fn read_version(
         last_played = last_played.max(super::modified_secs(&root.join(SETTINGS)).await);
     }
 
-    ExternalInstance {
-        launcher: ExternalLauncher::Feather,
-        id: id.to_string(),
-        name: format!("Feather {mc_version}"),
-        game_dir: game_dir.to_path_buf(),
+    let mut instance = ExternalInstance::blank(
+        ExternalLauncher::Feather,
+        id,
+        format!("Feather {mc_version}"),
+        game_dir.to_path_buf(),
         mc_version,
-        loader,
-        loader_version: None,
-        icon: None,
-        notes: None,
-        groups: Vec::new(),
-        played_secs: 0,
-        settings: shared.clone(),
-        linked_pack: None,
-        unsupported_loader: None,
-        skipped_parts: Vec::new(),
-        layout: GameLayout {
-            content_dirs: vec![(ContentType::Mod, mods_dir)],
-            shared_dir: None,
-            fallback_files: Vec::new(),
-            settings_dir: None,
-            exclude: Vec::new(),
-        },
-        hints: ImportHints {
-            client_profile: true,
-            last_played,
-            ..ImportHints::default()
-        },
-    }
+    );
+    instance.loader = loader;
+    instance.settings = shared.clone();
+    instance.layout.content_dirs = vec![(ContentType::Mod, mods_dir)];
+    instance.hints.client_profile = true;
+    instance.hints.last_played = last_played;
+    instance
 }
 
 #[cfg(test)]

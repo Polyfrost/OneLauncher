@@ -7,8 +7,6 @@ use crate::i18n::{t, tf};
 use crate::theme::{colors, rounded, text_size};
 use crate::ui::{border_all_color, window_logical_size};
 
-/// "New instance ▾" or "Into OneClient 1.8.9 ▾", and its menu. Every
-/// picked card has one, so the choice is never a dead label
 #[derive(PartialEq)]
 pub(super) struct Destination {
     pub(super) instance: ExternalInstance,
@@ -31,7 +29,6 @@ impl Component for Destination {
         let trigger_id = use_a11y();
         let trigger_focus = use_focus(trigger_id);
         let option_ids = [use_a11y(), use_a11y()];
-        // Opened from the keyboard: focus goes into the menu
         let mut by_keyboard = use_state(|| false);
         let mut menu = self.menu;
         let open = menu.read().as_deref() == Some(self.key.as_str());
@@ -161,8 +158,6 @@ impl Component for Destination {
 }
 
 impl Destination {
-    /// The second option's words: what using it as a main version does, or
-    /// why it can't be one
     fn main_option(&self) -> (String, String, bool) {
         let Some((_, version)) = self.target.clone() else {
             let reason = if self.instance.hints.not_installed {
@@ -331,10 +326,8 @@ struct MenuOption {
     text: String,
     note: Option<String>,
     on: bool,
-    /// Shown with its reason, not pickable
     disabled: bool,
     a11y_id: AccessibilityId,
-    /// Takes focus as the menu opens (from the keyboard)
     auto_focus: bool,
     on_press: EventHandler<Event<PressEventData>>,
 }

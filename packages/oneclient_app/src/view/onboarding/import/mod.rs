@@ -54,7 +54,6 @@ pub(crate) use bring::part_label;
 pub(crate) use plan::{PlannedImport, left_out_by_source, planned_imports};
 pub(crate) use sources::{import_sources, onboarding_sources};
 
-/// Everything the screens draw from, gathered once per render
 #[derive(Clone)]
 pub(crate) struct ImportCtx {
     pub(crate) sources: Vec<ExternalDetection>,
@@ -65,9 +64,7 @@ pub(crate) struct ImportCtx {
     pub(crate) toast: State<Option<Toast>>,
     pub(crate) search: State<String>,
     pub(crate) show_unsupported: State<bool>,
-    /// Prism groups folded away by name
     pub(crate) collapsed: State<Vec<String>>,
-    /// "Choose what comes along" opened on the current source
     pub(crate) folder_error: State<Option<String>>,
     pub(crate) extra: State<Vec<ExternalDetection>>,
     /// The instance grid's scroll, so "2 modpacks selected" can show them
@@ -77,16 +74,11 @@ pub(crate) struct ImportCtx {
     /// never re-renders the screen
     pub(crate) anchors: State<(f32, Option<f32>)>,
     pub(crate) support: HashMap<ImportKey, FeatureSupport>,
-    /// What the current source's picks hold, counted
     pub(crate) counts: Option<ImportSurvey>,
-    /// The same, measured
     pub(crate) sizes: Option<ImportSurvey>,
-    /// Known issues in the mods that would come along; `None` while checking
     pub(crate) known_issues: Option<ImportBadModCheck>,
-    /// "These mods are known to cause issues" is showing
     pub(crate) asking: State<bool>,
     pub(crate) names: std::sync::Arc<[(ImportKey, String)]>,
-    /// OneClient's versions and the scan are in
     pub(crate) ready: bool,
 }
 
@@ -115,7 +107,6 @@ impl ImportCtx {
         self.sources.iter().find(|d| source_id(d) == id)
     }
 
-    /// What copying the parts left on takes, once measured
     pub(crate) fn bytes_to_copy(&self, source: &SourcePlan) -> Option<u64> {
         Some(bring::copy_bytes(self.sizes.as_ref()?, source))
     }
@@ -150,11 +141,9 @@ fn picked_instances(
     (picked(false), picked(true))
 }
 
-/// Where the step goes when it is left
 #[derive(Clone)]
 pub(crate) struct Leave {
     pub(crate) back: EventHandler<()>,
-    /// With whether a client's own features were picked
     pub(crate) forward: EventHandler<bool>,
 }
 
@@ -275,7 +264,6 @@ impl Component for OnboardingImport {
             }
         });
 
-        // A moved version is said for a few seconds, with a way back
         let shown_toast = ui.toast.read().clone();
         let mut toast = ui.toast;
         use_side_effect_with_deps(&shown_toast, move |shown| {
@@ -299,8 +287,6 @@ impl Component for OnboardingImport {
                 let _ = RouterContext::get().replace(leave_back_route.clone());
             }),
             forward: EventHandler::new(move |client: bool| {
-                // Coming from a client, OneClient's client-style bundle is
-                // the closest match to what the player had
                 importing_client.set(client);
                 let _ = RouterContext::get().replace(Route::OnboardingBundlePicker {});
             }),
@@ -310,15 +296,12 @@ impl Component for OnboardingImport {
     }
 }
 
-/// A short note under the grid after a card's choice moved another card,
-/// with what Undo takes back
 #[derive(Clone, PartialEq)]
 pub(crate) struct Toast {
     pub(crate) text: String,
     pub(crate) undo: plan::MainUndo,
 }
 
-/// The screen-local state that is not part of the plan
 #[derive(Clone, Copy)]
 pub(crate) struct ImportUi {
     pub(crate) direction: State<Option<f32>>,
@@ -350,7 +333,6 @@ pub(crate) fn use_import_ui() -> ImportUi {
     }
 }
 
-/// The whole step for one screen: crumbs, heading, body, note, Back/Next
 pub(crate) fn import_screen(
     ctx: &ImportCtx,
     entry_direction: f32,
@@ -407,7 +389,6 @@ pub(crate) fn import_screen(
         match (screen.stage, &current, &source_plan) {
             (Stage::Instances, Some(detection), Some(source)) => {
                 let name = detection.launcher.display_name();
-                // Only when a pick really goes into one of OneClient's versions
                 let into = source.selected().any(|(_, pick)| pick.main.is_some());
                 (
                     tf("oneclient.onboarding.import.instances.title", &[&name]),
@@ -494,10 +475,7 @@ pub(crate) fn import_screen(
         )
     };
     let next: Option<(bool, String)> = match screen.stage {
-        // Its cards are the way onward
         Stage::More => None,
-        // Says exactly which install Next opens, its folder too when the
-        // launcher has two
         Stage::Source => Some((
             highlighted.is_none() && scanned || ctx.ready,
             match highlighted.as_deref().and_then(|id| ctx.detection(id)) {
@@ -565,7 +543,6 @@ pub(crate) fn import_screen(
             Stage::Source | Stage::More => {
                 let first = source::highlighted(&ctx.sources, &plan.peek());
                 match first.as_deref().and_then(|id| ctx.detection(id)) {
-                    // Starting fresh: nothing to bring
                     None => {
                         plan.write().start_fresh();
                         forward.call(false);
@@ -650,8 +627,6 @@ pub(crate) fn import_screen(
         .into_element()
 }
 
-/// Goes on from what comes along, leaving the mods with the hashes in `skip`
-/// behind
 fn finish_bring(ctx: &ImportCtx, skip: HashSet<String>) {
     let (mut plan, mut direction, mut asking) = (ctx.plan, ctx.direction, ctx.asking);
     asking.set(false);

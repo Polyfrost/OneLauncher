@@ -181,7 +181,6 @@ impl EventBus {
 
 static WAITING_PROMPTS: AtomicUsize = AtomicUsize::new(0);
 
-/// Whether anything is waiting for the player to answer a prompt
 pub fn prompt_waiting() -> bool {
     WAITING_PROMPTS.load(Ordering::Acquire) > 0
 }

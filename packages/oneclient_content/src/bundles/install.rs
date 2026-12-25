@@ -1295,7 +1295,6 @@ struct InstalledBundle {
     failed: bool,
 }
 
-/// The files of `archive` the player wants and the instance does not have
 fn absent_bundle_files(
     archive: &BundleArchive,
     overrides: &[oneclient_db::models::ClusterBundleOverrideRow],

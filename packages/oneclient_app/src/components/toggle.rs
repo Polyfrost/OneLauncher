@@ -84,13 +84,11 @@ impl ToggleControlled {
         self
     }
 
-    /// Its accessibility id, for moving focus back to it
     pub fn focus_id(mut self, id: AccessibilityId) -> Self {
         self.focus_id = Some(id);
         self
     }
 
-    /// A 32 px tall target around the 22 px track, where there is room
     pub fn roomy(mut self) -> Self {
         self.roomy = true;
         self
@@ -103,7 +101,6 @@ impl ToggleControlled {
         self
     }
 
-    /// What turning it on does, read after the name
     pub fn description(mut self, description: impl Into<String>) -> Self {
         self.description = Some(description.into());
         self
@@ -197,7 +194,6 @@ impl Component for Switch {
         let switch = rect()
             .horizontal()
             .cross_align(Alignment::Center)
-            // A target big enough to hit, around the drawn track
             .maybe(self.roomy, |el| el.padding(Gaps::new_symmetric(5., 0.)))
             .spacing(8.)
             .a11y_id(a11y_id)

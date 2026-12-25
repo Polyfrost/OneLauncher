@@ -796,7 +796,6 @@ async fn pending_bundle_files(
     Ok(files)
 }
 
-/// The hashes of the files the next launch of this instance installs
 pub async fn pending_bundle_hashes(
     cluster_id: i64,
     bundles: &BundlesManager,

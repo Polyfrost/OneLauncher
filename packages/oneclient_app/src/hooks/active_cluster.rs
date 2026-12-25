@@ -239,7 +239,6 @@ pub struct OnboardingSelectionState {
     /// Which instances come over from which launchers, and how; starting
     /// fresh until the player picks a source
     pub import_plan: State<crate::view::onboarding::ImportPlan>,
-    /// Installs the player pointed at by hand, on top of the ones found
     pub import_extra: State<Vec<oneclient_core::ExternalDetection>>,
     pub picks_location: State<bool>,
     pub chrome_opacity: State<f32>,

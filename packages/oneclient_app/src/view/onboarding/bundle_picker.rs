@@ -563,7 +563,6 @@ impl Component for OnboardingBundlePicker {
                 .into_element()
         };
 
-        // The import step's column and buttons, which come right before this
         let side = side_padding();
         let top = if onboarding_dense() { 16. } else { 32. };
         rect()

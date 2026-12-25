@@ -44,7 +44,6 @@ pub struct UnpublishedFile {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ScreenedInstance {
-    /// The instance's own, or the modpack file with no name
     pub key: InstanceKey,
     pub name: String,
     pub mc_version: String,
@@ -64,7 +63,6 @@ pub struct UnpublishedCheck {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ImportBadModCheck {
     pub names: Vec<String>,
-    /// The files themselves, for [`ImportChoices::skip`](super::ImportChoices::skip)
     pub hashes: HashSet<String>,
     /// False when a list, file or provider could not be checked.
     pub complete: bool,

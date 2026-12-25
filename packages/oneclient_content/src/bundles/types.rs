@@ -243,12 +243,10 @@ pub struct BundleOptionalPackage {
     pub file: BundleFile,
 }
 
-/// The bundles an install left out that this instance never had, by display name
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct MissingBundles {
     /// Downloads were still running at the deadline, so none of it is linked
     pub late: Vec<String>,
-    /// At least one of its downloads failed
     pub failed: Vec<String>,
 }
 

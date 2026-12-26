@@ -98,7 +98,7 @@ async fn adding_a_switched_off_pack_by_hand_switches_it_on() {
     let files = [(source, ContentType::ResourcePack)];
 
     let (report, _) =
-        oneclient_content::bundles::import_local_files_enabled(&files, cluster.id, &ctx)
+        oneclient_content::bundles::import_local_files_live(&files, cluster.id, true, &ctx)
             .await
             .unwrap();
     let hash = report.imported[0].hash.clone();
@@ -107,16 +107,16 @@ async fn adding_a_switched_off_pack_by_hand_switches_it_on() {
     oneclient_content::bundles::set_artifact_enabled_to(cluster.id, &hash, false, &ctx)
         .await
         .unwrap();
-    PackageStore::import_local_files(&files, cluster.id, &ctx)
+    oneclient_content::bundles::import_local_files_live(&files, cluster.id, false, &ctx)
         .await
         .unwrap();
     assert_eq!(
         enabled(&hash).await,
         0,
-        "relinking alone keeps the old flag"
+        "importing the whole Minecraft folder again leaves it off"
     );
 
-    oneclient_content::bundles::import_local_files_enabled(&files, cluster.id, &ctx)
+    oneclient_content::bundles::import_local_files_live(&files, cluster.id, true, &ctx)
         .await
         .unwrap();
     assert_eq!(

@@ -1433,10 +1433,15 @@ impl Actions {
         content_type: ContentType,
         path: PathBuf,
     ) {
-        self.import_local_files(cluster_id, vec![(path, content_type)]);
+        self.import_local_files(cluster_id, vec![(path, content_type)], true);
     }
 
-    pub fn import_local_files(&self, cluster_id: ClusterId, files: Vec<(PathBuf, ContentType)>) {
+    pub fn import_local_files(
+        &self,
+        cluster_id: ClusterId,
+        files: Vec<(PathBuf, ContentType)>,
+        switch_on: bool,
+    ) {
         if files.is_empty() || self.refuse_during_update_check(cluster_id) {
             return;
         }
@@ -1449,9 +1454,10 @@ impl Actions {
             let imported = off_ui({
                 let state = state.clone();
                 async move {
-                    oneclient_content::bundles::import_local_files_enabled(
+                    oneclient_content::bundles::import_local_files_live(
                         &files,
                         cluster_id,
+                        switch_on,
                         &state.services.content(),
                     )
                     .await

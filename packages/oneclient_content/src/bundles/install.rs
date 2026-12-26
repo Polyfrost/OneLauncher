@@ -1904,19 +1904,23 @@ pub async fn set_artifact_enabled_to(
     Ok(live)
 }
 
+/// `switch_on` is for files the user named. A scan of a whole folder leaves it
+/// off, so what the user turned off stays off
 #[tracing::instrument(level = "debug", skip(files, ctx), fields(files = files.len()))]
-pub async fn import_local_files_enabled(
+pub async fn import_local_files_live(
     files: &[(PathBuf, ContentType)],
     cluster_id: i64,
+    switch_on: bool,
     ctx: &ContentCtx,
 ) -> ContentResult<(LocalImportReport, bool)> {
     let report = PackageStore::import_local_files(files, cluster_id, ctx).await?;
 
     let mut deferred = false;
     for row in &report.imported {
-        let switched_off = artifact_dao::get_cluster_artifact(&ctx.db, cluster_id, &row.hash)
-            .await?
-            .is_some_and(|link| link.enabled == 0);
+        let switched_off = switch_on
+            && artifact_dao::get_cluster_artifact(&ctx.db, cluster_id, &row.hash)
+                .await?
+                .is_some_and(|link| link.enabled == 0);
         let live = if switched_off {
             set_artifact_enabled_to(cluster_id, &row.hash, true, ctx).await
         } else {
@@ -1925,7 +1929,7 @@ pub async fn import_local_files_enabled(
         match live {
             Ok(live) => deferred |= live == LiveSync::Deferred,
             Err(err) => {
-                tracing::warn!(hash = %row.hash, error = %format!("{err:#}"), "could not switch the imported file on");
+                tracing::warn!(hash = %row.hash, error = %format!("{err:#}"), "could not apply the imported file");
             }
         }
     }

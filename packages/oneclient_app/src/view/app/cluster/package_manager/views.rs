@@ -799,6 +799,7 @@ fn import_from_file(cluster_id: i64, content_type: ContentType, dispatch: Action
                     .iter()
                     .map(|handle| (handle.path().to_path_buf(), content_type))
                     .collect(),
+                true,
             );
         }
     });
@@ -835,6 +836,7 @@ fn import_from_minecraft(
             Ok(Some((_, files))) if !files.is_empty() => dispatch.import_local_files(
                 cluster_id,
                 files.into_iter().map(|path| (path, content_type)).collect(),
+                false,
             ),
             Ok(Some((folder, _))) => {
                 let folder = folder.display().to_string();

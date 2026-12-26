@@ -2447,6 +2447,8 @@
   "oneclient.settings.launcher.terms.declined": "Declined. Poly+ and crash reporting stay off until you accept and restart OneClient.",
   "oneclient.settings.launcher.terms.review": "Review",
   "oneclient.settings.launcher.terms.title": "Terms & Privacy",
+  "oneclient.settings.launcher.incompatible_warning.description": "Ask before installing content made for another Minecraft version or loader.",
+  "oneclient.settings.launcher.incompatible_warning.title": "Warn About Incompatible Content",
   "oneclient.settings.launcher.tray_icon.description": "Show OneClient in the system tray or menu bar. Applies on restart.",
   "oneclient.settings.launcher.tray_icon.title": "Show Tray Icon",
   "oneclient.settings.minecraft.browser_updates.description": "What to do when content you installed from the browser has a newer version. Packs from bundles are not affected.",

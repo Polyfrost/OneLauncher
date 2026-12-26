@@ -23,7 +23,9 @@ use futures_util::StreamExt;
 
 use oneclient_common::domain::ProviderId;
 use oneclient_db::dao::artifact as artifact_dao;
+use oneclient_db::models::UnsyncedReleaseRow;
 
+use crate::bundles::install::is_base62;
 use crate::ctx::ContentCtx;
 use crate::error::ContentResult;
 use crate::packages::metadata_cache::read_cached_package_meta;
@@ -247,9 +249,7 @@ pub async fn ensure_cluster_dependencies(cluster_id: i64, ctx: &ContentCtx) -> C
 			// cache is filled from the very rows this is here to write, so
 			// asking it would store "no dependencies" and mark the release
 			// done.
-			let version = match fetch_version(provider, &release.project_id, &release.version_id, ctx)
-				.await
-			{
+			let version = match fetch_version(provider, &release, ctx).await {
 				// Kept under the id it is stored by, which can be a version number
 				Ok(version) => VersionDetail {
 					version_id: release.version_id.clone(),
@@ -341,13 +341,19 @@ pub async fn apply_disable(
 
 async fn fetch_version(
 	provider: ProviderId,
-	project_id: &str,
-	version_id: &str,
+	release: &UnsyncedReleaseRow,
 	ctx: &ContentCtx,
 ) -> ContentResult<VersionDetail> {
+	// Bundles can name a file by its version number, which can't be looked up
+	if !is_base62(&release.version_id)
+		&& let Some((found, version)) = ctx.providers.lookup_version(&release.hash, ctx).await?
+		&& found == provider
+	{
+		return Ok(version);
+	}
 	ctx.providers
 		.get(provider)?
-		.get_version(project_id, version_id, ctx)
+		.get_version(&release.project_id, &release.version_id, ctx)
 		.await
 }
 

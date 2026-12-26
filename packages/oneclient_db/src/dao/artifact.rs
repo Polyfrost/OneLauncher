@@ -260,6 +260,33 @@ pub async fn list_artifact_paths(pool: &SqlitePool) -> Result<Vec<String>, sqlx:
     Ok(rows.into_iter().map(|(path,)| path).collect())
 }
 
+/// Records a release of which only the file is known, for the dependency
+/// backfill to complete. A release that is already stored stays as it is
+pub async fn insert_unsynced_release(
+    pool: &SqlitePool,
+    provider_id: i64,
+    project_id: &str,
+    version_id: &str,
+    hash: &str,
+    display_name: &str,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "INSERT INTO provider_releases (
+            provider, project_id, version_id, hash, display_name, display_version
+        )
+        VALUES (?1, ?2, ?3, ?4, ?5, ?3)
+        ON CONFLICT(provider, project_id, version_id) DO NOTHING",
+    )
+    .bind(provider_id)
+    .bind(project_id)
+    .bind(version_id)
+    .bind(hash)
+    .bind(display_name)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 pub async fn upsert_provider_release(
     pool: &SqlitePool,

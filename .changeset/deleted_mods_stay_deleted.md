@@ -2,4 +2,4 @@
 default: patch
 ---
 
-# Fixed deleted mods coming back after replacing everything in the mods folder with your own mods
+# Fixed deleted mods, and packs in instances with their own folder, coming back after you replace them all with your own

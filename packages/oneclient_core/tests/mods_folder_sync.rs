@@ -488,18 +488,8 @@ async fn failed_placement_over_an_existing_mod(unreadable: bool) {
 }
 
 async fn versioned_jar(path: &std::path::Path, id: &str, version: &str) {
-    let file = tokio::fs::File::create(path).await.unwrap();
-    let mut writer = async_zip::tokio::write::ZipFileWriter::with_tokio(file);
-    let entry = async_zip::ZipEntryBuilder::new(
-        "fabric.mod.json".to_string().into(),
-        async_zip::Compression::Stored,
-    );
     let json = format!(r#"{{"schemaVersion":1,"id":"{id}","version":"{version}"}}"#);
-    writer
-        .write_entry_whole(entry, json.as_bytes())
-        .await
-        .unwrap();
-    writer.close().await.unwrap();
+    common::write_archive(path, vec![("fabric.mod.json", json.into_bytes())]).await;
 }
 
 async fn swap_cluster(state: &LauncherState, name: &str) -> (Cluster, std::path::PathBuf) {
@@ -1840,5 +1830,161 @@ async fn a_cached_build_pasted_over_a_mod_of_a_dedicated_forge_folder_is_kept() 
         for id in &OLD_MODS[1..] {
             assert!(mods.join(format!("{id}.jar")).exists(), "{id} is untouched");
         }
+    }
+}
+
+const OLD_PACKS: [&str; 3] = ["one.zip", "two.zip", "three.zip"];
+
+async fn dedicated_pack_instance(
+    state: &LauncherState,
+    name: &str,
+    folder: &str,
+) -> (Cluster, std::path::PathBuf) {
+    let (cluster, _) = dedicated_forge_instance(state, name).await;
+    let packs = cluster.game_dir().unwrap().join(folder);
+    std::fs::create_dir_all(&packs).unwrap();
+    for pack in OLD_PACKS {
+        std::fs::write(packs.join(pack), jar(&format!("{folder}/{pack}"))).unwrap();
+    }
+    dedicated_forge_launch(state, &cluster).await;
+    assert_old_packs(state, &cluster, &packs, true).await;
+    (cluster, packs)
+}
+
+async fn assert_old_packs(
+    state: &LauncherState,
+    cluster: &Cluster,
+    packs: &std::path::Path,
+    on: bool,
+) {
+    for pack in OLD_PACKS {
+        assert_eq!(linked(state, cluster.id, pack).await.enabled, on, "{pack}");
+        assert_eq!(packs.join(pack).exists(), on, "{pack} on disk");
+    }
+}
+
+fn delete_old_packs(packs: &std::path::Path) {
+    for pack in OLD_PACKS {
+        std::fs::remove_file(packs.join(pack)).unwrap();
+    }
+}
+
+#[tokio::test]
+async fn swapping_every_pack_of_an_instance_with_its_own_folder_sticks() {
+    let _shared_dir = SHARED_DIR.lock().await;
+    for folder in ["resourcepacks", "shaderpacks"] {
+        let state = oneclient_core::dev::ephemeral_state().await.unwrap();
+        let (cluster, packs) = dedicated_pack_instance(&state, folder, folder).await;
+
+        delete_old_packs(&packs);
+        let mine = jar(&format!("{folder}/mine.zip"));
+        std::fs::write(packs.join("mine.zip"), &mine).unwrap();
+        for _ in 0..2 {
+            dedicated_forge_launch(&state, &cluster).await;
+            assert_old_packs(&state, &cluster, &packs, false).await;
+            assert_eq!(std::fs::read(packs.join("mine.zip")).unwrap(), mine);
+            assert!(linked(&state, cluster.id, "mine.zip").await.enabled);
+        }
+    }
+}
+
+#[tokio::test]
+async fn an_emptied_pack_folder_is_filled_again_when_no_pack_was_added() {
+    let _shared_dir = SHARED_DIR.lock().await;
+    let state = oneclient_core::dev::ephemeral_state().await.unwrap();
+    let (cluster, packs) = dedicated_pack_instance(&state, "Packs Emptied", "resourcepacks").await;
+
+    delete_old_packs(&packs);
+    std::fs::write(packs.join("half.zip"), b"not a zip").unwrap();
+    std::fs::write(packs.join("two (1).zip"), jar("resourcepacks/two.zip")).unwrap();
+    dedicated_forge_launch(&state, &cluster).await;
+    assert_old_packs(&state, &cluster, &packs, true).await;
+}
+
+#[tokio::test]
+async fn a_pack_replaced_under_a_name_in_another_case_keeps_the_users_file() {
+    let _shared_dir = SHARED_DIR.lock().await;
+    let state = oneclient_core::dev::ephemeral_state().await.unwrap();
+    let (cluster, packs) = dedicated_pack_instance(&state, "Packs Case", "resourcepacks").await;
+
+    std::fs::remove_file(packs.join("one.zip")).unwrap();
+    std::fs::write(packs.join("One.zip"), jar("mine")).unwrap();
+    for _ in 0..2 {
+        dedicated_forge_launch(&state, &cluster).await;
+        assert!(!linked(&state, cluster.id, "one.zip").await.enabled);
+        assert!(linked(&state, cluster.id, "One.zip").await.enabled);
+        assert!(files_in(&packs).contains(&"One.zip".to_owned()));
+        assert_eq!(std::fs::read(packs.join("One.zip")).unwrap(), jar("mine"));
+    }
+}
+
+async fn assert_replaced_in_another_case(
+    state: &LauncherState,
+    cluster: &Cluster,
+    mods: &std::path::Path,
+    mine: &[u8],
+) {
+    assert!(!linked(state, cluster.id, "alpha.jar").await.enabled);
+    assert!(linked(state, cluster.id, "Alpha.jar").await.enabled);
+    assert!(files_in(mods).contains(&"Alpha.jar".to_owned()));
+    assert_eq!(std::fs::read(mods.join("Alpha.jar")).unwrap(), mine);
+}
+
+#[tokio::test]
+async fn a_mod_replaced_under_a_name_in_another_case_switches_the_old_one_off() {
+    let _shared_dir = SHARED_DIR.lock().await;
+    let state = oneclient_core::dev::ephemeral_state().await.unwrap();
+    let (isolated, isolated_mods) = forge_instance(&state, "Isolated Case").await;
+    let (dedicated, dedicated_mods) = dedicated_forge_instance(&state, "Dedicated Case").await;
+    let (fabric, fabric_mods) = old_mods_cluster(&state, "Fabric Case").await;
+    assert!(launch(&state, &fabric, false).await);
+
+    for (cluster, mods) in [
+        (&isolated, &isolated_mods),
+        (&dedicated, &dedicated_mods),
+        (&fabric, &fabric_mods),
+    ] {
+        std::fs::remove_file(mods.join("alpha.jar")).unwrap();
+        fabric_jar(&mods.join("Alpha.jar"), "mine", &[]).await;
+        let mine = std::fs::read(mods.join("Alpha.jar")).unwrap();
+
+        assert!(sync_cluster_mods(&state, cluster.id).await);
+        assert_replaced_in_another_case(&state, cluster, mods, &mine).await;
+        for _ in 0..2 {
+            if cluster.id == fabric.id {
+                assert!(launch(&state, cluster, false).await);
+            } else {
+                dedicated_forge_launch(&state, cluster).await;
+            }
+            assert_replaced_in_another_case(&state, cluster, mods, &mine).await;
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_jar_pasted_during_a_session_then_switched_off_stays_off() {
+    let _shared_dir = SHARED_DIR.lock().await;
+    let state = oneclient_core::dev::ephemeral_state().await.unwrap();
+    let (forge, forge_mods) = forge_instance(&state, "Forge Session").await;
+    let (fabric, fabric_mods) = old_mods_cluster(&state, "Fabric Session").await;
+    assert!(launch(&state, &fabric, false).await);
+
+    for (cluster, mods) in [(&forge, &forge_mods), (&fabric, &fabric_mods)] {
+        fabric_jar(&mods.join("mine.jar"), "mine", &[]).await;
+        import_manual_content(&state.services, cluster, &cluster.game_dir().unwrap()).await;
+        let mine = linked(&state, cluster.id, "mine.jar").await;
+        assert!(mine.enabled);
+
+        PackageStore::set_artifact_enabled_to(
+            cluster.id,
+            &mine.hash,
+            false,
+            &state.services.content(),
+        )
+        .await
+        .unwrap();
+        sync_cluster_mods(&state, cluster.id).await;
+        assert!(!linked(&state, cluster.id, "mine.jar").await.enabled);
+        assert_old_mods(&state, cluster, mods, true).await;
     }
 }

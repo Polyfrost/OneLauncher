@@ -60,7 +60,8 @@ pub async fn write_archive<N: Into<String>>(path: &std::path::Path, entries: Vec
             async_zip::ZipEntryBuilder::new(name.into().into(), async_zip::Compression::Stored);
         writer.write_entry_whole(builder, &data).await.unwrap();
     }
-    writer.close().await.unwrap();
+    let file = writer.close().await.unwrap().into_inner();
+    file.sync_all().await.unwrap();
 }
 
 /// Serves `body` with a 200 declaring `content_length` however long `body` is

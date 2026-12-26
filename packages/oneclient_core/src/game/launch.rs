@@ -35,6 +35,7 @@ use oneclient_mc::{
     self as arguments, copy_legacy_resources, download_minecraft, download_version_info,
     game_files_missing, get_loader_version, resolve_minecraft_version,
 };
+use tokio::sync::MutexGuard;
 
 pub fn is_running(state: &LauncherState, cluster_id: i64) -> bool {
     state.games.is_running(cluster_id)
@@ -826,9 +827,16 @@ async fn start(
             Err(err) => Exit::Failed(err.to_string()),
         };
 
-        let missing_file = matches!(outcome, Exit::Observed { success: false, .. })
-            .then(|| crash_watch.missing_java_file())
-            .flatten();
+        let missing_file = if matches!(outcome, Exit::Observed { success: false, .. }) {
+            let on_disk = state.java.missing_file(&java_path).await;
+            on_disk.or_else(|| crash_watch.missing_java_file())
+        } else {
+            None
+        };
+        // Taken before the exit is announced, as the CLI quits once it is free
+        let repair_slot = missing_file
+            .as_ref()
+            .and_then(|_| state.games.try_launch_slot());
 
         finalize_session(
             &state,
@@ -849,7 +857,7 @@ async fn start(
         .await;
 
         if let Some(missing) = missing_file {
-            repair_damaged_java(&state, &java_path, &missing).await;
+            repair_damaged_java(&state, repair_slot, &java_path, &missing).await;
         }
     });
 
@@ -858,10 +866,10 @@ async fn start(
 
 pub(crate) async fn repair_damaged_java(
     state: &Arc<LauncherState>,
+    launch_slot: Option<MutexGuard<'_, ()>>,
     java_path: &str,
     missing: &MissingJavaFile,
 ) {
-    let launch_slot = state.games.try_launch_slot();
     if launch_slot.is_none()
         || !state.games.active_ids().is_empty()
         || crate::relocate::in_progress()
@@ -877,7 +885,8 @@ pub(crate) async fn repair_damaged_java(
         .await
     {
         Ok(Some(fresh)) => {
-            let retargeted = retarget_java(state, java_path, &fresh.absolute_path).await;
+            let retargeted = fresh.absolute_path == java_path
+                || retarget_java(state, java_path, &fresh.absolute_path).await;
             if !retargeted {
                 events.signal(Signal::JavaChanged);
                 events
@@ -890,14 +899,18 @@ pub(crate) async fn repair_damaged_java(
                     .send();
                 return;
             }
-            if let Err(err) = state.java.forget_runtime(java_path).await {
-                tracing::warn!(path = %java_path, "could not forget the damaged Java runtime: {err}");
+            if let Err(err) = state
+                .java
+                .remove_replaced(java_path, &fresh.absolute_path)
+                .await
+            {
+                tracing::warn!(path = %java_path, "could not remove the damaged Java runtime: {err}");
             }
             events.signal(Signal::JavaChanged);
             events
                 .notify(format!("Repaired Java {}", fresh.major))
                 .body(format!(
-                    "Java {} was missing some of its files, so it was downloaded again. The damaged copy is still on disk: {java_path}",
+                    "Java {} was missing some of its files, so it was downloaded again.",
                     fresh.major
                 ))
                 .send();

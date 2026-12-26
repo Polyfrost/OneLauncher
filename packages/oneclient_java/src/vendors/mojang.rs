@@ -145,15 +145,20 @@ impl JavaRuntimeProvider for MojangRuntimeProvider {
         progress: Option<&GroupedProgressSession>,
     ) -> JavaResult<PathBuf> {
         let root = paths::java_dir()?.join(polyio::sanitize_path(&package.name));
-        if root.exists() {
-            polyio::remove_dir_all(&root).await?;
-        }
+        let mut staging = root.clone().into_os_string();
+        staging.push(".extracting");
+        let staging = PathBuf::from(staging);
+        let _ = polyio::remove_dir_all(&staging).await;
 
-        let result = install_files(package, &root, net, events, progress).await;
-        if result.is_err() {
-            let _ = polyio::remove_dir_all(&root).await;
+        let installed = async {
+            install_files(package, &staging, net, events, progress).await?;
+            crate::install::swap_in(&staging, &root).await
         }
-        result?;
+        .await;
+        if installed.is_err() {
+            let _ = polyio::remove_dir_all(&staging).await;
+        }
+        installed?;
 
         let executable = {
             let package = package.clone();
@@ -208,9 +213,9 @@ async fn install_files(
             } => files.push((relative, executable, downloads.raw)),
             ManifestEntry::Link { target } => {
                 let parent = relative.parent().unwrap_or(Path::new(""));
-                let target =
+                let resolved =
                     contained(parent, Path::new(&target)).ok_or_else(|| malformed(package))?;
-                links.push((relative, target));
+                links.push((relative, target, resolved));
             }
         }
     }
@@ -262,10 +267,27 @@ async fn install_files(
         })
         .await?;
 
-    for (link, target) in links {
-        polyio::symlink_file(root.join(target), root.join(link)).await?;
+    for (link, target, resolved) in links {
+        place_link(root, &link, &target, &resolved).await?;
     }
 
+    Ok(())
+}
+
+/// Links stay relative because the install is renamed once it is complete
+async fn place_link(root: &Path, link: &Path, target: &str, resolved: &Path) -> JavaResult<()> {
+    #[cfg(unix)]
+    {
+        let _ = resolved;
+        tokio::fs::symlink(target, root.join(link))
+            .await
+            .map_err(polyio::IOError::from)?;
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = target;
+        polyio::symlink_file(root.join(resolved), root.join(link)).await?;
+    }
     Ok(())
 }
 
@@ -325,6 +347,29 @@ const fn mojang_platform(os: HostOs, arch: HostArch) -> Option<&'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_link_still_works_after_the_install_is_renamed() {
+        let dir = polyio::tempdir().await.unwrap();
+        let staging = dir.dir_path().join("jre.extracting");
+        std::fs::create_dir_all(staging.join("legal/base")).unwrap();
+        std::fs::create_dir_all(staging.join("legal/net")).unwrap();
+        std::fs::write(staging.join("legal/base/LICENSE"), b"text").unwrap();
+
+        place_link(
+            &staging,
+            Path::new("legal/net/LICENSE"),
+            "../base/LICENSE",
+            Path::new("legal/base/LICENSE"),
+        )
+        .await
+        .unwrap();
+        let root = dir.dir_path().join("jre");
+        std::fs::rename(&staging, &root).unwrap();
+
+        assert_eq!(std::fs::read(root.join("legal/net/LICENSE")).unwrap(), b"text");
+    }
+
 
     #[test]
     fn majors_come_from_the_leading_digits() {

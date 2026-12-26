@@ -80,7 +80,7 @@ pub async fn recover_sessions(state: &Arc<LauncherState>) -> Option<JoinHandle<(
             }
         }
         for (java_path, missing) in repairs {
-            repair_damaged_java(&state, &java_path, &missing).await;
+            repair_damaged_java(&state, state.games.try_launch_slot(), &java_path, &missing).await;
         }
     }))
 }
@@ -237,11 +237,17 @@ async fn readopt(
 
         tail.stop().await;
 
-        let repair = match session.java_path.zip(crash_watch.missing_java_file()) {
-            Some(repair) if !stopped => read_session_log(&cluster, started_at)
+        let crashed = !stopped
+            && read_session_log(&cluster, started_at)
                 .await
-                .is_none_or(|log| log.replay.stopped_at.is_none())
-                .then_some(repair),
+                .is_none_or(|log| log.replay.stopped_at.is_none());
+        let repair = match session.java_path {
+            Some(java_path) if crashed => {
+                let on_disk = state.java.missing_file(&java_path).await;
+                on_disk
+                    .or_else(|| crash_watch.missing_java_file())
+                    .map(|missing| (java_path, missing))
+            }
             _ => None,
         };
 
@@ -266,7 +272,7 @@ async fn readopt(
         .await;
 
         if let Some((java_path, missing)) = repair {
-            repair_damaged_java(&state, &java_path, &missing).await;
+            repair_damaged_java(&state, state.games.try_launch_slot(), &java_path, &missing).await;
         }
     });
 }

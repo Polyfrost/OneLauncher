@@ -90,10 +90,7 @@ pub async fn install_package(
                 .map_err(|err| polyio::IOError::from(std::io::Error::other(err)))?;
         }
 
-        if polyio::try_exists(&extract_root).await.unwrap_or(false) {
-            polyio::remove_dir_all(&extract_root).await?;
-        }
-        polyio::rename(&staging, &extract_root).await?;
+        swap_in(&staging, &extract_root).await?;
         renamed = true;
 
         // Walks the extract root and stats candidates, so it stays off the caller's
@@ -126,22 +123,90 @@ pub async fn install_package(
     Ok(executable)
 }
 
-pub(crate) fn unused_package_name(package: &JavaPackage) -> JavaResult<String> {
-    let java_dir = paths::java_dir()?;
-    let name = polyio::sanitize_path(&package.name)
-        .to_string_lossy()
-        .into_owned();
-    let folder = match package.vendor {
-        JavaVendor::Mojang => name.clone(),
-        _ => stem_without_archive(&name),
-    };
-    let extension = name.strip_prefix(folder.as_str()).unwrap_or_default();
+/// Lists the files an install needs to run, relative to its root
+const FILE_LIST: &str = "installed-files.txt";
 
-    let mut n = 2;
-    while java_dir.join(format!("{folder}-{n}")).exists() {
-        n += 1;
+/// Present in every JDK and JRE from 8 on
+const CORE_LIBRARIES: [&str; 6] = ["java", "net", "nio", "zip", "awt", "fontmanager"];
+
+fn write_file_list(root: &Path) -> std::io::Result<()> {
+    let mut list = String::new();
+    let mut dirs = vec![root.to_path_buf()];
+    while let Some(dir) = dirs.pop() {
+        for entry in std::fs::read_dir(dir)? {
+            let entry = entry?;
+            let path = entry.path();
+            let kind = entry.file_type()?;
+            if kind.is_dir() {
+                dirs.push(path);
+                continue;
+            }
+            let relative = path.strip_prefix(root).unwrap_or(&path);
+            let needed = relative
+                .components()
+                .any(|part| ["bin", "lib", "conf"].iter().any(|dir| part.as_os_str() == *dir))
+                && !relative.ends_with("src.zip");
+            if kind.is_file() && needed {
+                list.push_str(&relative.to_string_lossy());
+                list.push('\n');
+            }
+        }
     }
-    Ok(format!("{folder}-{n}{extension}"))
+    std::fs::write(root.join(FILE_LIST), list)
+}
+
+/// A file the managed install behind `executable` came with and no longer has.
+/// Installs without a file list are only checked for what every Java has
+pub(crate) fn missing_installed_file(executable: &Path) -> Option<MissingJavaFile> {
+    let root = managed_install_root(executable).ok()??;
+    let gone = |file: &Path| matches!(file.try_exists(), Ok(false));
+
+    if let Ok(list) = std::fs::read_to_string(root.join(FILE_LIST)) {
+        let file = list.lines().find(|file| gone(&root.join(file)))?;
+        return Some(MissingJavaFile::File(
+            Path::new(root.file_name()?).join(file),
+        ));
+    }
+
+    let home = java_home(executable)?;
+    let modules = home.join("lib").join("modules");
+    if gone(&modules) && gone(&home.join("lib").join("rt.jar")) {
+        let file = modules.strip_prefix(root.parent()?).ok()?;
+        return Some(MissingJavaFile::File(file.to_path_buf()));
+    }
+    CORE_LIBRARIES
+        .iter()
+        .map(|name| MissingJavaFile::Library((*name).to_string()))
+        .find(|library| library.candidates(executable).iter().all(|file| gone(file)))
+}
+
+/// Moves a finished install over `root`, which keeps its old files when that fails
+pub(crate) async fn swap_in(staging: &Path, root: &Path) -> JavaResult<()> {
+    let listed = staging.to_path_buf();
+    tokio::task::spawn_blocking(move || write_file_list(&listed))
+        .await
+        .map_err(|err| polyio::IOError::from(std::io::Error::other(err)))?
+        .map_err(polyio::IOError::from)?;
+
+    let mut old = root.as_os_str().to_owned();
+    old.push(".old");
+    let old = PathBuf::from(old);
+    let _ = polyio::remove_dir_all(&old).await;
+
+    let replaces = polyio::try_exists(root).await.unwrap_or(false);
+    if replaces {
+        polyio::rename(root, &old).await?;
+    }
+    if let Err(err) = polyio::rename(staging, root).await {
+        if replaces {
+            polyio::rename(&old, root).await?;
+        }
+        return Err(err.into());
+    }
+    if replaces && let Err(err) = polyio::remove_dir_all(&old).await {
+        tracing::warn!(path = %old.display(), "could not remove a replaced Java install: {err}");
+    }
+    Ok(())
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -269,7 +334,7 @@ fn library_file_name(library: &str) -> String {
 /// runtime sits outside the launcher's java dir which is where a folder the
 /// user added themselves points
 #[tracing::instrument(level = "debug")]
-fn managed_install_root(executable: &Path) -> JavaResult<Option<PathBuf>> {
+pub(crate) fn managed_install_root(executable: &Path) -> JavaResult<Option<PathBuf>> {
     let java_dir = paths::java_dir()?;
 
     let Ok(root) = polyio::canonicalize(&java_dir) else {
@@ -376,25 +441,6 @@ pub async fn remove_installed_package(executable: &Path) -> JavaResult<bool> {
 
     tracing::info!(path = %install_root.display(), "removed installed Java runtime files");
     Ok(true)
-}
-
-pub(crate) async fn discard_new_install(executable: &Path) {
-    let root = paths::java_dir().ok().and_then(|java_dir| {
-        match executable
-            .strip_prefix(&java_dir)
-            .ok()?
-            .components()
-            .next()?
-        {
-            std::path::Component::Normal(name) => Some(java_dir.join(name)),
-            _ => None,
-        }
-    });
-    if let Some(root) = root
-        && let Err(err) = polyio::remove_dir_all(&root).await
-    {
-        tracing::warn!(path = %root.display(), "could not remove a rejected Java install: {err}");
-    }
 }
 
 #[tracing::instrument(level = "debug")]
@@ -910,52 +956,111 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_rejected_replacement_leaves_no_folder() {
+    async fn any_file_an_install_came_with_counts_as_missing() {
         let java_dir = java_dir();
-        let (kept, _) = install_runtime(&java_dir);
-        let (install, executable) = install_runtime(&java_dir);
-        std::fs::remove_file(&executable).unwrap();
+        let (staging, executable) = install_runtime(&java_dir);
+        let name = staging.file_name().unwrap().to_str().unwrap().to_string();
+        let root = java_dir.join(format!("{name}-listed"));
+        let executable = root.join(executable.strip_prefix(&staging).unwrap());
+        let home = Path::new("zulu21.0.12");
+        for (dir, file) in [("lib", "jvm.cfg"), ("lib", "src.zip"), ("legal", "LICENSE")] {
+            std::fs::create_dir_all(staging.join(home).join(dir)).unwrap();
+            std::fs::write(staging.join(home).join(dir).join(file), b"").unwrap();
+        }
+        swap_in(&staging, &root).await.unwrap();
 
-        discard_new_install(&executable).await;
-        assert!(!install.exists(), "even when the executable is gone");
-        assert!(kept.exists());
+        assert_eq!(missing_installed_file(&executable), None);
+        std::fs::remove_file(root.join(home).join("legal").join("LICENSE")).unwrap();
+        std::fs::remove_file(root.join(home).join("lib").join("src.zip")).unwrap();
+        assert_eq!(missing_installed_file(&executable), None);
 
-        let elsewhere = java_dir.parent().unwrap().join("user-kept-jdk");
-        let (_, executable) = install_runtime(&elsewhere);
-        discard_new_install(&executable).await;
-        assert!(executable.exists());
-        std::fs::remove_dir_all(&elsewhere).unwrap();
+        std::fs::remove_file(root.join(home).join("lib").join("jvm.cfg")).unwrap();
+        let missing = missing_installed_file(&executable).unwrap();
+        assert_eq!(missing.name(), "jvm.cfg");
+        assert!(damaged_install_root(&executable, &missing).is_some());
     }
 
     #[test]
-    fn a_replacement_never_reuses_a_folder() {
+    fn an_install_without_a_file_list_is_checked_for_core_files() {
         let java_dir = java_dir();
-        let package = |name: &str, vendor| JavaPackage {
-            download_url: String::new(),
-            name: name.to_string(),
-            java_version: vec![21],
-            vendor,
-            archive: PackageArchive::TarGz,
-            checksum: None,
-            size: None,
-        };
+        let (_, executable) = install_runtime(&java_dir);
+        let home_lib = java_home(&executable).unwrap().join("lib");
+        std::fs::create_dir_all(&home_lib).unwrap();
+        let missing = missing_installed_file(&executable).unwrap();
+        assert_eq!(missing.name(), "modules");
+        assert!(damaged_install_root(&executable, &missing).is_some());
 
-        let zulu = package("unused-21.0.11.tar.gz", JavaVendor::Zulu);
-        let name = unused_package_name(&zulu).unwrap();
-        assert_eq!(name, "unused-21.0.11-2.tar.gz");
-        assert_eq!(stem_without_archive(&name), "unused-21.0.11-2");
-
-        std::fs::create_dir_all(java_dir.join("unused-21.0.11-2")).unwrap();
+        std::fs::write(home_lib.join("modules"), b"").unwrap();
+        let dir = library_dir(&executable);
+        for name in CORE_LIBRARIES {
+            library(&dir, name);
+        }
+        assert_eq!(missing_installed_file(&executable), None);
+        std::fs::remove_file(library(&dir, "nio")).unwrap();
         assert_eq!(
-            unused_package_name(&zulu).unwrap(),
-            "unused-21.0.11-3.tar.gz"
+            missing_installed_file(&executable),
+            Some(missing_library("nio"))
         );
 
-        let mojang = package("mojang-unused-21.0.7", JavaVendor::Mojang);
-        assert_eq!(
-            unused_package_name(&mojang).unwrap(),
-            "mojang-unused-21.0.7-2"
+        let elsewhere = java_dir.parent().unwrap().join("user-bare-jdk");
+        let (_, executable) = install_runtime(&elsewhere);
+        assert_eq!(missing_installed_file(&executable), None);
+        std::fs::remove_dir_all(&elsewhere).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_repaired_install_takes_the_place_of_the_damaged_one() {
+        let java_dir = java_dir();
+        let (root, _) = install_runtime(&java_dir);
+        std::fs::write(root.join("damaged"), b"").unwrap();
+        let (kept, _) = install_runtime(&java_dir);
+        let name = root.file_name().unwrap().to_str().unwrap();
+        let staging = java_dir.join(format!("{name}.extracting"));
+        let old = java_dir.join(format!("{name}.old"));
+
+        assert!(swap_in(&staging, &root).await.is_err());
+        assert!(root.join("damaged").exists(), "nothing to swap in");
+
+        std::fs::create_dir_all(&staging).unwrap();
+        std::fs::write(staging.join("fresh"), b"").unwrap();
+        std::fs::create_dir_all(&old).unwrap();
+        swap_in(&staging, &root).await.unwrap();
+
+        assert!(root.join("fresh").exists());
+        assert!(!root.join("damaged").exists());
+        assert!(!staging.exists());
+        assert!(!old.exists());
+        assert!(kept.exists());
+    }
+
+    #[tokio::test]
+    async fn only_a_replaced_install_in_another_folder_is_removed() {
+        let java_dir = java_dir();
+        let (damaged_root, damaged) = install_runtime(&java_dir);
+        let (fresh_root, fresh) = install_runtime(&java_dir);
+        let damaged = runtime_at(&damaged, JavaVendor::Zulu);
+        let (service, store) = service_with(&damaged).await;
+
+        let same_folder = damaged_root.join("zulu21.0.12").join("bin").join("javaw");
+        std::fs::write(&same_folder, b"").unwrap();
+        service
+            .remove_replaced(&damaged.absolute_path, &same_folder.to_string_lossy())
+            .await
+            .unwrap();
+        assert!(damaged_root.exists(), "the repaired files are in there");
+        assert!(
+            crate::store::JavaStore::list(&*store)
+                .await
+                .unwrap()
+                .is_empty()
         );
+
+        service
+            .remove_replaced(&damaged.absolute_path, &fresh.to_string_lossy())
+            .await
+            .unwrap();
+        assert!(!damaged_root.exists());
+        assert!(fresh_root.exists());
     }
 
     #[test]

@@ -231,6 +231,16 @@ impl JavaService {
         Ok(())
     }
 
+    /// Checks every file of a managed runtime, so only ask after a failed exit
+    #[tracing::instrument(skip(self))]
+    pub async fn missing_file(&self, absolute_path: &str) -> Option<crate::MissingJavaFile> {
+        let executable = PathBuf::from(absolute_path);
+        tokio::task::spawn_blocking(move || crate::install::missing_installed_file(&executable))
+            .await
+            .ok()
+            .flatten()
+    }
+
     #[tracing::instrument(skip(self))]
     pub async fn repair_damaged(
         &self,
@@ -261,7 +271,13 @@ impl JavaService {
             file = %missing.name(),
             "reinstalling a Java runtime with missing files"
         );
-        let result = self.reinstall(&runtime).await;
+        let arches = HostArch::from_os_arch(&runtime.os_arch).map_or_else(
+            || runtime_arches(platform::runs_natively(&runtime.os_arch)),
+            |arch| vec![arch],
+        );
+        let result = self
+            .install_vendor_runtime(&runtime.vendor, runtime.major, &arches, false, None)
+            .await;
         let unusable = match &result {
             Ok(fresh) => {
                 let fresh = Path::new(&fresh.absolute_path);
@@ -285,10 +301,6 @@ impl JavaService {
         }
 
         if unusable {
-            if let Ok(fresh) = &result {
-                self.forget_runtime(&fresh.absolute_path).await?;
-                crate::install::discard_new_install(Path::new(&fresh.absolute_path)).await;
-            }
             return Err(still_damaged());
         }
         result.map(Some)
@@ -301,37 +313,19 @@ impl JavaService {
         }
     }
 
-    pub async fn forget_runtime(&self, absolute_path: &str) -> JavaResult<()> {
-        self.store.delete_by_path(absolute_path).await?;
-        Ok(())
-    }
-
-    #[tracing::instrument(skip(self, runtime), fields(path = %runtime.absolute_path))]
-    async fn reinstall(&self, runtime: &JavaRuntime) -> JavaResult<JavaRuntime> {
-        let arches = HostArch::from_os_arch(&runtime.os_arch).map_or_else(
-            || runtime_arches(platform::runs_natively(&runtime.os_arch)),
-            |arch| vec![arch],
-        );
-        let major = runtime.major;
-        let not_found = || JavaError::PackageNotFound { major };
-        let provider = provider_for_vendor(&runtime.vendor).ok_or_else(not_found)?;
-        let mut package = provider
-            .latest_package_by_major(major, &arches, &self.net)
-            .await?
-            .ok_or_else(not_found)?;
-        package.name = crate::install::unused_package_name(&package)?;
-
-        let session =
-            GroupedProgressSession::start(&self.events, format!("Installing Java {major}"));
-        let executable = provider
-            .install_package(&package, &self.net, &self.events, Some(&session))
-            .await?;
-
-        let result = self.register_checked(&executable, Some(major)).await;
-        if result.is_err() {
-            crate::install::discard_new_install(&executable).await;
+    /// Drops a runtime that `kept` stands in for, with its files unless both
+    /// are in the same install
+    #[tracing::instrument(skip(self))]
+    pub async fn remove_replaced(&self, absolute_path: &str, kept: &str) -> JavaResult<()> {
+        if absolute_path == kept {
+            return Ok(());
         }
-        result
+        let root = |path| crate::install::managed_install_root(Path::new(path));
+        if root(absolute_path)? == root(kept)? {
+            self.store.delete_by_path(absolute_path).await?;
+            return Ok(());
+        }
+        self.remove_runtime(absolute_path).await
     }
 
     /// A recorded JRE is kept only as a fallback so a system scan gets its

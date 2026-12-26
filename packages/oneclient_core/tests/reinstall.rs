@@ -68,3 +68,60 @@ async fn reinstalling_a_disabled_mod_switches_it_on() {
         .unwrap();
     assert_eq!(link.enabled, 1, "an explicit reinstall switches it back on");
 }
+
+#[tokio::test]
+async fn adding_a_switched_off_pack_by_hand_switches_it_on() {
+    let state = oneclient_core::dev::ephemeral_state().await.unwrap();
+    let global = state.settings.read().global_game_settings.clone();
+    let cluster = state
+        .clusters
+        .create(
+            &global,
+            CreateClusterOptions::new("Hand added", "1.21.1", GameLoader::Fabric),
+        )
+        .await
+        .unwrap();
+    let ctx = state.services.content();
+    let enabled = async |hash: &str| {
+        artifact_dao::get_cluster_artifact(&state.services.db, cluster.id, hash)
+            .await
+            .unwrap()
+            .unwrap()
+            .enabled
+    };
+
+    let scratch = polyio::tempdir().await.unwrap();
+    let source = scratch.dir_path().join("Small Utills.zip");
+    tokio::fs::write(&source, b"PK\x05\x06hand added")
+        .await
+        .unwrap();
+    let files = [(source, ContentType::ResourcePack)];
+
+    let (report, _) =
+        oneclient_content::bundles::import_local_files_live(&files, cluster.id, true, &ctx)
+            .await
+            .unwrap();
+    let hash = report.imported[0].hash.clone();
+    assert_eq!(enabled(&hash).await, 1);
+
+    oneclient_content::bundles::set_artifact_enabled_to(cluster.id, &hash, false, &ctx)
+        .await
+        .unwrap();
+    oneclient_content::bundles::import_local_files_live(&files, cluster.id, false, &ctx)
+        .await
+        .unwrap();
+    assert_eq!(
+        enabled(&hash).await,
+        0,
+        "importing the whole Minecraft folder again leaves it off"
+    );
+
+    oneclient_content::bundles::import_local_files_live(&files, cluster.id, true, &ctx)
+        .await
+        .unwrap();
+    assert_eq!(
+        enabled(&hash).await,
+        1,
+        "adding it by hand switches it back on"
+    );
+}

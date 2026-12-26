@@ -5,7 +5,7 @@ use std::sync::Arc;
 use anyhow::{Context, bail};
 use clap::{Args, Subcommand, ValueEnum};
 use oneclient_common::domain::{ContentType, GameLoader, ProviderId};
-use oneclient_content::bundles::{BundleFile, FileUpdateStatus};
+use oneclient_content::bundles::{BundleFile, FileUpdateStatus, import_local_files_live};
 use oneclient_content::packages::types::{PackageBody, ProjectDetail};
 use oneclient_content::packages::{
     CachedPackageMeta, LinkedArtifactInfo, LiveSync, ModLookup, PackageStore, SearchFilters,
@@ -576,14 +576,8 @@ pub(super) async fn run(
                 .into_iter()
                 .map(|file| (dunce::canonicalize(&file).unwrap_or(file), kind))
                 .collect();
-            let report = PackageStore::import_local_files(&files, cluster.id, &ctx).await?;
-            let mut deferred = false;
-            for row in &report.imported {
-                let live = PackageStore::sync_live_content(cluster.id, row, &ctx)
-                    .await
-                    .unwrap_or(LiveSync::Skipped);
-                deferred |= live == LiveSync::Deferred;
-            }
+            let (report, deferred) =
+                import_local_files_live(&files, cluster.id, !from_minecraft, &ctx).await?;
             clusters_changed(state);
             for row in &report.imported {
                 out.line(format!("Added {}", bold(&row.file_name)));

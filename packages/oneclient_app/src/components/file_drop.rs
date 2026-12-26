@@ -476,7 +476,7 @@ fn prompt_body(
             .iter()
             .cloned()
             .partition(|(_, ct)| *ct == ContentType::DataPack);
-        dispatch.import_local_files(cluster_id, packages);
+        dispatch.import_local_files(cluster_id, packages, true);
         if let Some(world) = import_world.clone()
             && !datapacks.is_empty()
         {

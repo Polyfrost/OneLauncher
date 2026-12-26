@@ -72,6 +72,8 @@ impl MountedDialog {
 thread_local! {
     static OPEN_LEVELS: RefCell<Vec<OpenLevel>> = const { RefCell::new(Vec::new()) };
     static NEXT_OVERLAY_ID: Cell<u64> = const { Cell::new(0) };
+    /// Goes up whenever [`OPEN_LEVELS`] changes
+    static LEVELS_REVISION: Cell<u64> = const { Cell::new(0) };
 }
 
 /// True while no open overlay sits above `level`. Freya dispatches
@@ -147,6 +149,10 @@ pub fn popup_surface() -> Rect {
 
 pub fn use_open_level(level: u8) {
     use_overlay_level_id(level, Some(EscapeScope::Independent));
+}
+
+pub(crate) fn open_levels_revision() -> u64 {
+    LEVELS_REVISION.get()
 }
 
 pub(crate) fn mounted_dialogs(window: u64) -> Vec<(AccessibilityId, AccessibilityId)> {
@@ -237,6 +243,7 @@ fn use_overlay_level_id(level: u8, scope: Option<EscapeScope>) -> EscapeOwner {
                     scope,
                 })
             });
+            LEVELS_REVISION.set(LEVELS_REVISION.get() + 1);
         }
         if (removed_dialog || matches!(scope, Some(EscapeScope::Dialog(..))))
             && let Some(mounted) = mounted
@@ -263,6 +270,7 @@ fn release_open_level(id: u64) -> bool {
         let Some(index) = open.iter().position(|entry| entry.id == id) else {
             return false;
         };
+        LEVELS_REVISION.set(LEVELS_REVISION.get() + 1);
         matches!(open.remove(index).scope, EscapeScope::Dialog(..))
     })
 }

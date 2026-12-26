@@ -12,7 +12,9 @@ use freya_core::{
 };
 use freya_winit::plugins::{FreyaPlugin, PluginEvent, PluginHandle};
 
-use crate::components::{MountedDialog, OVERLAY_MAX_LEVEL, mounted_dialogs};
+use crate::components::{
+    MountedDialog, OVERLAY_MAX_LEVEL, mounted_dialogs, open_levels_revision,
+};
 
 #[derive(Default)]
 pub struct DialogFocusPlugin {
@@ -47,6 +49,9 @@ struct WindowFocus {
     active: MountedDialog,
     active_node: Option<NodeId>,
     dialogs: Vec<AccessibilityId>,
+    /// The open dialogs, looked up again only when one opens or closes
+    registered: Vec<(AccessibilityId, AccessibilityId)>,
+    revision: Option<u64>,
     origins: HashMap<AccessibilityId, FocusOrigin>,
     observed_focus: Option<AccessibilityId>,
     focus_request: FocusRequest,
@@ -135,6 +140,8 @@ impl FreyaPlugin for DialogFocusPlugin {
                         active,
                         active_node: None,
                         dialogs: Vec::new(),
+                        registered: Vec::new(),
+                        revision: None,
                         origins: HashMap::new(),
                         observed_focus: None,
                         focus_request: FocusRequest::default(),
@@ -233,7 +240,12 @@ impl DialogFocusPlugin {
         }
         window.focus_request.observe(current, accessibility_updated);
         let previous = window.observed_focus.replace(current);
-        let registered = mounted_dialogs(id);
+        let revision = open_levels_revision();
+        if window.revision != Some(revision) {
+            window.revision = Some(revision);
+            window.registered = mounted_dialogs(id);
+        }
+        let registered = window.registered.clone();
         let dialogs: Vec<_> = registered.iter().map(|(dialog, _)| *dialog).collect();
         let old_top = *window.active.active.peek();
         let registrations_changed = dialogs != window.dialogs;

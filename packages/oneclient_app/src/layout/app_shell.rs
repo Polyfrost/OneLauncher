@@ -371,12 +371,17 @@ impl Component for HomeArtWarm {
 #[derive(PartialEq, Clone, Copy)]
 pub struct AppHomeBackground;
 
+/// Whether a full page lets the page under it show through
+pub(super) fn shows_what_is_behind(theme: &crate::theme::Theme) -> bool {
+    theme.liquid_glass || theme.colors.page.0.a() != u8::MAX
+}
+
 fn home_parallax_visible(
     on_home: bool,
     fullscreen_workspace: bool,
     theme: &crate::theme::Theme,
 ) -> bool {
-    if fullscreen_workspace && !theme.liquid_glass && theme.colors.page.0.a() == u8::MAX {
+    if fullscreen_workspace && !shows_what_is_behind(theme) {
         return false;
     }
     // Only the non-glass dark page overlay leaves the header artwork exposed.

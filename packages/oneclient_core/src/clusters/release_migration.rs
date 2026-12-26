@@ -727,6 +727,8 @@ pub async fn migrate_release_packages_with(
         });
     }
     on_validated();
+    // Taken again for each package, so an Undo elsewhere can get in between downloads
+    drop(mutation);
     let unavailable: Vec<_> = plan
         .into_iter()
         .flat_map(|plan| &plan.unavailable)
@@ -751,15 +753,17 @@ pub async fn migrate_release_packages_with(
             1,
             oneclient_events::TaskCategory::Packages,
         );
-        match apply_release_migration_dependency(
+        let mutation = oneclient_content::packages::package_mutation_guard().await;
+        let applied = apply_release_migration_dependency(
             target.id,
             dependency,
             enabled,
             Some(&child),
             &content,
         )
-        .await
-        {
+        .await;
+        drop(mutation);
+        match applied {
             Ok(_) => migrated += 1,
             Err(err) => {
                 tracing::warn!(
@@ -787,7 +791,11 @@ pub async fn migrate_release_packages_with(
             child.finish();
             continue;
         }
-        match apply_release_migration_package(target.id, package, Some(&child), &content).await {
+        let mutation = oneclient_content::packages::package_mutation_guard().await;
+        let applied =
+            apply_release_migration_package(target.id, package, Some(&child), &content).await;
+        drop(mutation);
+        match applied {
             Ok(_) => migrated += 1,
             Err(err) => tracing::warn!(
                 package = %package.display_name,
@@ -798,7 +806,6 @@ pub async fn migrate_release_packages_with(
         child.finish();
     }
 
-    drop(mutation);
     // Even if every download failed: the offer is gone by now, so nothing else would copy them
     carry_bundle_choices(source, target, &content).await;
     drop(instance);

@@ -2,7 +2,9 @@ use freya::animation::*;
 use freya::prelude::*;
 use freya::router::*;
 
-use super::app_shell::{appshell_overlay, back_button, hides_overlay, navigate_back};
+use super::app_shell::{
+    appshell_overlay, back_button, hides_overlay, navigate_back, shows_what_is_behind,
+};
 use super::workspace_dialog::{
     RoutedPage, WorkspaceDialog, WorkspaceProgress, WorkspaceSurface, dismiss, page_structure,
     render_full_page, use_workspace_presentation_motion,
@@ -12,6 +14,8 @@ use crate::hooks::{use_fullscreen_workspaces, use_overlay_claims, use_search_tar
 use crate::keyboard_shortcuts::{AppShortcut, app_shortcut};
 use crate::theme;
 use crate::ui::entrance_motion_layer;
+
+const OUT_OF_SIGHT_PX: f32 = 100_000.;
 
 #[derive(Clone, Copy, PartialEq)]
 enum Enter {
@@ -475,6 +479,13 @@ impl Component for AnimatedAppOutlet {
                 )
         });
 
+        // Freya still draws nodes under a solid page. Out of its clip this one is skipped, but
+        // keeps its size and scroll position for when it's back.
+        let unseen = workspace.is_some()
+            && fullscreen
+            && amount >= 1.
+            && !shows_what_is_behind(&theme::colors::active_theme());
+
         let column = rect()
             .vertical()
             .width(Size::fill())
@@ -492,7 +503,7 @@ impl Component for AnimatedAppOutlet {
                     .height(Size::flex(1.0))
                     .overflow(Overflow::Clip)
                     .child(entrance_motion_layer(
-                        0.,
+                        if unseen { -OUT_OF_SIGHT_PX } else { 0. },
                         if fullscreen { 0. } else { content_dy },
                         if fullscreen { 1. } else { content_opacity },
                         RoutedPage {

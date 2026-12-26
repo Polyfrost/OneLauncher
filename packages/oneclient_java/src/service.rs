@@ -122,7 +122,11 @@ impl JavaService {
         #[cfg(unix)]
         crate::install::restore_executable_bits(Path::new(&runtime.absolute_path));
 
-        if !Path::new(&runtime.absolute_path).is_file() {
+        let present = || Path::new(&runtime.absolute_path).is_file();
+        if !present() && {
+            let _swapped = crate::install::SWAP.lock().await;
+            !present()
+        } {
             tracing::warn!(
                 path = %runtime.absolute_path,
                 "forgetting recorded Java runtime: the executable is gone"
@@ -304,6 +308,12 @@ impl JavaService {
             return Err(still_damaged());
         }
         result.map(Some)
+    }
+
+    pub fn allow_repair(&self, absolute_path: &str) {
+        if let Ok(mut repaired) = self.repaired.lock() {
+            repaired.retain(|(path, _)| path != absolute_path);
+        }
     }
 
     #[cfg(test)]

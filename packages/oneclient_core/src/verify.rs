@@ -259,7 +259,18 @@ async fn run_verify(
     // Before `prepare` below, as Forge installs run on this Java
     let native_ok = crate::game::natives::native_java_ok(&version_info);
     let java = match pinned {
-        Some(java) if !oneclient_java::wrong_arch_for_game(&java.os_arch, native_ok) => Some(java),
+        Some(java) if !oneclient_java::wrong_arch_for_game(&java.os_arch, native_ok) => {
+            if state.java.missing_file(&java.absolute_path).await.is_some() {
+                Some(java)
+            } else {
+                Some(
+                    state
+                        .java
+                        .replace_below_floor(java, Some(progress))
+                        .await,
+                )
+            }
+        }
         pinned => match pinned.map(|java| java.major).or(major) {
             Some(major) => state
                 .java
@@ -275,6 +286,7 @@ async fn run_verify(
     {
         report.missing += 1;
         let slot = state.games.try_launch_slot();
+        state.java.allow_repair(&java.absolute_path);
         if repair_damaged_java(state, slot, &java.absolute_path, &missing).await {
             report.repaired += 1;
         } else {

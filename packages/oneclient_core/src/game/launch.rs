@@ -836,6 +836,7 @@ async fn start(
         // Taken before the exit is announced, as the CLI quits once it is free
         let repair_slot = missing_file
             .as_ref()
+            .filter(|_| post_hook.as_deref().is_none_or(|hook| hook.trim().is_empty()))
             .and_then(|_| state.games.try_launch_slot());
 
         finalize_session(
@@ -857,7 +858,8 @@ async fn start(
         .await;
 
         if let Some(missing) = missing_file {
-            repair_damaged_java(&state, repair_slot, &java_path, &missing).await;
+            let slot = repair_slot.or_else(|| state.games.try_launch_slot());
+            repair_damaged_java(&state, slot, &java_path, &missing).await;
         }
     });
 
@@ -872,7 +874,11 @@ pub(crate) async fn repair_damaged_java(
     missing: &MissingJavaFile,
 ) -> bool {
     if launch_slot.is_none()
-        || !state.games.active_ids().is_empty()
+        || state
+            .games
+            .active_ids()
+            .into_iter()
+            .any(|id| state.games.stage(id) != Some(LaunchStage::Waiting))
         || crate::relocate::in_progress()
     {
         tracing::info!(path = %java_path, file = %missing.name(), "a game is running or launching, or the data folder is moving; leaving the damaged Java for the next crash");

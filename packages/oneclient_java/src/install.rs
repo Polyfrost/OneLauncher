@@ -9,6 +9,8 @@ use oneclient_events::{GroupedProgressSession, TaskCategory, TaskPhase};
 use oneclient_net::RequestClient;
 use oneclient_net::ResponseNotifyOptions;
 
+pub(crate) static INSTALLS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 #[tracing::instrument(level = "debug", skip(net, events, progress))]
 pub async fn install_package(
     package: &JavaPackage,
@@ -16,7 +18,6 @@ pub async fn install_package(
     events: &EventBus,
     progress: Option<&GroupedProgressSession>,
 ) -> JavaResult<PathBuf> {
-    static INSTALLS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
     let _installing = INSTALLS.lock().await;
 
     let java_dir = paths::java_dir()?;
@@ -192,11 +193,12 @@ pub(crate) fn missing_installed_file(executable: &Path) -> Option<MissingJavaFil
     let lib = home.join("lib");
     let mut files = vec![lib.join("tzdb.dat")];
     let mut libraries = CORE_LIBRARIES.to_vec();
-    // Only Java 9 and later have this folder
+    // Only Java 9 and later have these
     let conf = home.join("conf");
-    if conf.is_dir() {
+    let modules = lib.join("modules");
+    if conf.is_dir() || modules.is_file() {
         files.push(conf.join("security").join("java.security"));
-        files.push(lib.join("modules"));
+        files.push(modules);
         files.push(lib.join("jvm.cfg"));
         libraries.extend(["jli", "jimage"]);
         // Java 8 can come without it, and Linux builds can use the system's
@@ -222,6 +224,8 @@ pub(crate) fn missing_installed_file(executable: &Path) -> Option<MissingJavaFil
         .find(|library| library.candidates(executable).iter().all(|file| gone(file)))
 }
 
+pub(crate) static SWAP: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 /// Moves a finished install over `root`, which keeps its old files when that fails
 pub(crate) async fn swap_in(staging: &Path, root: &Path) -> JavaResult<()> {
     let listed = staging.to_path_buf();
@@ -235,6 +239,7 @@ pub(crate) async fn swap_in(staging: &Path, root: &Path) -> JavaResult<()> {
     let old = PathBuf::from(old);
     let _ = polyio::remove_dir_all(&old).await;
 
+    let swapping = SWAP.lock().await;
     let replaces = polyio::try_exists(root).await.unwrap_or(false);
     if replaces {
         polyio::rename(root, &old).await?;
@@ -245,6 +250,7 @@ pub(crate) async fn swap_in(staging: &Path, root: &Path) -> JavaResult<()> {
         }
         return Err(err.into());
     }
+    drop(swapping);
     if replaces && let Err(err) = polyio::remove_dir_all(&old).await {
         tracing::warn!(path = %old.display(), "could not remove a replaced Java install: {err}");
     }
@@ -935,7 +941,10 @@ mod tests {
     async fn a_runtime_repaired_once_is_not_downloaded_again() {
         let java_dir = java_dir();
         let (install, executable) = install_runtime(&java_dir);
-        let runtime = runtime_at(&executable, crate::vendors::JavaVendor::Microsoft);
+        let runtime = runtime_at(
+            &executable,
+            crate::vendors::JavaVendor::Other("offline".into()),
+        );
         let (service, store) = service_with(&runtime).await;
         service.mark_repaired(&runtime.absolute_path, "awt");
 
@@ -949,6 +958,15 @@ mod tests {
             crate::store::JavaStore::list(&*store).await.unwrap().len(),
             1
         );
+
+        service.allow_repair(&runtime.absolute_path);
+        let result = service
+            .repair_damaged(&runtime.absolute_path, &missing_library("awt"))
+            .await;
+        assert!(matches!(
+            result,
+            Err(crate::JavaError::PackageNotFound { .. })
+        ));
     }
 
     #[tokio::test]
@@ -1101,6 +1119,9 @@ mod tests {
             missing_installed_file(&executable),
             (!cfg!(target_os = "linux")).then(|| missing_library("freetype"))
         );
+        std::fs::remove_dir_all(home_lib.parent().unwrap().join("conf")).unwrap();
+        let missing = missing_installed_file(&executable).unwrap();
+        assert_eq!(missing.name(), "java.security");
 
         let elsewhere = java_dir.parent().unwrap().join("user-bare-jdk");
         let (_, executable) = install_runtime(&elsewhere);

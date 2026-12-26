@@ -351,7 +351,6 @@ async fn fetch_version(
 	release: &UnsyncedReleaseRow,
 	ctx: &ContentCtx,
 ) -> ContentResult<VersionDetail> {
-	// Bundles can name a file by its version number, which only its hash finds
 	if !is_base62(&release.version_id)
 		&& let Some((found, version)) = ctx.providers.lookup_version(&release.hash, ctx).await?
 		&& found == provider

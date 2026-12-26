@@ -434,7 +434,6 @@ async fn or_bundle_link(
     };
     let reason = match tokio::time::timeout(VERSION_LOOKUP_TIMEOUT, lookup).await {
         Ok(Ok(version)) => match version.primary_file() {
-            // Read from its stored release, so there is only the stored copy to install
             Some(stored)
                 if stored.url.is_empty()
                     && !matches!(

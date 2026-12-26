@@ -260,8 +260,6 @@ pub async fn list_artifact_paths(pool: &SqlitePool) -> Result<Vec<String>, sqlx:
     Ok(rows.into_iter().map(|(path,)| path).collect())
 }
 
-/// Records a release of which only the file is known, for the dependency
-/// backfill to complete. One that is already stored keeps its details
 pub async fn insert_unsynced_release(
     pool: &SqlitePool,
     provider_id: i64,

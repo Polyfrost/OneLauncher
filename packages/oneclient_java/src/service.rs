@@ -231,7 +231,7 @@ impl JavaService {
         Ok(())
     }
 
-    /// Checks every file of a managed runtime, so only ask after a failed exit
+    /// Checks every file of a managed runtime, so not for the launch path
     #[tracing::instrument(skip(self))]
     pub async fn missing_file(&self, absolute_path: &str) -> Option<crate::MissingJavaFile> {
         let executable = PathBuf::from(absolute_path);
@@ -474,7 +474,7 @@ impl JavaService {
     }
 
     #[tracing::instrument(level = "debug", skip(self))]
-    async fn best_recorded_for_major(
+    pub async fn best_recorded_for_major(
         &self,
         major: u32,
         native_ok: bool,

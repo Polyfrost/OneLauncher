@@ -196,12 +196,17 @@ fn repair_attempts(events: &mut EventReceiver) -> usize {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_java_crash_while_the_launcher_was_closed_is_repaired() {
     let (state, mut events) = state_with_events().await;
-    session_on_damaged_java(&state, "ClosedCrash", JAVA_CRASH, None).await;
+    for (name, log) in [
+        ("ClosedCrash", JAVA_CRASH),
+        ("ClosedSilent", "Error: missing `server' JVM\n"),
+    ] {
+        session_on_damaged_java(&state, name, log, None).await;
 
-    let recovery = oneclient_core::game::recover_sessions(&state).await;
-    recovery.unwrap().await.unwrap();
+        let recovery = oneclient_core::game::recover_sessions(&state).await;
+        recovery.unwrap().await.unwrap();
 
-    assert_eq!(repair_attempts(&mut events), 1);
+        assert_eq!(repair_attempts(&mut events), 1, "{name}");
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]

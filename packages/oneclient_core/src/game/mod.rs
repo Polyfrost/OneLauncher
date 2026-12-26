@@ -41,6 +41,7 @@ pub use game_options::{
     write_graphics_backend, write_options,
 };
 pub use heal::clear_zeroed_files;
+pub(crate) use launch::repair_damaged_java;
 pub use launch::{
     LaunchedGame, RepairText, crash_mod_issues, is_running, launch_cluster,
     launch_cluster_or_repair, launch_cluster_with, repair_cluster,

@@ -299,7 +299,7 @@ async fn wait_for_exit(pid: u32, pid_started_at: Option<u64>) {
     }
 }
 
-/// Returns the Java to repair when the log shows the game crashed on a damaged one
+/// Returns the Java to repair when the game crashed on a damaged one
 #[tracing::instrument(skip(state, cluster, session), fields(cluster_id = cluster.id), level = "debug")]
 async fn reconcile(
     state: &Arc<LauncherState>,
@@ -383,7 +383,10 @@ async fn reconcile(
     if replay.stopped_at.is_some() {
         return None;
     }
-    session.java_path.zip(replay.missing_java_file)
+    let java_path = session.java_path?;
+    let on_disk = state.java.missing_file(&java_path).await;
+    let missing = on_disk.or(replay.missing_java_file)?;
+    Some((java_path, missing))
 }
 
 /// Returns the `joined_at` of a span still left open for the caller to close

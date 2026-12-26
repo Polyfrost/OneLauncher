@@ -864,18 +864,19 @@ async fn start(
     Ok(LaunchedGame { cluster_id, pid })
 }
 
+/// Whether a working Java now stands in for the damaged one
 pub(crate) async fn repair_damaged_java(
     state: &Arc<LauncherState>,
     launch_slot: Option<MutexGuard<'_, ()>>,
     java_path: &str,
     missing: &MissingJavaFile,
-) {
+) -> bool {
     if launch_slot.is_none()
         || !state.games.active_ids().is_empty()
         || crate::relocate::in_progress()
     {
         tracing::info!(path = %java_path, file = %missing.name(), "a game is running or launching, or the data folder is moving; leaving the damaged Java for the next crash");
-        return;
+        return false;
     }
 
     let events = &state.services.events;
@@ -897,7 +898,7 @@ pub(crate) async fn repair_damaged_java(
                     ))
                     .error()
                     .send();
-                return;
+                return false;
             }
             if let Err(err) = state
                 .java
@@ -914,6 +915,7 @@ pub(crate) async fn repair_damaged_java(
                     fresh.major
                 ))
                 .send();
+            return true;
         }
         Ok(None) => {}
         Err(err @ oneclient_java::JavaError::StillDamaged { .. }) => events
@@ -931,6 +933,7 @@ pub(crate) async fn repair_damaged_java(
             .error()
             .send(),
     }
+    false
 }
 
 async fn retarget_java(state: &LauncherState, from: &str, to: &str) -> bool {

@@ -127,7 +127,19 @@ pub async fn install_package(
 const FILE_LIST: &str = "installed-files.txt";
 
 /// Present in every JDK and JRE from 8 on
-const CORE_LIBRARIES: [&str; 6] = ["java", "net", "nio", "zip", "awt", "fontmanager"];
+const CORE_LIBRARIES: [&str; 8] = [
+    "jvm",
+    "java",
+    "verify",
+    "net",
+    "nio",
+    "zip",
+    "awt",
+    "fontmanager",
+];
+
+/// Folders inside `lib` that Java 8 sorts its files into
+const ARCH_DIRS: [&str; 5] = ["amd64", "i386", "aarch64", "arm", "aarch32"];
 
 fn write_file_list(root: &Path) -> std::io::Result<()> {
     let mut list = String::new();
@@ -142,11 +154,13 @@ fn write_file_list(root: &Path) -> std::io::Result<()> {
                 continue;
             }
             let relative = path.strip_prefix(root).unwrap_or(&path);
-            let needed = relative
-                .components()
-                .any(|part| ["bin", "lib", "conf"].iter().any(|dir| part.as_os_str() == *dir))
-                && !relative.ends_with("src.zip");
-            if kind.is_file() && needed {
+            let needed = relative.components().any(|part| {
+                ["bin", "lib", "conf"]
+                    .iter()
+                    .any(|dir| part.as_os_str() == *dir)
+            }) && !relative.ends_with("src.zip");
+            // An empty file can't be told apart from a damaged one later
+            if kind.is_file() && needed && entry.metadata()?.len() > 0 {
                 list.push_str(&relative.to_string_lossy());
                 list.push('\n');
             }
@@ -155,28 +169,56 @@ fn write_file_list(root: &Path) -> std::io::Result<()> {
     std::fs::write(root.join(FILE_LIST), list)
 }
 
+/// Damaged installs can hold a file's name with nothing in it
+fn gone(file: &Path) -> bool {
+    match std::fs::metadata(file) {
+        Ok(found) => found.is_file() && found.len() == 0,
+        Err(err) => err.kind() == std::io::ErrorKind::NotFound,
+    }
+}
+
 /// A file the managed install behind `executable` came with and no longer has.
 /// Installs without a file list are only checked for what every Java has
 pub(crate) fn missing_installed_file(executable: &Path) -> Option<MissingJavaFile> {
     let root = managed_install_root(executable).ok()??;
-    let gone = |file: &Path| matches!(file.try_exists(), Ok(false));
-
-    if let Ok(list) = std::fs::read_to_string(root.join(FILE_LIST)) {
-        let file = list.lines().find(|file| gone(&root.join(file)))?;
-        return Some(MissingJavaFile::File(
-            Path::new(root.file_name()?).join(file),
-        ));
+    if let Ok(list) = std::fs::read_to_string(root.join(FILE_LIST))
+        && let Some(file) = list.lines().find(|file| gone(&root.join(file)))
+    {
+        let file = Path::new(root.file_name()?).join(file);
+        return Some(MissingJavaFile::File(file));
     }
 
     let home = java_home(executable)?;
-    let modules = home.join("lib").join("modules");
-    if gone(&modules) && gone(&home.join("lib").join("rt.jar")) {
-        let file = modules.strip_prefix(root.parent()?).ok()?;
+    let lib = home.join("lib");
+    let mut files = vec![lib.join("tzdb.dat")];
+    let mut libraries = CORE_LIBRARIES.to_vec();
+    // Only Java 9 and later have this folder
+    let conf = home.join("conf");
+    if conf.is_dir() {
+        files.push(conf.join("security").join("java.security"));
+        files.push(lib.join("modules"));
+        files.push(lib.join("jvm.cfg"));
+        libraries.extend(["jli", "jimage"]);
+        // Java 8 can come without it, and Linux builds can use the system's
+        if !cfg!(target_os = "linux") {
+            libraries.push("freetype");
+        }
+    } else {
+        files.push(lib.join("rt.jar"));
+        let mut arch_dirs = ARCH_DIRS.iter().map(|arch| lib.join(arch));
+        files.extend(
+            arch_dirs
+                .find(|dir| dir.is_dir())
+                .map(|dir| dir.join("jvm.cfg")),
+        );
+    }
+    if let Some(file) = files.iter().find(|file| gone(file)) {
+        let file = file.strip_prefix(root.parent()?).ok()?;
         return Some(MissingJavaFile::File(file.to_path_buf()));
     }
-    CORE_LIBRARIES
-        .iter()
-        .map(|name| MissingJavaFile::Library((*name).to_string()))
+    libraries
+        .into_iter()
+        .map(|name| MissingJavaFile::Library(name.to_string()))
         .find(|library| library.candidates(executable).iter().all(|file| gone(file)))
 }
 
@@ -246,7 +288,14 @@ impl MissingJavaFile {
                 let file = library_file_name(name);
                 bundled_library_dirs(executable)
                     .iter()
-                    .map(|dir| dir.join(&file))
+                    .flat_map(|dir| {
+                        // The JVM itself sits one folder deeper
+                        [
+                            dir.join(&file),
+                            dir.join("server").join(&file),
+                            dir.join("client").join(&file),
+                        ]
+                    })
                     .collect()
             }
             Self::File(path) => paths::java_dir()
@@ -268,9 +317,7 @@ pub(crate) fn damaged_install_root(
         .iter()
         .filter_map(|file| resolve_under(file, &root))
         .collect();
-    let all_missing = files
-        .iter()
-        .all(|file| matches!(file.try_exists(), Ok(false)));
+    let all_missing = files.iter().all(|file| gone(file));
     (!files.is_empty() && all_missing).then_some(root)
 }
 
@@ -293,14 +340,12 @@ fn bundled_library_dirs(executable: &Path) -> Vec<PathBuf> {
         return vec![home.join("bin")];
     }
     let lib = home.join("lib");
+    // Java 13 and older keep the launcher library in its own folder
     if cfg!(target_os = "macos") {
-        return vec![lib];
+        return vec![lib.join("jli"), lib];
     }
-    let mut dirs: Vec<PathBuf> = ["amd64", "i386", "aarch64", "arm", "aarch32"]
-        .iter()
-        .map(|arch| lib.join(arch))
-        .collect();
-    dirs.push(lib);
+    let mut dirs: Vec<PathBuf> = ARCH_DIRS.iter().map(|arch| lib.join(arch)).collect();
+    dirs.extend([lib.join("jli"), lib]);
     dirs
 }
 
@@ -737,6 +782,13 @@ mod tests {
         std::fs::write(&tzdb, b"").unwrap();
         assert_eq!(
             damaged_install_root(&executable, &missing),
+            Some(root.clone()),
+            "the file is there but empty"
+        );
+
+        std::fs::write(&tzdb, b"x").unwrap();
+        assert_eq!(
+            damaged_install_root(&executable, &missing),
             None,
             "the file is there"
         );
@@ -808,7 +860,7 @@ mod tests {
 
     fn library(bin: &Path, name: &str) -> PathBuf {
         let file = bin.join(library_file_name(name));
-        std::fs::write(&file, b"").unwrap();
+        std::fs::write(&file, b"x").unwrap();
         file
     }
 
@@ -963,9 +1015,20 @@ mod tests {
         let root = java_dir.join(format!("{name}-listed"));
         let executable = root.join(executable.strip_prefix(&staging).unwrap());
         let home = Path::new("zulu21.0.12");
-        for (dir, file) in [("lib", "jvm.cfg"), ("lib", "src.zip"), ("legal", "LICENSE")] {
+        for (dir, file) in [
+            ("lib", "jvm.cfg"),
+            ("lib", "tzdb.dat"),
+            ("lib", "rt.jar"),
+            ("lib", "src.zip"),
+            ("legal", "LICENSE"),
+        ] {
             std::fs::create_dir_all(staging.join(home).join(dir)).unwrap();
-            std::fs::write(staging.join(home).join(dir).join(file), b"").unwrap();
+            std::fs::write(staging.join(home).join(dir).join(file), b"x").unwrap();
+        }
+        std::fs::write(staging.join(home).join("lib").join("empty"), b"").unwrap();
+        let dir = library_dir(&staging.join(home).join("bin").join("java"));
+        for name in CORE_LIBRARIES {
+            library(&dir, name);
         }
         swap_in(&staging, &root).await.unwrap();
 
@@ -987,19 +1050,56 @@ mod tests {
         let home_lib = java_home(&executable).unwrap().join("lib");
         std::fs::create_dir_all(&home_lib).unwrap();
         let missing = missing_installed_file(&executable).unwrap();
-        assert_eq!(missing.name(), "modules");
+        assert_eq!(missing.name(), "tzdb.dat");
         assert!(damaged_install_root(&executable, &missing).is_some());
 
-        std::fs::write(home_lib.join("modules"), b"").unwrap();
+        std::fs::write(home_lib.join("tzdb.dat"), b"x").unwrap();
+        std::fs::write(home_lib.join("rt.jar"), b"x").unwrap();
         let dir = library_dir(&executable);
         for name in CORE_LIBRARIES {
             library(&dir, name);
         }
         assert_eq!(missing_installed_file(&executable), None);
-        std::fs::remove_file(library(&dir, "nio")).unwrap();
+
+        let jvm = library(&dir, "jvm");
+        std::fs::create_dir_all(dir.join("server")).unwrap();
+        let moved = dir.join("server").join(jvm.file_name().unwrap());
+        std::fs::rename(&jvm, &moved).unwrap();
+        assert_eq!(missing_installed_file(&executable), None);
+        std::fs::remove_file(&moved).unwrap();
+        assert_eq!(
+            missing_installed_file(&executable),
+            Some(missing_library("jvm"))
+        );
+        library(&dir, "jvm");
+
+        std::fs::write(library(&dir, "nio"), b"").unwrap();
         assert_eq!(
             missing_installed_file(&executable),
             Some(missing_library("nio"))
+        );
+        library(&dir, "nio");
+
+        let security = home_lib.parent().unwrap().join("conf").join("security");
+        std::fs::create_dir_all(&security).unwrap();
+        let missing = missing_installed_file(&executable).unwrap();
+        assert_eq!(missing.name(), "java.security");
+        std::fs::write(security.join("java.security"), b"x").unwrap();
+        let missing = missing_installed_file(&executable).unwrap();
+        assert_eq!(missing.name(), "modules");
+        std::fs::write(home_lib.join("modules"), b"x").unwrap();
+        let missing = missing_installed_file(&executable).unwrap();
+        assert_eq!(missing.name(), "jvm.cfg");
+        std::fs::write(home_lib.join("jvm.cfg"), b"x").unwrap();
+        library(&dir, "jli");
+        assert_eq!(
+            missing_installed_file(&executable),
+            Some(missing_library("jimage"))
+        );
+        library(&dir, "jimage");
+        assert_eq!(
+            missing_installed_file(&executable),
+            (!cfg!(target_os = "linux")).then(|| missing_library("freetype"))
         );
 
         let elsewhere = java_dir.parent().unwrap().join("user-bare-jdk");

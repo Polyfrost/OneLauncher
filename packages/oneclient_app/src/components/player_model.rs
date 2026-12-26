@@ -442,7 +442,7 @@ impl Player {
                 .as_deref()
                 .and_then(|json| serde_json::from_slice::<serde_json::Value>(json).ok());
             // Flying and walking pets roam beside the player in game; only shoulder pets attach.
-            let roams = body == BodySlot::Pet
+            let roams = (body == BodySlot::Pet || pet.is_some())
                 && !pet
                     .as_ref()
                     .and_then(|pet| pet["archetype"].as_str())
@@ -1159,7 +1159,7 @@ mod tests {
             "description":{"identifier":"geometry.ufo","texture_width":16,"texture_height":16},
             "bones":[{"name":"ufo","pivot":[0,0,0],"cubes":[{"origin":[-4,0,-4],"size":[8,4,8],"uv":[0,0]}]}]}]}"#;
         let flying = || vec![file("pet.json", r#"{"archetype":"flying"}"#)];
-        let load = |solo, mut files: Vec<_>| {
+        let load = |slot, solo, mut files: Vec<_>| {
             files.push(file("ufo.geo.json", geometry));
             let pet = CosmeticBundle::read(files, None, false).unwrap();
             let mut player = Player::default();
@@ -1168,7 +1168,7 @@ mod tests {
                 slim: false,
                 cape: None,
                 cape_glow: None,
-                cosmetics: vec![(api::BodySlot::Pet, pet)],
+                cosmetics: vec![(slot, pet)],
                 emote: None,
                 solo,
             });
@@ -1176,12 +1176,16 @@ mod tests {
             let slots: Vec<u32> = mesh.runs.iter().map(|run| run.texture).collect();
             (slots, player.solo)
         };
-        for files in [flying, Vec::new] {
-            let (slots, framed) = load(false, files());
+        for (slot, files) in [
+            (api::BodySlot::Pet, flying as fn() -> Vec<_>),
+            (api::BodySlot::Pet, Vec::new),
+            (api::BodySlot::Shoulder, flying),
+        ] {
+            let (slots, framed) = load(slot, false, files());
             assert!(slots.iter().all(|slot| *slot == PLAYER as u32));
             assert_eq!(framed, None);
 
-            let (slots, framed) = load(true, files());
+            let (slots, framed) = load(slot, true, files());
             assert!(!slots.is_empty() && slots.iter().all(|slot| *slot != PLAYER as u32));
             let (_, radius) = framed.unwrap();
             assert!((radius - 6.).abs() < 0.01, "{radius}");

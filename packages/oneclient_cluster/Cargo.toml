@@ -34,3 +34,7 @@ sqlx.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
 trash.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+async_zip.workspace = true

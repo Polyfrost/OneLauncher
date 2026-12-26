@@ -21,8 +21,8 @@ use crate::{LauncherError, LauncherResult};
 use oneclient_common::domain::{GameLoader, ProviderId};
 
 pub use archive::{
-    InstanceArchive, discard_instance_archive, is_instance_archive, open_instance_archive,
-    sweep_instance_archives,
+    InstanceArchive, discard_instance_archive, import_world_zip, is_instance_archive,
+    open_instance_archive, sweep_instance_archives,
 };
 pub use import::{ExternalImportReport, ImportChoices, alternative_version_id, import_instance};
 pub use screen::{

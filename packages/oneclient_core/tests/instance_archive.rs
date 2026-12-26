@@ -469,3 +469,34 @@ async fn a_zip_with_several_instances_yields_all_of_them_and_moves_their_files()
 
     discard_instance_archive(&opened.workdir).await;
 }
+
+#[tokio::test]
+async fn the_startup_sweep_removes_only_stale_import_folders_of_its_own() {
+    let _state = oneclient_core::dev::ephemeral_state().await.unwrap();
+    let staging = oneclient_common::paths::import_staging_dir().unwrap();
+    let old = std::time::SystemTime::now() - std::time::Duration::from_secs(2 * 60 * 60);
+    let make = |name: &str, stale: bool| {
+        let dir = staging.join(format!("{name}-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("region")).unwrap();
+        if stale {
+            std::fs::File::open(&dir)
+                .unwrap()
+                .set_modified(old)
+                .unwrap();
+        }
+        dir
+    };
+    let stale_instance = make("oneclient-instance-stale", true);
+    let stale_world = make("oneclient-world-stale", true);
+    let fresh_world = make("oneclient-world-fresh", false);
+    let stale_other = make("someone-elses-folder", true);
+
+    oneclient_core::sweep_instance_archives().await;
+
+    assert!(!stale_instance.exists());
+    assert!(!stale_world.exists());
+    assert!(fresh_world.is_dir());
+    assert!(stale_other.is_dir());
+    std::fs::remove_dir_all(&fresh_world).unwrap();
+    std::fs::remove_dir_all(&stale_other).unwrap();
+}

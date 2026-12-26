@@ -244,12 +244,34 @@ fn main() {
         .clone()
         .filter(|dir| oneclient_core::relocate::incomplete(dir));
 
-    // a folder on a drive that is gone fails init on every start, so run from the
-    // default folder until it is back. the setting stays, so the drive is used again then
-    let unavailable_dir = settings
-        .data_dir
-        .clone()
-        .filter(|dir| !dir.exists() && !dir.parent().is_some_and(std::path::Path::exists));
+    // a folder on a drive that is gone fails init on every start, so ask whether to wait
+    // for it or run from the default folder. the setting stays, so the drive is used again later
+    let mut unavailable_dir = settings.data_dir.clone().filter(|dir| unreachable(dir));
+    while let Some(dir) = unavailable_dir.clone() {
+        let (retry, default, quit) = ("Try again", "Use the default folder", "Quit");
+        let answer = rfd::MessageDialog::new()
+            .set_title(constants::WINDOW_TITLE)
+            .set_description(format!(
+                "Your data folder at {} can't be reached. If it is on a drive that isn't connected, connect it and try again.\n\nThe default folder works for now, and the launcher goes back to yours once it can reach it again.",
+                dir.display()
+            ))
+            .set_level(rfd::MessageLevel::Warning)
+            .set_buttons(rfd::MessageButtons::YesNoCancelCustom(
+                retry.into(),
+                default.into(),
+                quit.into(),
+            ))
+            .show();
+        match answer {
+            rfd::MessageDialogResult::Custom(label) if label == retry => {
+                if !unreachable(&dir) {
+                    unavailable_dir = None;
+                }
+            }
+            rfd::MessageDialogResult::Custom(label) if label == default => break,
+            _ => return,
+        }
+    }
 
     if let Some(dir) = settings.data_dir.clone()
         && abandoned_move.is_none()
@@ -371,6 +393,11 @@ fn main() {
     }
 
     launch(launch_config);
+}
+
+/// Neither the folder nor the one holding it is there, which is what a missing drive looks like
+fn unreachable(dir: &std::path::Path) -> bool {
+    !dir.exists() && !dir.parent().is_some_and(std::path::Path::exists)
 }
 
 fn main_window_config(app: OneClientApp, start_maximized: bool) -> WindowConfig {

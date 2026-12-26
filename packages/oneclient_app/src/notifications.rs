@@ -19,6 +19,7 @@ use crate::i18n::{t, tf};
 use crate::transfer::{TransferMeter, TransferStats};
 
 pub const MESSAGE_TOAST_TTL: Duration = Duration::from_secs(5);
+const MAX_UNDOS_PER_CLUSTER: usize = 5;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct NotificationAction {
@@ -1031,6 +1032,23 @@ impl NotificationState {
                         .first()
                         .is_some_and(|p| matches!(p.content_type, ResourcePack | Shader)))
         });
+    }
+
+    /// Keeps only the newest Undo offers of an instance
+    pub fn trim_cluster_undos(&mut self, inbox: &mut Vec<InboxEntry>, cluster_id: i64) {
+        let mut ids: Vec<u64> = inbox
+            .iter()
+            .filter(|entry| {
+                entry.actions.iter().any(
+                    |action| matches!(&action.kind, NotificationActionKind::UndoInstall(undo, _) if undo.cluster_id == cluster_id),
+                )
+            })
+            .map(|entry| entry.id)
+            .collect();
+        ids.sort_unstable_by(|a, b| b.cmp(a));
+        for id in ids.into_iter().skip(MAX_UNDOS_PER_CLUSTER) {
+            self.forget_entry(inbox, id);
+        }
     }
 
     pub(crate) fn consume_shared_undos(

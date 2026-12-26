@@ -335,6 +335,7 @@ impl ClusterAction {
             Self::RemoveArtifact { cluster_id, .. }
             | Self::RemoveBundlePackageFromDisk { cluster_id, .. }
             | Self::DeleteBundledArtifact { cluster_id, .. }
+            | Self::DeleteInstance { cluster_id }
             | Self::SetBundlePackageRemoved {
                 cluster_id,
                 removed: true,

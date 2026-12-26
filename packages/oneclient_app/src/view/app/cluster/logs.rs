@@ -469,10 +469,9 @@ fn top_bar(
     );
     let folder = folder.map(|folder| {
         log_button(
-            Button::new().secondary().on_press(move |_| {
-                std::fs::create_dir_all(&folder).ok();
-                crate::platform::open_path(&folder.to_string_lossy());
-            }),
+            Button::new()
+                .secondary()
+                .on_press(move |_| super::folder_list::open_folder(Some(&folder))),
             IconType::Folder,
             category.read().folder().1,
             compact,

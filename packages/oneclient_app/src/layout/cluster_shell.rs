@@ -331,7 +331,12 @@ impl Component for ClusterTabPane {
                     | ClusterViewShellTab::Screenshots
                     | ClusterViewShellTab::Litematica,
                 ) => crate::view::app::cluster::missing_group_panel(cluster_id, group),
-                _ => Outlet::<Route>::new().into_element(),
+                _ => rect()
+                    .key(cluster_id)
+                    .width(Size::fill())
+                    .height(Size::fill())
+                    .child(Outlet::<Route>::new())
+                    .into_element(),
             },
         )
     }

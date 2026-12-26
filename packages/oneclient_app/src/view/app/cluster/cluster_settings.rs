@@ -85,6 +85,16 @@ thread_local! {
     static LAST_CATEGORY: Cell<Option<(i64, SettingsCategory)>> = const { Cell::new(None) };
 }
 
+#[derive(Clone, Copy)]
+struct OpenGameSettings(State<Option<i64>>);
+
+/// The instance whose settings should open on the Game tab, set by the crash window
+pub fn open_game_settings() -> State<Option<i64>> {
+    GlobalContexts::get()
+        .get_context_or_insert(|| OpenGameSettings(State::create_global(None)))
+        .0
+}
+
 #[derive(PartialEq)]
 pub struct ClusterSettings {
     pub cluster_id: i64,
@@ -93,11 +103,18 @@ pub struct ClusterSettings {
 impl Component for ClusterSettings {
     fn render(&self) -> impl IntoElement {
         let cluster_id = self.cluster_id;
-        let category = use_state(|| {
+        let mut category = use_state(|| {
             LAST_CATEGORY
                 .get()
                 .filter(|(id, _)| *id == cluster_id)
                 .map_or(SettingsCategory::Instance, |(_, category)| category)
+        });
+        let game_requested = *open_game_settings().read() == Some(cluster_id);
+        use_side_effect_with_deps(&game_requested, move |&game_requested| {
+            if game_requested {
+                open_game_settings().set(None);
+                category.set(SettingsCategory::Game);
+            }
         });
         let active = category();
         LAST_CATEGORY.set(Some((cluster_id, active)));

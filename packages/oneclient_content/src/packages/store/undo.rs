@@ -46,6 +46,45 @@ async fn jar_cache_key(path: &Path, hash: &str) -> Option<JarDepsCacheKey> {
     })
 }
 
+type FileHashKey = (PathBuf, u64, u128);
+
+fn file_hash_cache() -> &'static Mutex<HashMap<FileHashKey, String>> {
+    static CACHE: OnceLock<Mutex<HashMap<FileHashKey, String>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+async fn file_hash_key(path: &Path) -> Option<FileHashKey> {
+    let meta = polyio::stat(path).await.ok()?;
+    let mtime_nanos = meta
+        .modified()
+        .ok()?
+        .duration_since(UNIX_EPOCH)
+        .ok()?
+        .as_nanos();
+    Some((path.to_path_buf(), meta.len(), mtime_nanos))
+}
+
+async fn cached_file_hash(path: &Path) -> ContentResult<String> {
+    let key = file_hash_key(path).await;
+    if let Some(key) = &key
+        && let Ok(cache) = file_hash_cache().lock()
+        && let Some(hash) = cache.get(key)
+    {
+        return Ok(hash.clone());
+    }
+    let hash = polyio::normalize_hash(&polyio::sha1_file(path).await?);
+    if let Some(key) = key
+        && file_hash_key(path).await.as_ref() == Some(&key)
+        && let Ok(mut cache) = file_hash_cache().lock()
+    {
+        if cache.len() >= MAX_JAR_DEPS_CACHE_ENTRIES {
+            cache.clear();
+        }
+        cache.insert(key, hash.clone());
+    }
+    Ok(hash)
+}
+
 /// Read each jar once while Undo holds the mutation guard. The set of
 /// removable mods can shrink as local and provider requirements are combined.
 pub struct LocalModRequirements {
@@ -210,7 +249,7 @@ async fn scan_local_jars(
                 continue;
             }
 
-            let hash = polyio::normalize_hash(&polyio::sha1_file(&path).await?);
+            let hash = cached_file_hash(&path).await?;
             if checked.contains(&hash) {
                 continue;
             }
@@ -267,7 +306,7 @@ async fn deployed_package_hashes(
                 _ => false,
             };
             if recognized {
-                let hash = polyio::normalize_hash(&polyio::sha1_file(&path).await?);
+                let hash = cached_file_hash(&path).await?;
                 files.insert(path, hash);
             }
         }

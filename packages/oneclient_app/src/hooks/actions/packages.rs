@@ -420,6 +420,8 @@ impl Actions {
         self.with_engine(|app| {
             app.notifications
                 .finish_grouped_as_actions(&mut app.inbox, session_id, Some(spec));
+            app.notifications
+                .trim_cluster_undos(&mut app.inbox, cluster_id);
         });
 
         if let Some(hash) = install.global_pack_hash.as_deref() {

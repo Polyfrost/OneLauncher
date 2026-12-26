@@ -1492,6 +1492,34 @@ async fn an_emptied_folder_that_gets_its_own_mods_back_ends_with_all_of_them_on(
 }
 
 #[tokio::test]
+async fn a_hard_linked_jar_overwritten_in_place_with_the_same_size_is_a_new_mod() {
+    let _shared_dir = SHARED_DIR.lock().await;
+    let state = oneclient_core::dev::ephemeral_state().await.unwrap();
+    let (cluster, mods) = swap_cluster(&state, "Hard Link").await;
+    let placed = mods.join("linked.jar");
+    std::fs::write(&placed, jar("old")).unwrap();
+    assert!(sync_cluster_mods(&state, cluster.id).await);
+
+    let old = linked(&state, cluster.id, "linked.jar").await.hash;
+    std::fs::remove_file(&placed).unwrap();
+    std::fs::hard_link(cached_jar(&state, &old).await, &placed).unwrap();
+    assert!(!sync_cluster_mods(&state, cluster.id).await);
+
+    std::fs::write(&placed, jar("new")).unwrap();
+    assert!(sync_cluster_mods(&state, cluster.id).await);
+    let links = PackageStore::list_linked_artifacts(cluster.id, &state.services.content())
+        .await
+        .unwrap();
+    let on: Vec<_> = links
+        .iter()
+        .filter(|link| link.enabled && link.cluster_file_name == "linked.jar")
+        .collect();
+    assert_eq!(on.len(), 1);
+    assert_ne!(on[0].hash, old);
+    assert_eq!(std::fs::read(&placed).unwrap(), jar("new"));
+}
+
+#[tokio::test]
 async fn a_mod_put_back_as_disabled_after_the_folder_was_seen_empty_stays_off() {
     let _shared_dir = SHARED_DIR.lock().await;
     let state = oneclient_core::dev::ephemeral_state().await.unwrap();

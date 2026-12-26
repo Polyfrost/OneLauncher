@@ -2059,7 +2059,8 @@ async fn cache_link_hash(
     name: &str,
     linked: &[oneclient_content::packages::LinkedArtifactInfo],
 ) -> Option<String> {
-    let target = polyio::read_link(path).await.ok();
+    // A hard link (Windows) keeps its file id when it is overwritten in place, so it is hashed instead
+    let target = polyio::read_link(path).await.ok()?;
 
     for link in linked.iter().filter(|link| link.cluster_file_name == name) {
         let Some(artifact) = artifact_dao::get_artifact_by_hash(&services.db, &link.hash)
@@ -2069,19 +2070,8 @@ async fn cache_link_hash(
         else {
             continue;
         };
-        let Ok(cached) = artifact_absolute_path(&artifact.path) else {
-            continue;
-        };
-        // Windows links the cache with hard links, which have no target to read
-        let placed_by_us = match &target {
-            Some(target) => cached == *target,
-            None => matches!(
-                (polyio::file_id(path).await, polyio::file_id(&cached).await),
-                (Ok(placed), Ok(cached)) if placed == cached
-            ),
-        };
-        if placed_by_us {
-            return cache_intact(&cached, &link.hash, artifact.size_bytes, false)
+        if artifact_absolute_path(&artifact.path).is_ok_and(|cached| cached == target) {
+            return cache_intact(&target, &link.hash, artifact.size_bytes, false)
                 .await
                 .then(|| link.hash.clone());
         }

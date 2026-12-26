@@ -147,6 +147,10 @@ impl WorkspaceFrame {
         }
     }
 
+    fn fills_window(self) -> bool {
+        self.fullscreen_amount >= 1.
+    }
+
     fn position(self) -> Position {
         Position::new_global().left(self.left).top(self.top)
     }
@@ -155,9 +159,16 @@ impl WorkspaceFrame {
         let popup_amount = 1. - self.fullscreen_amount;
         let radius = FRAME_RADIUS * popup_amount;
         let theme = colors::active_theme();
+        // A resize reaches the layout a frame before the window's size, so a full page follows
+        // the window itself
+        let (width, height) = if self.fills_window() {
+            (Size::window_percent(100.), Size::window_percent(100.))
+        } else {
+            (Size::px(self.width), Size::px(self.height))
+        };
         let surface = rect()
-            .width(Size::px(self.width))
-            .height(Size::px(self.height))
+            .width(width)
+            .height(height)
             .corner_radius(rounded(radius))
             .overflow(Overflow::Clip);
         let surface = if theme.liquid_glass {
@@ -491,10 +502,19 @@ impl Component for WorkspaceSurface {
             entered.set_if_modified(true);
         }
         let progress = (*entered.peek()).then_some(1. - amount);
-        let body = rect()
-            .position(Position::new_absolute().top(frame.top - backing.top))
-            .width(Size::px(frame.width))
-            .height(Size::px(frame.height))
+        let body = if frame.fills_window() {
+            rect()
+                .position(Position::new_absolute().top(0.))
+                .margin(Gaps::new(NAVBAR_HEIGHT_PX, 0., 0., 0.))
+                .width(Size::fill())
+                .height(Size::fill())
+        } else {
+            rect()
+                .position(Position::new_absolute().top(frame.top - backing.top))
+                .width(Size::px(frame.width))
+                .height(Size::px(frame.height))
+        };
+        let body = body
             .vertical()
             .content(Content::Flex)
             .overflow(Overflow::Clip)

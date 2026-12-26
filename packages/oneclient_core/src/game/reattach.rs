@@ -80,7 +80,14 @@ pub async fn recover_sessions(state: &Arc<LauncherState>) -> Option<JoinHandle<(
             }
         }
         for (java_path, missing) in repairs {
-            repair_damaged_java(&state, state.games.try_launch_slot(), &java_path, &missing).await;
+            repair_damaged_java(
+                &state,
+                state.games.try_launch_slot(),
+                None,
+                &java_path,
+                &missing,
+            )
+            .await;
         }
     }))
 }
@@ -272,7 +279,14 @@ async fn readopt(
         .await;
 
         if let Some((java_path, missing)) = repair {
-            repair_damaged_java(&state, state.games.try_launch_slot(), &java_path, &missing).await;
+            repair_damaged_java(
+                &state,
+                state.games.try_launch_slot(),
+                None,
+                &java_path,
+                &missing,
+            )
+            .await;
         }
     });
 }

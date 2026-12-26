@@ -287,7 +287,7 @@ async fn run_verify(
         report.missing += 1;
         let slot = state.games.try_launch_slot();
         state.java.allow_repair(&java.absolute_path);
-        if repair_damaged_java(state, slot, &java.absolute_path, &missing).await {
+        if repair_damaged_java(state, slot, Some(cluster_id), &java.absolute_path, &missing).await {
             report.repaired += 1;
         } else {
             report

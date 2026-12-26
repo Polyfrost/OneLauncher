@@ -859,7 +859,7 @@ async fn start(
 
         if let Some(missing) = missing_file {
             let slot = repair_slot.or_else(|| state.games.try_launch_slot());
-            repair_damaged_java(&state, slot, &java_path, &missing).await;
+            repair_damaged_java(&state, slot, None, &java_path, &missing).await;
         }
     });
 
@@ -870,15 +870,12 @@ async fn start(
 pub(crate) async fn repair_damaged_java(
     state: &Arc<LauncherState>,
     launch_slot: Option<MutexGuard<'_, ()>>,
+    verifying: Option<i64>,
     java_path: &str,
     missing: &MissingJavaFile,
 ) -> bool {
     if launch_slot.is_none()
-        || state
-            .games
-            .active_ids()
-            .into_iter()
-            .any(|id| state.games.stage(id) != Some(LaunchStage::Waiting))
+        || state.games.blocks_java_repair(verifying)
         || crate::relocate::in_progress()
     {
         tracing::info!(path = %java_path, file = %missing.name(), "a game is running or launching, or the data folder is moving; leaving the damaged Java for the next crash");

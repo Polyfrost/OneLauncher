@@ -399,6 +399,21 @@ impl GameProcessManager {
             .collect()
     }
 
+    /// Whether a game or launch could be using Java while the caller holds the
+    /// launch slot. A queued launch has not picked one yet, and a launch that
+    /// is being repaired shows as downloading while its cluster is verified
+    pub fn blocks_java_repair(&self, verifying: Option<i64>) -> bool {
+        self.inner
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .any(|(id, p)| match p.stage {
+                LaunchStage::Waiting => false,
+                LaunchStage::Downloading => verifying != Some(*id),
+                _ => true,
+            })
+    }
+
     pub fn running_ids(&self) -> Vec<i64> {
         self.inner
             .lock()
@@ -424,6 +439,23 @@ mod tests {
 
         games.remove(1);
         assert_eq!(games.claim_dir(2, shared, true), Ok(()));
+    }
+
+    #[test]
+    fn only_a_queued_or_verified_launch_lets_java_be_repaired() {
+        let games = GameProcessManager::new();
+        assert!(!games.blocks_java_repair(None));
+
+        games.set_stage(1, LaunchStage::Waiting);
+        assert!(!games.blocks_java_repair(None));
+
+        games.set_stage(1, LaunchStage::Downloading);
+        assert!(!games.blocks_java_repair(Some(1)));
+        assert!(games.blocks_java_repair(Some(2)));
+        assert!(games.blocks_java_repair(None));
+
+        games.set_stage(1, LaunchStage::Running);
+        assert!(games.blocks_java_repair(Some(1)));
     }
 
     #[test]

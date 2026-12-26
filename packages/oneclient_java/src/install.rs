@@ -1009,7 +1009,7 @@ mod tests {
 
         let lib = install.join("zulu21.0.13").join("lib");
         std::fs::create_dir_all(&lib).unwrap();
-        std::fs::write(lib.join("tzdb.dat"), b"").unwrap();
+        std::fs::write(lib.join("tzdb.dat"), b"x").unwrap();
         assert_eq!(damaged_install_root(&fresh, &moved), None);
         assert!(damaged_install_root(&damaged, &missing).is_some());
 
@@ -1017,7 +1017,7 @@ mod tests {
         std::fs::create_dir_all(&nested).unwrap();
         let moved = missing.moved_to(&damaged, &fresh);
         assert!(damaged_install_root(&fresh, &moved).is_some());
-        std::fs::write(nested.join("tzdb.dat"), b"").unwrap();
+        std::fs::write(nested.join("tzdb.dat"), b"x").unwrap();
         assert_eq!(
             damaged_install_root(&fresh, &moved),
             None,

@@ -136,6 +136,11 @@ pub fn run_startup_tasks(state: &Arc<LauncherState>) {
         crate::game::crashdata::load(&crash_data.services.requester).await;
     });
 
+    let images = Arc::clone(state);
+    tokio::spawn(async move {
+        crate::images::prune_unused(&images).await;
+    });
+
     let background = Arc::clone(state);
     tokio::spawn(async move {
         sweep_java_scratch_files().await;

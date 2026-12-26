@@ -27,6 +27,7 @@ struct InProgress;
 impl InProgress {
     fn begin() -> Self {
         IN_PROGRESS.store(true, Ordering::SeqCst);
+        crate::images::wait_for_deletion();
         Self
     }
 }

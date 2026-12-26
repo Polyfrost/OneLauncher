@@ -7,6 +7,7 @@ pub use onboarding_navbar::OnboardingNavbar;
 use freya::prelude::*;
 
 use crate::components::{Button, Icon, IconType};
+use crate::hooks::use_settings_snapshot;
 use crate::i18n::t;
 
 pub(crate) fn navbar_button(foreground: Option<Color>) -> Button {
@@ -41,6 +42,12 @@ pub fn window_controls_with(foreground: Option<Color>, on_close: fn()) -> impl I
     };
 
     let close = move |_| on_close();
+
+    // subscribes for redraws, the chat window's own store never loads settings so the value comes from core
+    use_settings_snapshot();
+    if crate::launcher::state().is_ok_and(|state| state.settings.read().hide_title_bar_buttons) {
+        return rect();
+    }
 
     rect()
         .horizontal()

@@ -2441,6 +2441,8 @@
   "oneclient.settings.launcher.section.folders": "FOLDERS AND FILES",
   "oneclient.settings.launcher.section.general": "GENERAL",
   "oneclient.settings.launcher.section.system": "SYSTEM",
+  "oneclient.settings.launcher.hide_title_bar_buttons.description": "Hide the minimize, maximize and close buttons. Useful with tiling window managers.",
+  "oneclient.settings.launcher.hide_title_bar_buttons.title": "Hide Title Bar Buttons",
   "oneclient.settings.launcher.start_maximized.description": "Open the launcher window maximized. Applies on restart.",
   "oneclient.settings.launcher.start_maximized.title": "Start Maximized",
   "oneclient.settings.launcher.terms.accepted": "Accepted. Review them again at any time.",

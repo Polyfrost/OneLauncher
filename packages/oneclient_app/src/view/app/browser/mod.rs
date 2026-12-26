@@ -797,6 +797,7 @@ mod tests {
 
     fn managed(project_id: &str, version_id: &str) -> BundleFile {
         BundleFile {
+            url: None,
             enabled: true,
             hidden: false,
             path: format!("mods/{project_id}.jar"),
@@ -834,6 +835,7 @@ mod tests {
 
     fn optional(project_id: &str, version_id: &str) -> BundleFile {
         BundleFile {
+            url: None,
             enabled: false,
             ..managed(project_id, version_id)
         }

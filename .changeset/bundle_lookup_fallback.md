@@ -2,4 +2,4 @@
 default: patch
 ---
 
-# Fixed bundle installs stalling when Modrinth is slow or rejects a version lookup
+# Fixed bundle mods missing after an install when Modrinth's API is slow or down

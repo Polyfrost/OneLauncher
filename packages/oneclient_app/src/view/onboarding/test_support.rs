@@ -8,6 +8,7 @@ use std::path::PathBuf;
 
 pub fn file(package_id: &str, enabled: bool, hidden: bool) -> BundleFile {
     BundleFile {
+        url: None,
         enabled,
         hidden,
         path: format!("mods/{package_id}.jar"),

@@ -642,6 +642,7 @@ async fn library_cluster(
     let files = jars
         .iter()
         .map(|(project, hidden, _)| BundleFile {
+            url: None,
             enabled: true,
             hidden: *hidden,
             path: format!("mods/{project}.jar"),

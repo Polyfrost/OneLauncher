@@ -10,8 +10,10 @@ use tokio::sync::Semaphore;
 
 use crate::config::NetConfig;
 use crate::error::{RequestError, body_snippet};
-use crate::request::{HttpRequest, RequestOptions};
+use crate::request::HttpRequest;
 use crate::response::{ResponseExt, ResponseOptions};
+
+const MAX_THROTTLE_RETRIES: u32 = 6;
 
 const MAX_BODY_ATTEMPTS: u32 = 3;
 
@@ -87,7 +89,6 @@ pub struct RequestClient {
     /// handles
     /// `ArcSwap` rather than a lock which would serialise requests
     config: Arc<ArcSwap<NetConfig>>,
-    json_options: RequestOptions,
 }
 
 impl RequestClient {
@@ -128,15 +129,7 @@ impl RequestClient {
             http1,
             semaphore: Arc::new(Semaphore::new(MAX_INFLIGHT_REQUESTS)),
             config: Arc::new(ArcSwap::from_pointee(config)),
-            json_options: RequestOptions::default(),
         })
-    }
-
-    /// Options for every [`Self::send_json`] made through this handle
-    #[must_use]
-    pub fn with_json_options(mut self, options: RequestOptions) -> Self {
-        self.json_options = options;
-        self
     }
 }
 
@@ -189,10 +182,7 @@ impl RequestClient {
                     let status = response.status();
                     let retryable = status.as_u16() == 429 || status.is_server_error();
 
-                    if retryable
-                        && cloneable
-                        && throttle_retries < request.options.max_throttle_retries
-                    {
+                    if retryable && cloneable && throttle_retries < MAX_THROTTLE_RETRIES {
                         throttle_retries += 1;
                         let delay = retry_after(&response)
                             .unwrap_or_else(|| backoff_delay(throttle_retries));
@@ -281,17 +271,7 @@ impl RequestClient {
         &self,
         request: impl Into<HttpRequest>,
     ) -> Result<T, RequestError> {
-        let request = request.into();
-        let limit = request.options.total_timeout;
-        let url = request.request.url().to_string();
-        let read = self.send_and_read(request);
-        let (status, _, url, bytes) = match limit {
-            Some(limit) => tokio::time::timeout(limit, read).await.map_err(|_| {
-                crate::status::note_request_result(false);
-                RequestError::TimedOut { url, limit }
-            })??,
-            None => read.await?,
-        };
+        let (status, _, url, bytes) = self.send_and_read(request.into()).await?;
 
         if !status.is_success() {
             return Err(RequestError::HttpStatus {
@@ -379,20 +359,12 @@ impl RequestClient {
             *request.body_mut() = Some(bytes.into());
         }
 
-        self.send_as(HttpRequest {
-            request,
-            options: self.json_options.clone(),
-        })
-        .await
+        self.send_as(request).await
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use std::sync::atomic::{AtomicUsize, Ordering};
-
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-
     use super::*;
 
     fn request(url: &str) -> reqwest::Request {
@@ -435,58 +407,6 @@ mod tests {
         ] {
             assert_eq!(api_key_of(url), None, "unexpected key on {url}");
         }
-    }
-
-    async fn serve(answer: Option<&'static str>) -> (reqwest::Url, Arc<AtomicUsize>) {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let url = format!("http://{}", listener.local_addr().unwrap());
-        let hits = Arc::new(AtomicUsize::new(0));
-        let counted = hits.clone();
-        tokio::spawn(async move {
-            let mut open = Vec::new();
-            while let Ok((mut socket, _)) = listener.accept().await {
-                counted.fetch_add(1, Ordering::SeqCst);
-                if let Some(answer) = answer {
-                    let _ = socket.read(&mut [0; 4096]).await;
-                    let _ = socket.write_all(answer.as_bytes()).await;
-                } else {
-                    open.push(socket);
-                }
-            }
-        });
-        (url.parse().unwrap(), hits)
-    }
-
-    async fn ask(url: reqwest::Url, options: RequestOptions) -> RequestError {
-        RequestClient::new(NetConfig::default())
-            .unwrap()
-            .with_json_options(options)
-            .send_json::<serde_json::Value>(reqwest::Method::GET, url, None, &[])
-            .await
-            .unwrap_err()
-    }
-
-    #[tokio::test]
-    async fn throttle_retries_follow_the_request_options() {
-        let (url, hits) = serve(Some(
-            "HTTP/1.1 503 Service Unavailable\r\nRetry-After: 0\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-        ))
-        .await;
-
-        let err = ask(url, RequestOptions::default().with_throttle_retries(2)).await;
-
-        assert!(matches!(err, RequestError::HttpStatus { status: 503, .. }));
-        assert_eq!(hits.load(Ordering::SeqCst), 3);
-    }
-
-    #[tokio::test]
-    async fn the_total_timeout_ends_an_unanswered_request() {
-        let (url, _) = serve(None).await;
-        let limit = std::time::Duration::from_millis(200);
-
-        let err = ask(url, RequestOptions::default().with_total_timeout(limit)).await;
-
-        assert!(matches!(err, RequestError::TimedOut { .. }), "{err}");
     }
 
     #[test]

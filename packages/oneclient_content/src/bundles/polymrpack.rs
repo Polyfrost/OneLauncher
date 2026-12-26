@@ -182,8 +182,12 @@ fn parse_bundle_file(file: &PolyMrpackFile) -> Option<BundleFile> {
         });
         *meta = file.overrides.as_ref().and_then(external_meta);
     }
+    let url = matches!(kind, BundleFileKind::Managed { .. })
+        .then(|| modrinth_link(&file.downloads).cloned())
+        .flatten();
 
     Some(BundleFile {
+        url,
         enabled: file.enabled,
         hidden: file.hidden,
         path: file.path.clone(),
@@ -191,6 +195,12 @@ fn parse_bundle_file(file: &PolyMrpackFile) -> Option<BundleFile> {
         file_type: file.file_type.unwrap_or_default(),
         kind,
     })
+}
+
+fn modrinth_link(downloads: &[String]) -> Option<&String> {
+    downloads
+        .iter()
+        .find(|url| url.starts_with(MODRINTH_CDN_PREFIX))
 }
 
 pub(crate) fn mrpack_file_kind(
@@ -201,10 +211,7 @@ pub(crate) fn mrpack_file_kind(
 ) -> Option<BundleFileKind> {
     let sha1 = sha1.to_ascii_lowercase();
 
-    if let Some(url) = downloads
-        .iter()
-        .find(|url| url.starts_with(MODRINTH_CDN_PREFIX))
-    {
+    if let Some(url) = modrinth_link(downloads) {
         let paths = url[MODRINTH_CDN_PREFIX.len()..]
             .split('/')
             .collect::<Vec<_>>();
@@ -257,4 +264,29 @@ fn external_meta(overrides: &PolyMrpackFileOverrides) -> Option<ExternalFileMeta
         icon_url: non_blank(overrides.icon.as_deref()),
     };
     (meta != ExternalFileMeta::default()).then_some(meta)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_managed_file_keeps_the_link_the_bundle_lists() {
+        let link = "https://cdn.modrinth.com/data/AANobbMI/versions/x/sodium.jar";
+        let file = |downloads: serde_json::Value| {
+            let file = serde_json::from_value(serde_json::json!({
+                "path": "mods/sodium.jar",
+                "hashes": { "sha1": "aa" },
+                "downloads": downloads,
+                "enabled": true,
+            }))
+            .unwrap();
+            parse_bundle_file(&file).unwrap()
+        };
+
+        let mirrored = file(serde_json::json!(["https://example.invalid/sodium.jar", link]));
+        assert_eq!(mirrored.url.as_deref(), Some(link));
+        let external = file(serde_json::json!(["https://example.invalid/sodium.jar"]));
+        assert_eq!(external.url, None);
+    }
 }

@@ -45,12 +45,6 @@ pub enum RequestError {
         snippet: String,
     },
 
-    #[error("{url} did not answer within {limit:?}")]
-    TimedOut {
-        url: String,
-        limit: std::time::Duration,
-    },
-
     #[error("Failed to serialize request body: {0}")]
     SerializeError(#[source] serde_json::Error),
 

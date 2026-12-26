@@ -836,7 +836,11 @@ async fn start(
         // Taken before the exit is announced, as the CLI quits once it is free
         let repair_slot = missing_file
             .as_ref()
-            .filter(|_| post_hook.as_deref().is_none_or(|hook| hook.trim().is_empty()))
+            .filter(|_| {
+                post_hook
+                    .as_deref()
+                    .is_none_or(|hook| hook.trim().is_empty())
+            })
             .and_then(|_| state.games.try_launch_slot());
 
         finalize_session(

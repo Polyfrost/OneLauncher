@@ -369,9 +369,11 @@ mod tests {
         let root = dir.dir_path().join("jre");
         std::fs::rename(&staging, &root).unwrap();
 
-        assert_eq!(std::fs::read(root.join("legal/net/LICENSE")).unwrap(), b"text");
+        assert_eq!(
+            std::fs::read(root.join("legal/net/LICENSE")).unwrap(),
+            b"text"
+        );
     }
-
 
     #[test]
     fn majors_come_from_the_leading_digits() {

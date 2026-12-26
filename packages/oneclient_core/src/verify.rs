@@ -263,12 +263,7 @@ async fn run_verify(
             if state.java.missing_file(&java.absolute_path).await.is_some() {
                 Some(java)
             } else {
-                Some(
-                    state
-                        .java
-                        .replace_below_floor(java, Some(progress))
-                        .await,
-                )
+                Some(state.java.replace_below_floor(java, Some(progress)).await)
             }
         }
         pinned => match pinned.map(|java| java.major).or(major) {

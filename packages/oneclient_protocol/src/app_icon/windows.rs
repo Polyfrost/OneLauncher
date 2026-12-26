@@ -9,7 +9,8 @@ use windows::Win32::System::Com::{
     CoUninitialize, IPersistFile, STGM_READWRITE,
 };
 use windows::Win32::UI::Shell::{
-    IShellLinkW, SHCNE_UPDATEITEM, SHCNF_PATHW, SHChangeNotify, ShellLink,
+    IShellLinkW, SHCNE_ASSOCCHANGED, SHCNE_UPDATEITEM, SHCNF_IDLIST, SHCNF_PATHW, SHChangeNotify,
+    ShellLink,
 };
 use windows::core::{HSTRING, Interface, PCWSTR};
 
@@ -17,7 +18,7 @@ const ICO_EDGES: &[u32] = &[16, 20, 24, 32, 40, 48, 64, 96, 128, 256];
 const MAX_PATH_LEN: usize = 1024;
 
 pub fn needs_restart() -> bool {
-    true
+    false
 }
 
 pub fn apply(png: Option<&[u8]>, dir: &Path, launcher: Option<&Path>) -> Result<()> {
@@ -46,10 +47,17 @@ pub fn apply(png: Option<&[u8]>, dir: &Path, launcher: Option<&Path>) -> Result<
     }
 
     with_com(|| {
+        let mut changed = false;
         for path in &shortcuts {
-            if let Err(err) = set_icon(path, &exe, &ico, png.is_some()) {
-                tracing::debug!(path = %path.display(), "could not update the shortcut: {err}");
+            match set_icon(path, &exe, &ico, png.is_some()) {
+                Ok(updated) => changed |= updated,
+                Err(err) => {
+                    tracing::debug!(path = %path.display(), "could not update the shortcut: {err}");
+                }
             }
+        }
+        if changed {
+            unsafe { SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, None, None) };
         }
     })
 }
@@ -89,7 +97,7 @@ fn find_shortcuts(dir: &Path, depth: usize, found: &mut Vec<PathBuf>) {
     }
 }
 
-fn set_icon(path: &Path, exe: &Path, ico: &Path, dark: bool) -> windows::core::Result<()> {
+fn set_icon(path: &Path, exe: &Path, ico: &Path, dark: bool) -> windows::core::Result<bool> {
     let link: IShellLinkW = unsafe { CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER)? };
     let file: IPersistFile = link.cast()?;
     let wide_path = HSTRING::from(path);
@@ -98,7 +106,7 @@ fn set_icon(path: &Path, exe: &Path, ico: &Path, dark: bool) -> windows::core::R
     let mut target = [0; MAX_PATH_LEN];
     unsafe { link.GetPath(&mut target, std::ptr::null_mut(), 0)? };
     if !same_path(&target, exe) {
-        return Ok(());
+        return Ok(false);
     }
 
     let mut icon = [0; MAX_PATH_LEN];
@@ -110,7 +118,7 @@ fn set_icon(path: &Path, exe: &Path, ico: &Path, dark: bool) -> windows::core::R
     } else if !dark && same_path(&icon, ico) {
         unsafe { link.SetIconLocation(&HSTRING::new(), 0)? };
     } else {
-        return Ok(());
+        return Ok(false);
     }
 
     unsafe {
@@ -122,7 +130,7 @@ fn set_icon(path: &Path, exe: &Path, ico: &Path, dark: bool) -> windows::core::R
             None,
         );
     }
-    Ok(())
+    Ok(true)
 }
 
 fn same_path(wide: &[u16], path: &Path) -> bool {

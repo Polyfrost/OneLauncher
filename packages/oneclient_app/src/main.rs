@@ -244,8 +244,16 @@ fn main() {
         .clone()
         .filter(|dir| oneclient_core::relocate::incomplete(dir));
 
+    // a folder on a drive that is gone fails init on every start, so run from the
+    // default folder until it is back. the setting stays, so the drive is used again then
+    let unavailable_dir = settings
+        .data_dir
+        .clone()
+        .filter(|dir| !dir.exists() && !dir.parent().is_some_and(std::path::Path::exists));
+
     if let Some(dir) = settings.data_dir.clone()
         && abandoned_move.is_none()
+        && unavailable_dir.is_none()
     {
         oneclient_common::paths::set_data_dir(dir);
     }
@@ -278,6 +286,13 @@ fn main() {
             "could not register the {}:// handler: {err:#}",
             oneclient_protocol::SCHEME
         ),
+    }
+
+    if let Some(dir) = unavailable_dir {
+        tracing::error!(
+            path = %dir.display(),
+            "the game data folder is not reachable, is its drive connected? using the default folder for now"
+        );
     }
 
     if let Some(dir) = abandoned_move {

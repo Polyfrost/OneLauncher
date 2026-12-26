@@ -23,7 +23,8 @@ use oneclient_content::packages::store::manifest::{
     self, FileStamp, ManifestEntry, MaterializedManifest,
 };
 use oneclient_content::packages::store::{
-    artifact_absolute_path, link_or_copy, materialize_file, remove_entry, sweep_staging_files,
+    artifact_absolute_path, cache_local_file, link_or_copy, materialize_file, remove_entry,
+    sweep_staging_files,
 };
 
 const REDIRECTED_DIRS: [&str; 2] = ["logs", "crash-reports"];
@@ -1751,7 +1752,6 @@ async fn sync_mods_folder(
     let Some(on_disk) = jars_on_disk(services, &dir, &linked).await else {
         return false;
     };
-    let names_on_disk: HashSet<&str> = on_disk.iter().map(|(name, _)| name.as_str()).collect();
     let mut changed = false;
     let mut unexplained = Vec::new();
     let mut added = Vec::new();
@@ -1780,7 +1780,7 @@ async fn sync_mods_folder(
 
         if let Some(link) = linked.iter().find(|link| &link.hash == hash) {
             if link.cluster_file_name != *name
-                && !names_on_disk.contains(link.cluster_file_name.as_str())
+                && !on_disk.contains(&(link.cluster_file_name.clone(), hash.clone()))
             {
                 tracing::info!(from = %link.cluster_file_name, to = %name, "mod renamed by hand");
                 match artifact_dao::link_cluster_artifact(&services.db, cluster.id, hash, name)
@@ -1825,10 +1825,17 @@ async fn sync_mods_folder(
         if !linked.iter().any(|link| link.hash == *new_hash) {
             continue;
         }
-        tracing::info!(file = %name, "mod replaced by hand; switching the old copy off");
         detach_overwritten_link(services, &dir.join(name), old_hash).await;
         let relative = manifest::entry_path(ContentType::Mod.folder_name(), name);
         forget_manifest_entries(root, folder.manifest_name, &[relative]).await;
+        if let Some((moved_to, _)) = on_disk.iter().find(|(_, hash)| hash == old_hash) {
+            // Writing over a linked jar damages the cached copy, and this may be the only good one left
+            if let Err(err) = cache_local_file(&dir.join(moved_to), ContentType::Mod, &ctx).await {
+                tracing::warn!(file = %moved_to, error = %err, "failed to cache a renamed mod");
+            }
+            continue;
+        }
+        tracing::info!(file = %name, "mod replaced by hand; switching the old copy off");
         match PackageStore::set_artifact_enabled_to(cluster.id, old_hash, false, &ctx).await {
             Ok(_) => {
                 changed = true;
@@ -3517,6 +3524,8 @@ async fn import_from_dir(
                     discard_adopted_original(&row, &path, name).await;
                 } else if content_type == ContentType::Mod
                     && let Some(root) = dir.parent()
+                    // left unlisted, a switched-off mod put back by hand is switched on by the next sync
+                    && !matches_disabled_link(services, cluster, &path, &row.hash).await
                 {
                     list_adopted_mod(cluster, root, relative, row.hash).await;
                 }

@@ -2040,3 +2040,81 @@ async fn a_jar_pasted_during_a_session_then_switched_off_stays_off() {
         assert_old_mods(&state, cluster, mods, true).await;
     }
 }
+
+#[tokio::test]
+async fn a_mod_renamed_into_the_name_of_another_renamed_mod_keeps_both_on() {
+    let _shared_dir = SHARED_DIR.lock().await;
+    let state = oneclient_core::dev::ephemeral_state().await.unwrap();
+    let (forge, forge_mods) = dedicated_forge_instance(&state, "Forge Renames").await;
+    let (fabric, fabric_mods) = old_mods_cluster(&state, "Fabric Renames").await;
+    let start = |cluster: Cluster| {
+        let (state, fabric) = (&state, &fabric);
+        async move {
+            if cluster.id == fabric.id {
+                assert!(launch(state, &cluster, false).await);
+            } else {
+                dedicated_forge_launch(state, &cluster).await;
+            }
+        }
+    };
+
+    for (cluster, mods) in [(&forge, &forge_mods), (&fabric, &fabric_mods)] {
+        start(cluster.clone()).await;
+        let read = |name: &str| std::fs::read(mods.join(name)).unwrap();
+        let (alpha, gamma) = (read("alpha.jar"), read("gamma.jar"));
+        let (beta, delta) = (read("beta.jar"), read("delta.jar"));
+        std::fs::rename(mods.join("gamma.jar"), mods.join("backup.jar")).unwrap();
+        std::fs::rename(mods.join("alpha.jar"), mods.join("gamma.jar")).unwrap();
+        assert_ne!(beta.len(), delta.len());
+        // copies write through a link into the cache
+        std::fs::write(mods.join("beta-old.jar"), &beta).unwrap();
+        std::fs::write(mods.join("beta.jar"), &delta).unwrap();
+        std::fs::remove_file(mods.join("delta.jar")).unwrap();
+
+        assert!(sync_cluster_mods(&state, cluster.id).await);
+        for _ in 0..2 {
+            start(cluster.clone()).await;
+            for (name, bytes) in [
+                ("gamma.jar", &alpha),
+                ("backup.jar", &gamma),
+                ("beta-old.jar", &beta),
+                ("beta.jar", &delta),
+            ] {
+                assert!(linked(&state, cluster.id, name).await.enabled, "{name}");
+                assert_eq!(&read(name), bytes, "{name}");
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_switched_off_mod_renamed_back_during_a_session_comes_on() {
+    let _shared_dir = SHARED_DIR.lock().await;
+    let state = oneclient_core::dev::ephemeral_state().await.unwrap();
+    let global = state.settings.read().global_game_settings.clone();
+    let mut options = CreateClusterOptions::new("Renamed Back", "1.21.1", GameLoader::Fabric);
+    options.kind = oneclient_db::models::ClusterKind::Modded;
+    let cluster = state.clusters.create(&global, options).await.unwrap();
+    let mods = cluster.dir().unwrap().join("mods");
+    std::fs::create_dir_all(&mods).unwrap();
+    fabric_jar(&mods.join("example.jar"), "example", &[]).await;
+    assert!(launch(&state, &cluster, false).await);
+    let hash = linked(&state, cluster.id, "example.jar").await.hash;
+    PackageStore::set_artifact_enabled_to(cluster.id, &hash, false, &state.services.content())
+        .await
+        .unwrap();
+    assert!(launch(&state, &cluster, false).await);
+
+    std::fs::rename(mods.join("example.jar.disabled"), mods.join("restored.jar")).unwrap();
+    // a copy, as the exit import skips links
+    let bytes = std::fs::read(mods.join("restored.jar")).unwrap();
+    std::fs::remove_file(mods.join("restored.jar")).unwrap();
+    std::fs::write(mods.join("restored.jar"), &bytes).unwrap();
+    import_manual_content(&state.services, &cluster, &cluster.game_dir().unwrap()).await;
+
+    for _ in 0..2 {
+        assert!(launch(&state, &cluster, false).await);
+        assert!(linked(&state, cluster.id, "restored.jar").await.enabled);
+        assert_eq!(std::fs::read(mods.join("restored.jar")).unwrap(), bytes);
+    }
+}

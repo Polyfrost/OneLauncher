@@ -13,7 +13,7 @@ use tokio::sync::mpsc;
 
 use crate::chat::{ChatMessage, ChatToast};
 use crate::hooks::{Actions, PumpSignal};
-use crate::i18n::t;
+use crate::i18n::{t, tf};
 use crate::notifications::{MESSAGE_TOAST_TTL, PendingPromptView};
 use crate::state::{AppChannel, AppState, GameState, LoginProgress, StorageScanProgress};
 
@@ -695,6 +695,7 @@ pub async fn start_launcher(
             syncing_bundles: true,
             error: None,
             snapshots: 0,
+            offer_recovery: false,
             data_dir,
             needs_location: false,
         };
@@ -712,8 +713,14 @@ pub async fn start_launcher(
 }
 
 pub fn report_startup_failure(station: &RadioStation<AppState, AppChannel>, err: &anyhow::Error) {
-    let message = err.to_string();
-    tracing::error!("launcher init failed: {err:#}");
+    let failure = oneclient_core::LauncherError::failure(err);
+    let message = match failure {
+        Some(oneclient_db::Failure::Storage) => {
+            tf("oneclient.startup.storage_failed", &[&err.to_string()])
+        }
+        _ => err.to_string(),
+    };
+    tracing::error!(?failure, "launcher init failed: {err:#}");
 
     let data_dir = oneclient_common::paths::data_dir()
         .map(|p| p.display().to_string())
@@ -725,6 +732,7 @@ pub fn report_startup_failure(station: &RadioStation<AppState, AppChannel>, err:
         guard.launcher.error = Some(message.clone());
         guard.launcher.data_dir = data_dir;
         guard.launcher.snapshots = crate::recovery::snapshots().len();
+        guard.launcher.offer_recovery = failure == Some(oneclient_db::Failure::Database);
     }
 
     let mut guard = station.write_channel(AppChannel::Notifications);

@@ -158,6 +158,7 @@ impl Component for Clusters {
         let show_create = use_state(|| false);
         let mut selected = use_state(|| None::<GridSelection>);
         let mut selected_cluster = use_state(|| None::<i64>);
+        let mut known_ids = use_state(|| None::<std::collections::HashSet<i64>>);
         let mut filter = use_state(|| Filter::All);
         let query = use_state(String::new);
         let loaders = use_state(Vec::<String>::new);
@@ -169,6 +170,32 @@ impl Component for Clusters {
         let clusters = settled_or_loading(&clusters_query).unwrap_or_default();
 
         let (groups, instances) = split_clusters(&clusters);
+
+        // a cluster that wasn't here last render was just made, so select it
+        let ids: std::collections::HashSet<i64> = clusters.iter().map(|c| c.id).collect();
+        let fresh = known_ids
+            .peek()
+            .as_ref()
+            .and_then(|known| {
+                clusters
+                    .iter()
+                    .filter(|c| !known.contains(&c.id))
+                    .max_by_key(|c| c.id)
+            })
+            .map(|c| (c.id, ReleaseLine::for_cluster(c)));
+        if let Some((id, line)) = fresh {
+            match line {
+                Some(line) if groups.contains_key(&line) => {
+                    selected.set(Some(GridSelection::Line(line)));
+                    selected_cluster.set(Some(id));
+                }
+                _ => selected.set(Some(GridSelection::Instance(id))),
+            }
+        }
+        if !ids.is_empty() && known_ids.peek().as_ref() != Some(&ids) {
+            known_ids.set(Some(ids));
+        }
+
         // Newest version first
         let lines: Vec<ReleaseLine> = groups.keys().rev().copied().collect();
 

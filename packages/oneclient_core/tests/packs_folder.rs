@@ -2,6 +2,9 @@
 
 use oneclient_common::domain::{ContentType, GameLoader};
 use oneclient_common::paths;
+use oneclient_content::bundles::{
+    import_local_files_live, remove_artifact_from_cluster, set_artifact_enabled_to,
+};
 use oneclient_content::packages::PackageStore;
 use oneclient_content::packages::store::manifest;
 use oneclient_core::clusters::{
@@ -9,6 +12,7 @@ use oneclient_core::clusters::{
     export_cluster, install_modpack_instance, prepare_modpack,
 };
 use oneclient_core::game::{list_folder_packs, materialize_content};
+use oneclient_db::dao::artifact as artifact_dao;
 use tokio::sync::Mutex;
 
 static SHARED_DIR: Mutex<()> = Mutex::const_new(());
@@ -587,6 +591,84 @@ async fn a_dropped_copy_of_a_switched_off_pack_is_left_alone() {
         "the copy stays a plain file the launcher does not manage"
     );
     std::fs::remove_file(packs.join("dropped (2).zip")).unwrap();
+}
+
+#[tokio::test]
+async fn importing_a_pack_another_instance_switched_off_keeps_it_off_until_added_by_hand() {
+    let _shared_dir = SHARED_DIR.lock().await;
+    let state = oneclient_core::dev::ephemeral_state().await.unwrap();
+    let global = state.settings.read().global_game_settings.clone();
+    let ctx = state.services.content();
+    let create = |name: &'static str| {
+        state.clusters.create(
+            &global,
+            CreateClusterOptions::new(name, "1.21.1", GameLoader::Fabric),
+        )
+    };
+    let first = create("First").await.unwrap();
+    let second = create("Second").await.unwrap();
+    let shared_dir = paths::shared_minecraft_dir().unwrap();
+    let placed = shared_dir.join("resourcepacks/switched off.zip");
+    let launch = || async {
+        materialize_content(
+            &state.services,
+            &state.bundles,
+            &second,
+            &shared_dir,
+            false,
+            false,
+        )
+        .await
+        .unwrap();
+    };
+    let enabled = async |cluster_id: i64, hash: &str| {
+        artifact_dao::get_cluster_artifact(&state.services.db, cluster_id, hash)
+            .await
+            .unwrap()
+            .map(|link| link.enabled)
+    };
+
+    let scratch = polyio::tempdir().await.unwrap();
+    let source = scratch.dir_path().join("switched off.zip");
+    std::fs::write(&source, pack("switched off")).unwrap();
+    let files = [(source, ContentType::ResourcePack)];
+
+    let (report, _) = import_local_files_live(&files, first.id, true, &ctx)
+        .await
+        .unwrap();
+    let hash = report.imported[0].hash.clone();
+    set_artifact_enabled_to(first.id, &hash, false, &ctx)
+        .await
+        .unwrap();
+    launch().await;
+    assert!(!placed.exists());
+
+    let (report, _) = import_local_files_live(&files, second.id, false, &ctx)
+        .await
+        .unwrap();
+    assert_eq!(report.imported.len(), 1);
+    assert_eq!(enabled(first.id, &hash).await, Some(0));
+    assert_eq!(enabled(second.id, &hash).await, Some(0));
+    assert!(!placed.exists(), "it is not put in the running game");
+    launch().await;
+    assert!(!placed.exists(), "it stays out at the next launch");
+
+    remove_artifact_from_cluster(second.id, &hash, false, &ctx)
+        .await
+        .unwrap();
+    import_local_files_live(&files, second.id, true, &ctx)
+        .await
+        .unwrap();
+    assert_eq!(enabled(first.id, &hash).await, Some(1));
+    assert_eq!(enabled(second.id, &hash).await, Some(1));
+    launch().await;
+    assert!(placed.exists(), "adding it by hand puts it back");
+
+    set_artifact_enabled_to(first.id, &hash, false, &ctx)
+        .await
+        .unwrap();
+    launch().await;
+    assert!(!placed.exists());
 }
 
 #[tokio::test]

@@ -4,6 +4,7 @@ use std::sync::{Arc, Mutex};
 use std::time::SystemTime;
 
 use oneclient_events::{CrashModIssue, CrashRemedy};
+use oneclient_java::MissingJavaFile;
 
 use super::mod_problems::{
     MAX_PROBLEMS, ModProblem, is_mod_load_line, problem_issues, problems_body, problems_in,
@@ -333,6 +334,80 @@ fn is_vm_option_name(name: &str) -> bool {
         && name
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
+}
+
+const JDK_LIBRARIES: &[&str] = &[
+    "awt",
+    "dcpr",
+    "extnet",
+    "fontmanager",
+    "freetype",
+    "javajpeg",
+    "jawt",
+    "jpeg",
+    "jsound",
+    "jsoundalsa",
+    "jsoundds",
+    "kcms",
+    "lcms",
+    "management",
+    "management_ext",
+    "mlib_image",
+    "net",
+    "nio",
+    "osx",
+    "osxapp",
+    "osxui",
+    "prefs",
+    "sunmscapi",
+    "t2k",
+    "zip",
+];
+
+#[must_use]
+pub fn missing_java_file(line: &str) -> Option<MissingJavaFile> {
+    missing_library(line).or_else(|| {
+        file_in_java_dir(file_not_found(line)?).map(|path| MissingJavaFile::File(path.into()))
+    })
+}
+
+fn file_not_found(line: &str) -> Option<&str> {
+    let (_, tail) = line.split_once("java.io.FileNotFoundException: ")?;
+    let mut path = tail
+        .split(" [in thread ")
+        .next()
+        .unwrap_or(tail)
+        .trim()
+        .trim_end_matches(']')
+        .trim_end();
+    if let Some((head, reason)) = path.rsplit_once(" (")
+        && reason.ends_with(')')
+        && !reason.contains(['/', '\\'])
+    {
+        path = head;
+    }
+    (!path.is_empty()).then_some(path)
+}
+
+fn file_in_java_dir(path: &str) -> Option<&str> {
+    const JAVA_DIR: &str = "/metadata/java/";
+    let start = path
+        .replace('\\', "/")
+        .to_ascii_lowercase()
+        .rfind(JAVA_DIR)?;
+    Some(&path[start + JAVA_DIR.len()..]).filter(|rest| !rest.is_empty())
+}
+
+fn missing_library(line: &str) -> Option<MissingJavaFile> {
+    let (_, tail) = line.split_once("UnsatisfiedLinkError: no ")?;
+    let (library, rest) = tail.split_once(" in ")?;
+    let bundled = rest.starts_with("system library path: ")
+        || (rest.starts_with("java.library.path") && JDK_LIBRARIES.contains(&library));
+    let valid = !library.is_empty()
+        && library
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'));
+    (bundled && valid).then(|| MissingJavaFile::Library(library.to_string()))
 }
 
 #[must_use]
@@ -806,6 +881,7 @@ struct Watched {
     pending_after: usize,
     lines: VecDeque<String>,
     bytes: usize,
+    missing_java_file: Option<MissingJavaFile>,
 }
 
 impl Watched {
@@ -1103,6 +1179,14 @@ impl CrashWatch {
         watched.capture_diagnosis(raw, line);
     }
 
+    pub(crate) fn observe_uncensored(&self, line: &str) {
+        if let Some(found) = missing_java_file(line)
+            && let Ok(mut watched) = self.inner.lock()
+        {
+            watched.missing_java_file.get_or_insert(found);
+        }
+    }
+
     fn with<T>(&self, read: impl FnOnce(&Watched) -> T) -> Option<T> {
         self.inner.lock().ok().map(|watched| read(&watched))
     }
@@ -1134,6 +1218,11 @@ impl CrashWatch {
             .and_then(|mut watched| watched.take_diagnosis())
     }
 
+    pub(crate) fn missing_java_file(&self) -> Option<MissingJavaFile> {
+        self.with(|watched| watched.missing_java_file.clone())
+            .flatten()
+    }
+
     pub(crate) fn take_missing(&self) -> LogFindings {
         self.missing
             .lock()
@@ -1144,7 +1233,116 @@ impl CrashWatch {
 
 #[cfg(test)]
 mod tests {
+    use std::path::PathBuf;
+
     use super::*;
+
+    #[test]
+    fn a_missing_jdk_file_is_read_from_the_exception() {
+        let windows = r"C:\Users\PC\AppData\Roaming\Polyfrost\OneClient\metadata\java\microsoft-jdk-25.0.5.0.2-windows-x64\jdk-25.0.5.0.2+1\lib\tzdb.dat";
+        let windows_line = format!(
+            "Caused by: [CIRCULAR REFERENCE: java.lang.ExceptionInInitializerError: Exception java.lang.Error: java.io.FileNotFoundException: {windows} (The system cannot find the file specified) [in thread \"main\"]]"
+        );
+        let unix =
+            "/home/me/.local/share/OneClient/metadata/java/zulu21-1/zulu21.0.12/lib/tzdb.dat";
+        let unix_line = format!(
+            "Caused by: java.lang.Error: java.io.FileNotFoundException: {unix} (No such file or directory)"
+        );
+        let bare = format!("java.io.FileNotFoundException: {unix}]");
+
+        assert_eq!(file_not_found(&windows_line), Some(windows));
+        assert_eq!(file_not_found(&unix_line), Some(unix));
+        assert_eq!(file_not_found(&bare), Some(unix));
+        assert_eq!(file_not_found("[main/INFO]: Loading Minecraft"), None);
+
+        assert_eq!(
+            missing_java_file(&windows_line),
+            Some(MissingJavaFile::File(PathBuf::from(
+                r"microsoft-jdk-25.0.5.0.2-windows-x64\jdk-25.0.5.0.2+1\lib\tzdb.dat"
+            )))
+        );
+        assert_eq!(
+            file_in_java_dir(unix),
+            Some("zulu21-1/zulu21.0.12/lib/tzdb.dat")
+        );
+        assert_eq!(
+            file_in_java_dir(
+                "C:\\Users\\J\u{fffd}rg\\OneClient\\Metadata\\Java\\zulu21-1\\lib\\tzdb.dat"
+            ),
+            Some(r"zulu21-1\lib\tzdb.dat")
+        );
+
+        for other in [
+            r"C:\Users\PC\AppData\Roaming\Polyfrost\OneClient\clusters\1.21.11\config\sodium-options.json",
+            r"C:\Users\PC\AppData\Roaming\Polyfrost\OneClient\metadata\javafx\lib\tzdb.dat",
+            "/usr/lib/jvm/java-25/lib/tzdb.dat",
+        ] {
+            assert_eq!(file_in_java_dir(other), None);
+        }
+    }
+
+    #[test]
+    fn java_8_names_a_missing_jdk_library_without_a_folder() {
+        for (line, library) in [
+            (
+                "Exception in thread \"main\" java.lang.UnsatisfiedLinkError: no nio in java.library.path",
+                "nio",
+            ),
+            (
+                "java.lang.UnsatisfiedLinkError: no awt in java.library.path",
+                "awt",
+            ),
+            (
+                "java.lang.UnsatisfiedLinkError: no extnet in java.library.path: [/usr/lib]",
+                "extnet",
+            ),
+        ] {
+            assert_eq!(
+                missing_java_file(line),
+                Some(MissingJavaFile::Library(library.to_string()))
+            );
+        }
+        for line in [
+            "java.lang.UnsatisfiedLinkError: no lwjgl in java.library.path",
+            "java.lang.UnsatisfiedLinkError: no lwjgl64 in java.library.path",
+            "java.lang.UnsatisfiedLinkError: no jinput-dx8_64 in java.library.path",
+        ] {
+            assert_eq!(missing_java_file(line), None);
+        }
+    }
+
+    #[test]
+    fn a_missing_jdk_library_is_named() {
+        let bin = "C:\\Users\\J\u{fffd}rg\\OneClient\\metadata\\java\\jdk 25\\bin";
+        let plain = format!("java.lang.UnsatisfiedLinkError: no awt in system library path: {bin}");
+        let nested = format!(
+            "Caused by: java.lang.ExceptionInInitializerError: Exception java.lang.UnsatisfiedLinkError: no extnet in system library path: {bin} [in thread \"Render thread\"]"
+        );
+
+        assert_eq!(
+            missing_java_file(&plain),
+            Some(MissingJavaFile::Library("awt".to_string()))
+        );
+        assert_eq!(
+            missing_java_file(&nested),
+            Some(MissingJavaFile::Library("extnet".to_string()))
+        );
+        assert_eq!(
+            missing_java_file(
+                "java.lang.UnsatisfiedLinkError: no lwjgl in java.library.path: /tmp"
+            ),
+            None
+        );
+
+        let watch = CrashWatch::new();
+        watch.observe_uncensored("[main/INFO]: Loading Minecraft");
+        watch.observe_uncensored(&nested);
+        watch.observe_uncensored(&plain);
+        assert_eq!(
+            watch.missing_java_file().map(|missing| missing.name()),
+            Some("extnet".to_string())
+        );
+    }
 
     #[test]
     fn the_shutdown_watchdog_is_recognised() {

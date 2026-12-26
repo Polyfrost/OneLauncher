@@ -12,7 +12,8 @@ use polyio::{normalize_hash, sha1_file};
 use crate::LauncherResult;
 use crate::clusters::prepare::prepare_cluster_locked;
 use crate::game::{
-    download_version_info, get_loader_version, resolve_minecraft_version, verify_game_files,
+    download_version_info, get_loader_version, repair_damaged_java, resolve_minecraft_version,
+    verify_game_files,
 };
 use crate::state::LauncherState;
 
@@ -205,10 +206,9 @@ async fn run_verify(
 
     // Library rules are per-architecture use the runtime this cluster launches
     // with or a different library set than the launch path installs is verified
-    let java_arch = {
-        let major =
-            crate::clusters::java_override::effective_java_major(state, &cluster, &version_info)
-                .await;
+    let major =
+        crate::clusters::java_override::effective_java_major(state, &cluster, &version_info).await;
+    let pinned = {
         let global = state.settings.read().global_game_settings.clone();
         let profile = state.clusters.resolve_settings(&global, &cluster).await?;
         state
@@ -217,11 +217,11 @@ async fn run_verify(
             .await
             .ok()
             .flatten()
-            .map_or_else(
-                || crate::game::natives::default_java_arch(&version_info, major).to_string(),
-                |rt| rt.os_arch,
-            )
     };
+    let java_arch = pinned.as_ref().map_or_else(
+        || crate::game::natives::default_java_arch(&version_info, major).to_string(),
+        |rt| rt.os_arch.clone(),
+    );
 
     // Counted apart from content which repairs itself as it goes one bucket
     // would count the content ones twice
@@ -255,6 +255,41 @@ async fn run_verify(
     }
 
     verify_cluster_content(state, cluster_id, progress, &mut report).await?;
+
+    // Before `prepare` below, as Forge installs run on this Java
+    let native_ok = crate::game::natives::native_java_ok(&version_info);
+    let java = match pinned {
+        Some(java) if !oneclient_java::wrong_arch_for_game(&java.os_arch, native_ok) => {
+            if state.java.missing_file(&java.absolute_path).await.is_some() {
+                Some(java)
+            } else {
+                Some(state.java.replace_below_floor(java, Some(progress)).await)
+            }
+        }
+        pinned => match pinned.map(|java| java.major).or(major) {
+            Some(major) => state
+                .java
+                .best_recorded_for_major(major, native_ok)
+                .await
+                .ok()
+                .flatten(),
+            None => None,
+        },
+    };
+    if let Some(java) = java
+        && let Some(missing) = state.java.missing_file(&java.absolute_path).await
+    {
+        report.missing += 1;
+        let slot = state.games.try_launch_slot();
+        state.java.allow_repair(&java.absolute_path);
+        if repair_damaged_java(state, slot, Some(cluster_id), &java.absolute_path, &missing).await {
+            report.repaired += 1;
+        } else {
+            report
+                .unrepairable
+                .push(format!("Java {} ({})", java.major, missing.name()));
+        }
+    }
 
     let game_dir = cluster.game_dir()?;
     let holder = state.games.dir_in_use_by(&game_dir, None);

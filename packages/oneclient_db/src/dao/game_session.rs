@@ -67,15 +67,17 @@ pub async fn set_session_process(
     started_at: &str,
     pid: Option<i64>,
     pid_started_at: Option<i64>,
+    java_path: &str,
 ) -> Result<(), sqlx::Error> {
     sqlx::query!(
         r#"
 		UPDATE game_sessions
-		SET pid = ?, pid_started_at = ?
+		SET pid = ?, pid_started_at = ?, java_path = ?
 		WHERE started_at = ?
 		"#,
         pid,
         pid_started_at,
+        java_path,
         started_at
     )
     .execute(pool)
@@ -87,7 +89,7 @@ pub async fn unfinished_sessions(pool: &SqlitePool) -> Result<Vec<UnfinishedSess
     sqlx::query_as!(
         UnfinishedSession,
         r#"
-		SELECT cluster_id, started_at, pid, pid_started_at
+		SELECT cluster_id, started_at, pid, pid_started_at, java_path
 		FROM game_sessions
 		WHERE ended_at IS NULL
 		ORDER BY started_at ASC

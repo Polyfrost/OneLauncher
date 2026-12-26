@@ -182,7 +182,13 @@ pub async fn relocate(
         return Err(reason);
     }
 
+    let Some(launch_slot) = state.games.try_launch_slot() else {
+        return Err(
+            "A game is launching or Java is being repaired. Try again in a moment.".to_string(),
+        );
+    };
     let _in_progress = InProgress::begin();
+    drop(launch_slot);
 
     drop_materialized_content(state).await;
 

@@ -106,6 +106,15 @@ pub async fn delete_by_path(pool: &SqlitePool, absolute_path: &str) -> Result<()
     Ok(())
 }
 
+pub async fn retarget_profiles(pool: &SqlitePool, from: &str, to: &str) -> Result<u64, DbError> {
+    let result = sqlx::query("UPDATE setting_profiles SET java_path = ? WHERE java_path = ?")
+        .bind(to)
+        .bind(from)
+        .execute(pool)
+        .await?;
+    Ok(result.rows_affected())
+}
+
 pub async fn list_all(pool: &SqlitePool) -> Result<Vec<JavaVersionRow>, DbError> {
     let rows = sqlx::query_as!(
         JavaVersionRow,
@@ -151,5 +160,44 @@ mod tests {
                 .expect("profile kept");
         assert_eq!(java_path, None);
         assert!(get_by_path(&pool, "/jdk/bin/java").await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn retarget_moves_only_matching_profiles() {
+        let pool = SqlitePool::connect("sqlite::memory:")
+            .await
+            .expect("in-memory sqlite");
+        sqlx::migrate!().run(&pool).await.expect("migrations run");
+
+        for path in ["/old/bin/java", "/new/bin/java", "/other/bin/java"] {
+            insert(&pool, path, 21, "21.0.1", "Zulu", "x64", true, 1)
+                .await
+                .expect("insert java");
+        }
+        sqlx::query(
+            "INSERT INTO setting_profiles (name, java_path) VALUES ('a', '/old/bin/java'), ('b', '/other/bin/java'), ('c', NULL)",
+        )
+        .execute(&pool)
+        .await
+        .expect("insert profiles");
+
+        let moved = retarget_profiles(&pool, "/old/bin/java", "/new/bin/java")
+            .await
+            .expect("retarget");
+        assert_eq!(moved, 1);
+
+        let pins: Vec<(String, Option<String>)> =
+            sqlx::query_as("SELECT name, java_path FROM setting_profiles ORDER BY name")
+                .fetch_all(&pool)
+                .await
+                .expect("profiles");
+        assert_eq!(
+            pins,
+            vec![
+                ("a".into(), Some("/new/bin/java".into())),
+                ("b".into(), Some("/other/bin/java".into())),
+                ("c".into(), None),
+            ]
+        );
     }
 }

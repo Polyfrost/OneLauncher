@@ -49,6 +49,9 @@ pub struct BundleFile {
     #[serde(default)]
     pub file_type: BundleFileType,
     pub kind: BundleFileKind,
+    /// Where the bundle itself says a managed file is
+    #[serde(default)]
+    pub url: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]

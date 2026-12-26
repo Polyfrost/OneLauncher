@@ -240,6 +240,7 @@ impl ModpackContents {
                     self.optional.insert(project_id.clone());
                 }
                 self.files.push(BundleFile {
+                    url: None,
                     enabled: true,
                     hidden: false,
                     path,

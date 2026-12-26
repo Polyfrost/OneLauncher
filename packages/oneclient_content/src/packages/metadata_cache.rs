@@ -160,7 +160,8 @@ pub(crate) async fn cached_version_detail(
         .as_deref()
         .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
         .map(|dt| dt.with_timezone(&Utc))
-        .unwrap_or_else(Utc::now);
+        // An unknown date must never look newer than a copy the user picked
+        .unwrap_or_default();
 
     Some(VersionDetail {
         version_id: version_id.to_string(),

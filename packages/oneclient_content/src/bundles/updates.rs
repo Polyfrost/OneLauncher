@@ -1960,6 +1960,7 @@ mod tests {
 
     fn unreachable_file() -> BundleFile {
         BundleFile {
+            url: None,
             enabled: true,
             hidden: false,
             path: "mods/unreachable.jar".to_string(),
@@ -2111,6 +2112,7 @@ mod tests {
 
     fn managed_file(version_id: &str, sha1: &str) -> BundleFile {
         BundleFile {
+            url: None,
             enabled: true,
             hidden: false,
             path: "mods/managed.jar".to_string(),

@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use chrono::DateTime;
 use futures_util::StreamExt;
@@ -31,7 +31,7 @@ use oneclient_common::domain::{ContentType, GameLoader, ProviderId};
 use oneclient_events::{GroupedProgressChild, GroupedProgressSession, TaskCategory, TaskPhase};
 use oneclient_net::RequestError;
 
-fn is_base62(s: &str) -> bool {
+pub(crate) fn is_base62(s: &str) -> bool {
     !s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric())
 }
 
@@ -373,8 +373,14 @@ pub async fn install_package_from_bundle(
                 file.content_type(),
             )
             .await;
-            let version =
-                resolve_bundle_version(*provider, project_id, version_id, sha1, ctx).await?;
+            let version = or_bundle_link(
+                file,
+                resolve_bundle_version(*provider, project_id, version_id, sha1, ctx),
+                Some(&meta),
+                child,
+                ctx,
+            )
+            .await?;
 
             let (artifact, _, _) = PackageStore::install_to_cluster_recording_link(
                 *provider,
@@ -407,6 +413,65 @@ pub async fn install_package_from_bundle(
     .await?;
 
     Ok(hash)
+}
+
+/// Past this a file is downloaded from the link in its bundle
+const VERSION_LOOKUP_TIMEOUT: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 15 });
+
+/// A bundle lists the link and checksum of its files, so a provider that is
+/// down or slow doesn't have to cost the file
+async fn or_bundle_link(
+    file: &BundleFile,
+    lookup: impl Future<Output = ContentResult<VersionDetail>>,
+    meta: Option<&DownloadMeta>,
+    child: Option<&GroupedProgressChild>,
+    ctx: &ContentCtx,
+) -> ContentResult<VersionDetail> {
+    let (Some(url), BundleFileKind::Managed { provider, project_id, version_id, sha1 }) =
+        (&file.url, &file.kind)
+    else {
+        return lookup.await;
+    };
+    let reason = match tokio::time::timeout(VERSION_LOOKUP_TIMEOUT, lookup).await {
+        Ok(Ok(version)) => match version.primary_file() {
+            Some(stored)
+                if stored.url.is_empty()
+                    && !matches!(
+                        cached_copy(&polyio::normalize_hash(&stored.sha1), ctx).await,
+                        Ok(CachedCopy::Intact(_))
+                    ) =>
+            {
+                "the stored copy is damaged".to_string()
+            }
+            _ => return Ok(version),
+        },
+        Ok(Err(err)) => format!("{err:#}"),
+        Err(_) => "the lookup took too long".to_string(),
+    };
+    tracing::warn!(file = %file.display_name(), error = %reason, "could not look up a bundle file, using the bundle's own link");
+
+    let linked = ExternalFile {
+        name: file.display_name(),
+        url: url.clone(),
+        sha1: sha1.clone(),
+        size: file.size,
+        content_type: file.content_type(),
+    };
+    let artifact =
+        crate::packages::store::download_external(&linked, false, meta, child, ctx).await?;
+    // `ensure_cluster_dependencies` fills in the rest once the provider answers
+    artifact_dao::insert_unsynced_release(
+        &ctx.db,
+        *provider as i64,
+        project_id,
+        version_id,
+        &artifact.hash,
+        &linked.name,
+    )
+    .await?;
+    cached_bundle_version(file, ctx)
+        .await
+        .ok_or(ContentError::InvalidData { reason })
 }
 
 async fn resolve_bundle_version(
@@ -454,13 +519,22 @@ async fn local_bundle_version(
         )
         .await;
     }
-    let release = artifact_dao::get_release_by_hash(&ctx.db, &polyio::normalize_hash(sha1))
+    let hash = polyio::normalize_hash(sha1);
+    let named = artifact_dao::get_provider_release(&ctx.db, provider as i64, project_id, version_id)
         .await
         .ok()
         .flatten()
-        .filter(|release| {
-            release.provider == provider as i64 && release.project_id == project_id
-        })?;
+        .filter(|release| release.hash == hash);
+    let release = match named {
+        Some(release) => release,
+        None => artifact_dao::get_release_by_hash(&ctx.db, &hash)
+            .await
+            .ok()
+            .flatten()
+            .filter(|release| {
+                release.provider == provider as i64 && release.project_id == project_id
+            })?,
+    };
     let version = crate::packages::metadata_cache::cached_version_detail(
         ctx,
         provider,
@@ -536,12 +610,28 @@ pub(crate) async fn resolve_bundle_versions(
         }
     }
 
+    // Without a link there is nothing to fall back to, so those get every retry
+    let give_up = files
+        .iter()
+        .all(|file| file.url.is_some())
+        .then(|| tokio::time::Instant::now() + VERSION_LOOKUP_TIMEOUT);
     for (provider, ids) in wanted {
         let Ok(client) = ctx.providers.get(provider) else {
             continue;
         };
         for chunk in ids.chunks(100) {
-            match client.get_versions(chunk, ctx).await {
+            let lookup = client.get_versions(chunk, ctx);
+            let answer = match give_up {
+                Some(give_up) => tokio::time::timeout_at(give_up, lookup)
+                    .await
+                    .unwrap_or_else(|_| {
+                        Err(ContentError::InvalidData {
+                            reason: "the lookup took too long".to_string(),
+                        })
+                    }),
+                None => lookup.await,
+            };
+            match answer {
                 Ok(found) => {
                     for version in found {
                         out.insert(batch_key(provider, &version.version_id), Ok(version));
@@ -601,8 +691,14 @@ pub(crate) async fn prefetch_bundle_file(
                 file.content_type(),
             )
             .await;
-            let version =
-                bundle_file_version(*provider, project_id, version_id, sha1, batch, ctx).await?;
+            let lookup = async {
+                bundle_file_version(*provider, project_id, version_id, sha1, batch, ctx)
+                    .await
+                    .map_err(|reason| ContentError::InvalidData { reason })
+            };
+            let version = or_bundle_link(file, lookup, meta, child, ctx)
+                .await
+                .map_err(|err| format!("{err:#}"))?;
             PackageStore::download_and_cache(
                 *provider, &project, &version, false, meta, child, ctx,
             )
@@ -1014,6 +1110,7 @@ pub(crate) async fn outdated_user_copies(
 
     let to_resolve: Vec<BundleFile> = shipped_by.iter().map(|(file, _)| (*file).clone()).collect();
     let batch = resolve_bundle_versions(&to_resolve, ctx).await;
+    let give_up = tokio::time::Instant::now() + VERSION_LOOKUP_TIMEOUT;
     for (file, copies) in shipped_by {
         let BundleFileKind::Managed {
             provider,
@@ -1024,15 +1121,17 @@ pub(crate) async fn outdated_user_copies(
         else {
             continue;
         };
-        let shipped = match bundle_file_version(
+        let lookup = bundle_file_version(
             *provider,
             project_id,
             version_id,
             sha1,
             Some(&batch),
             ctx,
-        )
-        .await
+        );
+        let shipped = match tokio::time::timeout_at(give_up, lookup)
+            .await
+            .unwrap_or_else(|_| Err("the lookup took too long".to_string()))
         {
             Ok(shipped) => shipped,
             Err(err) => {
@@ -2215,6 +2314,7 @@ mod tests {
 
     fn file(enabled: bool) -> BundleFile {
         BundleFile {
+            url: None,
             enabled,
             hidden: false,
             path: "mods/example.jar".to_string(),
@@ -2346,6 +2446,7 @@ mod tests {
     #[test]
     fn a_hidden_dependency_can_be_disabled_on_its_own() {
         let file = BundleFile {
+            url: None,
             hidden: true,
             ..file(true)
         };
@@ -2714,6 +2815,9 @@ mod tests {
         assert!(!version.primary_file().unwrap().url.is_empty());
     }
 
+    const NO_ANSWER: u16 = 0;
+    const KNOWN_BY_HASH: u16 = 1;
+
     struct BatchOnly {
         batches: std::sync::Arc<std::sync::atomic::AtomicUsize>,
         fail: Option<u16>,
@@ -2789,6 +2893,9 @@ mod tests {
         ) -> ContentResult<Vec<VersionDetail>> {
             self.batches
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if self.fail == Some(NO_ANSWER) {
+                std::future::pending::<()>().await;
+            }
             if let Some(status) = self.fail {
                 return Err(RequestError::HttpStatus {
                     status,
@@ -2805,10 +2912,14 @@ mod tests {
         }
         async fn lookup_versions(
             &self,
-            _: &[crate::packages::FileIdentity],
+            files: &[crate::packages::FileIdentity],
             _: &ContentCtx,
         ) -> ContentResult<crate::packages::VersionLookup> {
-            panic!("looked up by hash")
+            assert_eq!(self.fail, Some(KNOWN_BY_HASH), "looked up by hash");
+            Ok(files
+                .iter()
+                .map(|file| (file.sha1.clone(), batch_version("realId01")))
+                .collect())
         }
         async fn latest_for_game_version(
             &self,
@@ -2844,6 +2955,7 @@ mod tests {
 
     fn managed(version_id: &str, contents: &[u8]) -> BundleFile {
         BundleFile {
+            url: None,
             enabled: true,
             hidden: false,
             path: format!("mods/{version_id}.jar"),
@@ -2993,5 +3105,185 @@ mod tests {
 
         assert_eq!(batches.load(std::sync::atomic::Ordering::SeqCst), 0);
         assert_eq!(versions.len(), 1);
+    }
+
+    async fn serve(body: &'static str) -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/mod.jar", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let _ = socket.read(&mut [0; 4096]).await;
+                let answer = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = socket.write_all(answer.as_bytes()).await;
+            }
+        });
+        url
+    }
+
+    async fn insert_cluster(ctx: &ContentCtx) -> i64 {
+        oneclient_db::dao::cluster::insert(
+            &ctx.db,
+            &oneclient_db::models::NewCluster {
+                name: "test",
+                folder_name: "test",
+                mc_version: "1.21.1",
+                mc_loader: GameLoader::Fabric as i64,
+                mc_loader_version: None,
+                setting_profile_name: None,
+                stage: 0,
+                kind: 0,
+                user_created: 0,
+                description: None,
+                tags: "[]",
+                cover_path: None,
+            },
+        )
+        .await
+        .unwrap()
+        .id
+    }
+
+    async fn installs_from_its_link(
+        fail: u16,
+        version_id: &str,
+        jar: &'static str,
+        deadline: Option<Instant>,
+    ) {
+        let dir = polyio::tempdir().await.unwrap();
+        let (ctx, _) = batch_ctx(dir.dir_path(), Some(fail)).await;
+        let cluster_id = insert_cluster(&ctx).await;
+        let file = BundleFile {
+            url: Some(serve(jar).await),
+            ..managed(version_id, jar.as_bytes())
+        };
+
+        let mut results = install_bundle_files(
+            vec![file.clone()],
+            cluster_id,
+            "Bundle",
+            true,
+            OldVersions::Drop,
+            None,
+            None,
+            &ctx,
+            deadline,
+        )
+        .await;
+
+        let (_, installed) = results.pop().unwrap();
+        assert_eq!(installed.unwrap(), polyio::sha1_bytes(jar.as_bytes()));
+        let present = PresentContent::load(cluster_id, &ctx).await.unwrap();
+        assert!(present.contains(&file), "the next launch must not redo it");
+
+        let unsynced = artifact_dao::list_releases_missing_dependencies(&ctx.db, cluster_id)
+            .await
+            .unwrap();
+        assert_eq!(unsynced.len(), 1, "its details are still to be fetched");
+        let shipped = cached_bundle_version(&file, &ctx).await.unwrap();
+        assert_eq!(shipped.published, DateTime::UNIX_EPOCH);
+    }
+
+    #[tokio::test]
+    async fn a_link_install_keeps_the_details_already_stored() {
+        let dir = polyio::tempdir().await.unwrap();
+        let (ctx, _) = batch_ctx(dir.dir_path(), Some(503)).await;
+        let file = BundleFile {
+            url: Some(serve("stored").await),
+            ..managed("linkStored", b"stored")
+        };
+        let hash = polyio::sha1_bytes(b"stored");
+        let jar = dir.dir_path().join("stored.jar");
+        artifact_dao::insert_artifact(
+            &ctx.db,
+            &hash,
+            ContentType::Mod as i64,
+            &jar.to_string_lossy(),
+            "stored.jar",
+            Some(6),
+        )
+        .await
+        .unwrap();
+        artifact_dao::upsert_provider_release(
+            &ctx.db,
+            ProviderId::Modrinth as i64,
+            "project",
+            "linkStored",
+            &hash,
+            "Real name",
+            "1.2.3",
+            Some("2026-01-01T00:00:00+00:00"),
+            "[]",
+            "[]",
+        )
+        .await
+        .unwrap();
+
+        for damaged in [false, true] {
+            if damaged {
+                let row = artifact_dao::get_artifact_by_hash(&ctx.db, &hash)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                let cached = crate::packages::store::artifact_absolute_path(&row.path).unwrap();
+                std::fs::write(cached, b"broken").unwrap();
+            }
+            prefetch_bundle_file(&file, None, None, None, &ctx)
+                .await
+                .unwrap();
+
+            let version = cached_bundle_version(&file, &ctx).await.unwrap();
+            assert_eq!(version.name, "Real name");
+            assert_eq!(version.version_number, "1.2.3");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_link_install_named_by_version_number_gets_its_real_id() {
+        let dir = polyio::tempdir().await.unwrap();
+        let (ctx, _) = batch_ctx(dir.dir_path(), Some(KNOWN_BY_HASH)).await;
+        let cluster_id = insert_cluster(&ctx).await;
+        let hash = polyio::sha1_bytes(b"numbered");
+        artifact_dao::insert_artifact(&ctx.db, &hash, 0, "numbered.jar", "numbered.jar", None)
+            .await
+            .unwrap();
+        let provider = ProviderId::Modrinth as i64;
+        artifact_dao::insert_unsynced_release(
+            &ctx.db, provider, "project", "1.0+mc", &hash, "Mod",
+        )
+        .await
+        .unwrap();
+        artifact_dao::link_cluster_artifact(&ctx.db, cluster_id, &hash, "numbered.jar")
+            .await
+            .unwrap();
+
+        crate::packages::ensure_cluster_dependencies(cluster_id, &ctx)
+            .await
+            .unwrap();
+
+        let ids = artifact_dao::list_cluster_release_identities(&ctx.db, cluster_id)
+            .await
+            .unwrap();
+        assert_eq!(ids.len(), 1);
+        assert_eq!(ids[0].version_id, "realId01");
+        let unsynced = artifact_dao::list_releases_missing_dependencies(&ctx.db, cluster_id)
+            .await
+            .unwrap();
+        assert!(unsynced.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_failed_lookup_installs_from_the_bundles_own_link() {
+        let deadline = Some(Instant::now() + Duration::from_secs(30));
+        tokio::join!(
+            installs_from_its_link(503, "linkDown", "down", None),
+            installs_from_its_link(400, "linkRejected", "rejected", None),
+            installs_from_its_link(NO_ANSWER, "linkSlow", "slow", None),
+            installs_from_its_link(NO_ANSWER, "linkLaunch", "launch", deadline),
+        );
     }
 }

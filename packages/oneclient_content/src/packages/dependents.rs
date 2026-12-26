@@ -6,7 +6,7 @@
 //! that is already installed, while the user waits on a toggle, possibly
 //! offline. That rules the provider out, so the dependency lists the installer
 //! already receives are persisted with the release (see
-//! [`crate::packages::store::store_release_dependencies`]) and read back from
+//! [`crate::packages::store::store_release`]) and read back from
 //! `provider_release_dependencies`.
 //!
 //! Only [`DependencyKind::Required`] propagates. A mod that lists another as
@@ -23,12 +23,14 @@ use futures_util::StreamExt;
 
 use oneclient_common::domain::ProviderId;
 use oneclient_db::dao::artifact as artifact_dao;
+use oneclient_db::models::UnsyncedReleaseRow;
 
+use crate::bundles::install::is_base62;
 use crate::ctx::ContentCtx;
 use crate::error::ContentResult;
 use crate::packages::metadata_cache::read_cached_package_meta;
-use crate::packages::store::{PackageStore, store_release_dependencies};
-use crate::packages::types::{DependencyKind, LinkedArtifactInfo};
+use crate::packages::store::{PackageStore, store_release};
+use crate::packages::types::{DependencyKind, LinkedArtifactInfo, VersionDetail};
 
 /// How many releases the backfill asks about at once. Matches the update
 /// check's fan-out; the providers are the bottleneck, not us.
@@ -247,9 +249,7 @@ pub async fn ensure_cluster_dependencies(cluster_id: i64, ctx: &ContentCtx) -> C
 			// cache is filled from the very rows this is here to write, so
 			// asking it would store "no dependencies" and mark the release
 			// done.
-			let version = match fetch_version(provider, &release.project_id, &release.version_id, ctx)
-				.await
-			{
+			let version = match fetch_version(provider, &release, ctx).await {
 				Ok(version) => version,
 				Err(err) => {
 					tracing::debug!(
@@ -262,9 +262,20 @@ pub async fn ensure_cluster_dependencies(cluster_id: i64, ctx: &ContentCtx) -> C
 				}
 			};
 
-			if let Err(err) =
-				store_release_dependencies(provider, &release.project_id, &version, ctx).await
-			{
+			let stored = async {
+				store_release(provider, &release.project_id, &version, &release.hash, ctx).await?;
+				if version.version_id != release.version_id {
+					artifact_dao::delete_provider_release(
+						&ctx.db,
+						release.provider,
+						&release.project_id,
+						&release.version_id,
+					)
+					.await?;
+				}
+				ContentResult::Ok(())
+			};
+			if let Err(err) = stored.await {
 				tracing::warn!(
 					project_id = %release.project_id,
 					%err,
@@ -337,13 +348,19 @@ pub async fn apply_disable(
 
 async fn fetch_version(
 	provider: ProviderId,
-	project_id: &str,
-	version_id: &str,
+	release: &UnsyncedReleaseRow,
 	ctx: &ContentCtx,
-) -> ContentResult<crate::packages::types::VersionDetail> {
+) -> ContentResult<VersionDetail> {
+	if !is_base62(&release.version_id)
+		&& let Some((found, version)) = ctx.providers.lookup_version(&release.hash, ctx).await?
+		&& found == provider
+		&& version.project_id == release.project_id
+	{
+		return Ok(version);
+	}
 	ctx.providers
 		.get(provider)?
-		.get_version(project_id, version_id, ctx)
+		.get_version(&release.project_id, &release.version_id, ctx)
 		.await
 }
 

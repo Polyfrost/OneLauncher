@@ -5,7 +5,7 @@ pub mod manifest;
 pub mod undo;
 mod paths;
 
-pub(crate) use download::{CachedCopy, cached_copy, store_release_dependencies};
+pub(crate) use download::{CachedCopy, cached_copy, store_release};
 pub use download::{
     DownloadMeta, DownloadReason, download_external, download_version_file, ensure_artifact_file,
 };

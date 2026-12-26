@@ -116,6 +116,7 @@ pub(super) fn parse(bytes: &[u8]) -> ContentResult<ModpackManifest> {
                 contents.optional.insert(kind.package_id());
             }
             contents.files.push(BundleFile {
+                url: None,
                 enabled: true,
                 hidden: false,
                 path: tracked_path.to_string(),

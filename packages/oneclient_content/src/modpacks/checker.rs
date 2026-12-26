@@ -244,6 +244,7 @@ mod tests {
         use oneclient_common::domain::{GameLoader, ProviderId};
 
         let managed = |project: &str, sha1: &str, path: &str| BundleFile {
+            url: None,
             enabled: true,
             hidden: false,
             path: path.into(),

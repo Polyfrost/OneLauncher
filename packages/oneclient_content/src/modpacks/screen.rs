@@ -192,6 +192,7 @@ mod tests {
 
     fn managed(path: &str, project_id: &str, sha1: &str) -> BundleFile {
         BundleFile {
+            url: None,
             enabled: true,
             hidden: false,
             path: path.to_string(),

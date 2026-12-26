@@ -198,6 +198,7 @@ mod tests {
 
     fn file(path: &str, kind: BundleFileKind) -> BundleFile {
         BundleFile {
+            url: None,
             enabled: true,
             hidden: false,
             path: path.to_string(),

@@ -35,6 +35,7 @@ const HIDDEN_DEP_HASH: &str = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee";
 
 fn managed_file(enabled: bool) -> BundleFile {
     BundleFile {
+        url: None,
         enabled,
         hidden: false,
         path: "mods/sodium.jar".to_string(),
@@ -52,6 +53,7 @@ fn managed_file(enabled: bool) -> BundleFile {
 /// Added by the catalog after the last sync untracked so it has no override
 fn newly_shipped_file() -> BundleFile {
     BundleFile {
+        url: None,
         enabled: true,
         hidden: false,
         path: "mods/newcomer.jar".to_string(),
@@ -717,6 +719,7 @@ async fn tracked_bundle_that_never_synced_is_not_removed() {
 
 fn resource_pack_file() -> BundleFile {
     BundleFile {
+        url: None,
         enabled: true,
         hidden: false,
         file_type: BundleFileType::Normal,
@@ -818,6 +821,7 @@ async fn disabling_every_mod_stops_new_mods_while_a_resource_pack_stays_on() {
 
 fn fabric_api_file() -> BundleFile {
     BundleFile {
+        url: None,
         enabled: true,
         hidden: false,
         file_type: BundleFileType::Normal,
@@ -940,6 +944,7 @@ async fn a_mod_every_bundle_ships_does_not_keep_a_disabled_bundle_taking_new_mod
 
 fn hidden_dependency_file() -> BundleFile {
     BundleFile {
+        url: None,
         enabled: true,
         hidden: true,
         file_type: BundleFileType::Normal,
@@ -1691,6 +1696,7 @@ async fn a_mod_unticked_at_onboarding_keeps_the_rest_of_the_bundle_opted_in() {
 #[tokio::test]
 async fn every_mod_unticked_at_onboarding_keeps_the_bundle_out_of_mods() {
     let optional_mod = BundleFile {
+        url: None,
         enabled: false,
         path: "mods/optional.jar".to_string(),
         kind: BundleFileKind::Managed {
@@ -1936,6 +1942,7 @@ const GITHUB_OLD_HASH: &str = "1111111111111111111111111111111111111111";
 /// The catalog has moved on to a newer release than the one installed
 fn github_mod_file() -> BundleFile {
     BundleFile {
+        url: None,
         enabled: true,
         hidden: false,
         file_type: BundleFileType::Normal,
@@ -3744,6 +3751,7 @@ async fn launch_install_joins_a_download_left_running() {
 
 fn pinned_to(version_id: &str) -> BundleFile {
     BundleFile {
+        url: None,
         kind: BundleFileKind::Managed {
             provider: ProviderId::Modrinth,
             project_id: PROJECT_ID.to_string(),

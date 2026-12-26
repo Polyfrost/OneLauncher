@@ -481,6 +481,7 @@ mod tests {
         use oneclient_content::packages::ContentType;
 
         let managed = |project_id: &str, enabled: bool| BundleFile {
+            url: None,
             enabled,
             hidden: false,
             path: format!("mods/{project_id}.jar"),

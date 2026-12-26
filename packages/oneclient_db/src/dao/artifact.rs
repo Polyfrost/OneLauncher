@@ -260,6 +260,48 @@ pub async fn list_artifact_paths(pool: &SqlitePool) -> Result<Vec<String>, sqlx:
     Ok(rows.into_iter().map(|(path,)| path).collect())
 }
 
+pub async fn insert_unsynced_release(
+    pool: &SqlitePool,
+    provider_id: i64,
+    project_id: &str,
+    version_id: &str,
+    hash: &str,
+    display_name: &str,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "INSERT INTO provider_releases (
+            provider, project_id, version_id, hash, display_name, display_version
+        )
+        VALUES (?1, ?2, ?3, ?4, ?5, ?3)
+        ON CONFLICT(provider, project_id, version_id) DO UPDATE SET hash = excluded.hash",
+    )
+    .bind(provider_id)
+    .bind(project_id)
+    .bind(version_id)
+    .bind(hash)
+    .bind(display_name)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+pub async fn delete_provider_release(
+    pool: &SqlitePool,
+    provider_id: i64,
+    project_id: &str,
+    version_id: &str,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "DELETE FROM provider_releases WHERE provider = ? AND project_id = ? AND version_id = ?",
+    )
+    .bind(provider_id)
+    .bind(project_id)
+    .bind(version_id)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 pub async fn upsert_provider_release(
     pool: &SqlitePool,
@@ -496,7 +538,8 @@ pub async fn list_releases_missing_dependencies(
 		SELECT DISTINCT
 			pr.provider as "provider!: i64",
 			pr.project_id,
-			pr.version_id
+			pr.version_id,
+			pr.hash
 		FROM cluster_artifacts ca
 		JOIN provider_releases pr ON pr.hash = ca.hash
 		WHERE ca.cluster_id = ? AND pr.dependencies_synced_at IS NULL

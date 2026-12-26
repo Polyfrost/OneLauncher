@@ -13,7 +13,7 @@ use crate::config::NetConfig;
 use crate::error::{RequestError, body_snippet};
 use crate::request::HttpRequest;
 use crate::response::{ResponseExt, ResponseOptions};
-use crate::resume::resumable_body;
+use crate::resume::{PieceMemory, resumable_body, send_first};
 
 const READ_TIMEOUT: std::time::Duration = if cfg!(test) {
     std::time::Duration::from_secs(4)
@@ -89,7 +89,7 @@ fn apply_curseforge_auth(
 }
 
 fn client_builder() -> ClientBuilder {
-    ClientBuilder::new()
+    let builder = ClientBuilder::new()
         .connect_timeout(std::time::Duration::from_secs(10))
         .read_timeout(READ_TIMEOUT)
         .timeout(std::time::Duration::from_mins(10))
@@ -99,7 +99,11 @@ fn client_builder() -> ClientBuilder {
             env!("CARGO_PKG_VERSION"),
             env!("CARGO_PKG_HOMEPAGE")
         ))
-        .no_hickory_dns()
+        .no_hickory_dns();
+    // Test servers use a self-signed certificate
+    #[cfg(test)]
+    let builder = builder.tls_danger_accept_invalid_certs(true);
+    builder
 }
 
 #[derive(Clone)]
@@ -108,6 +112,7 @@ pub struct RequestClient {
     http1: reqwest::Client,
     /// Built on first use, as only a stalled connection needs it
     unpooled: Arc<OnceLock<reqwest::Client>>,
+    pieces: PieceMemory,
     semaphore: Arc<Semaphore>,
     /// Shared across every clone so a settings save is visible to in-flight
     /// handles
@@ -138,6 +143,7 @@ impl RequestClient {
             client,
             http1,
             unpooled: Arc::default(),
+            pieces: PieceMemory::default(),
             semaphore: Arc::new(Semaphore::new(MAX_INFLIGHT_REQUESTS)),
             config: Arc::new(ArcSwap::from_pointee(config)),
         })
@@ -154,6 +160,10 @@ impl RequestClient {
             .pool_max_idle_per_host(0)
             .build()?;
         Ok(self.unpooled.get_or_init(|| client))
+    }
+
+    pub(crate) fn pieces(&self) -> &PieceMemory {
+        &self.pieces
     }
 
     #[tracing::instrument(level = "debug", skip_all)]
@@ -201,7 +211,17 @@ impl RequestClient {
             } else {
                 &self.client
             };
-            match http.execute(active_request).await {
+            let sent = match request.options.header_timeout {
+                Some(limit) => {
+                    let url = active_request.url().to_string();
+                    match tokio::time::timeout(limit, http.execute(active_request)).await {
+                        Ok(sent) => sent,
+                        Err(_elapsed) => return Err(RequestError::HeadersStalled { url }),
+                    }
+                }
+                None => http.execute(active_request).await,
+            };
+            match sent {
                 Ok(response) => {
                     let status = response.status();
                     let retryable = status.as_u16() == 429 || status.is_server_error();
@@ -226,13 +246,13 @@ impl RequestClient {
                     break response;
                 }
                 Err(err) => {
-                    if request.options.own_connection
-                        && !request.options.fresh_connection
+                    if (request.options.own_connection || request.options.fresh_connection)
                         && cloneable
                         && err.is_connect()
                         && !err.is_timeout()
                     {
                         request.options.own_connection = false;
+                        request.options.fresh_connection = false;
                         active_request = cloned_backup.as_ref().unwrap().try_clone().unwrap();
                         continue;
                     }
@@ -344,8 +364,15 @@ impl RequestClient {
                     options: next.options.clone(),
                 })
             });
-            let res = self.send(request).await?;
-            let status = res.status();
+            let res = match resume {
+                Some(_) => send_first(self, request, false).await?,
+                None => self.send(request).await?,
+            };
+            // A first piece from `send_first`, continued to the whole body below
+            let status = match res.status() {
+                StatusCode::PARTIAL_CONTENT if resume.is_some() => StatusCode::OK,
+                status => status,
+            };
             let headers = res.headers().clone();
             let url = res.url().to_string();
             let body = resumable_body(self, resume, res, false)

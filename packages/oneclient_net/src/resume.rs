@@ -1,9 +1,11 @@
-use std::time::Duration;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use futures_util::StreamExt;
 use futures_util::stream::{BoxStream, Stream, try_unfold};
-use reqwest::header::{CONTENT_ENCODING, CONTENT_RANGE, ETAG, RANGE};
+use reqwest::header::{ACCEPT_ENCODING, CONTENT_ENCODING, CONTENT_RANGE, ETAG, HeaderValue, RANGE};
 use reqwest::{Method, Response, StatusCode};
 
 use crate::error::RequestError;
@@ -16,16 +18,72 @@ pub(crate) const STALL_TIMEOUT: Duration = if cfg!(test) {
     Duration::from_secs(5)
 };
 
+/// Headers stuck behind a frozen TLS record never arrive, and asking again
+/// for the whole file freezes the same way
+pub(crate) const HEADER_TIMEOUT: Duration = if cfg!(test) {
+    Duration::from_millis(300)
+} else {
+    Duration::from_secs(10)
+};
+
 /// A connection that delivered less than this before stalling made no progress
 pub(crate) const MIN_PIECE: u64 = 4 * 1024;
+/// Small enough to fit in the first TLS record after the handshake
+const PROBE: u64 = MIN_PIECE;
 const MAX_PIECE: u64 = 1024 * 1024;
 const MAX_MISSES: u32 = 3;
 const FIRST_GROWTH_AFTER: u32 = 8;
+const REMEMBER_FOR: Duration = Duration::from_mins(10);
+
+#[derive(Debug, Clone, Copy)]
+struct Learned {
+    piece: u64,
+    grow_after: u32,
+    at: Instant,
+}
+
+/// Piece sizes learned per host, so each file on a freezing network doesn't
+/// wait out the same stalls again
+#[derive(Debug, Clone, Default)]
+pub(crate) struct PieceMemory(Arc<Mutex<HashMap<String, Learned>>>);
+
+impl PieceMemory {
+    fn get(&self, host: &str) -> Option<Learned> {
+        let mut hosts = self.0.lock().unwrap_or_else(|err| err.into_inner());
+        let learned = *hosts.get(host)?;
+        if learned.at.elapsed() < REMEMBER_FOR {
+            return Some(learned);
+        }
+        hosts.remove(host);
+        None
+    }
+
+    fn set(&self, host: &str, piece: Option<(u64, u32)>) {
+        let mut hosts = self.0.lock().unwrap_or_else(|err| err.into_inner());
+        match piece {
+            Some((piece, grow_after)) => {
+                hosts.insert(
+                    host.to_string(),
+                    Learned {
+                        piece,
+                        grow_after,
+                        at: Instant::now(),
+                    },
+                );
+            }
+            None => {
+                hosts.remove(host);
+            }
+        }
+    }
+}
 
 /// Some networks freeze every connection after the first few KB. Once two
 /// connections in a row freeze after about as many bytes, later requests ask
 /// for no more than that so they finish instead of each waiting out a stall.
-/// One stall alone only means a reconnect for the whole remainder
+/// One stall alone only means a reconnect for the whole remainder, unless it
+/// delivered next to nothing, as when the freeze hides a whole TLS record:
+/// then a small probe follows and grows from there
 #[derive(Debug)]
 pub(crate) struct FreezeTracker {
     piece: Option<u64>,
@@ -34,6 +92,8 @@ pub(crate) struct FreezeTracker {
     finished: u32,
     grow_after: u32,
     grown: bool,
+    thawed: bool,
+    memory: Option<(PieceMemory, String)>,
 }
 
 impl Default for FreezeTracker {
@@ -45,6 +105,8 @@ impl Default for FreezeTracker {
             finished: 0,
             grow_after: FIRST_GROWTH_AFTER,
             grown: false,
+            thawed: false,
+            memory: None,
         }
     }
 }
@@ -63,17 +125,22 @@ impl FreezeTracker {
     /// once too many in a row delivered next to nothing
     pub(crate) fn froze(&mut self, delivered: u64) -> bool {
         if delivered < MIN_PIECE {
-            return self.missed();
+            match self.piece {
+                None => {
+                    self.grow_after = 1;
+                    self.set_piece(PROBE);
+                }
+                Some(piece) if piece > PROBE => self.fall_back((piece / 2).max(PROBE)),
+                Some(_) => return self.missed(),
+            }
+            return true;
         }
         self.misses = 0;
         let previous = self.last_freeze.replace(delivered);
         if delivered >= MAX_PIECE {
             self.last_freeze = None;
         } else if self.piece.is_some() {
-            if self.grown {
-                self.grow_after = self.grow_after.saturating_mul(4);
-            }
-            self.set_piece(delivered);
+            self.fall_back(delivered);
         } else if previous.is_some_and(|previous| similar(previous, delivered)) {
             self.set_piece(delivered);
         }
@@ -94,12 +161,23 @@ impl FreezeTracker {
     /// New connections keep delivering next to nothing, so another one won't
     /// help and the current one should be waited out until its read times out
     pub(crate) fn exhausted(&self) -> bool {
-        self.misses >= MAX_MISSES
+        self.thawed || self.misses >= MAX_MISSES
+    }
+
+    /// Records a connection that was waited out and delivered again. Its
+    /// stalls are pauses, not freezes, so it isn't cut into pieces any more
+    pub(crate) fn thawed(&mut self) {
+        self.thawed = true;
+        self.piece = None;
+        self.remember(None);
     }
 
     /// Records a request limited to [`Self::piece`] that arrived whole. After
     /// enough of them the pieces double, in case the network got better
     pub(crate) fn finished_piece(&mut self) {
+        if self.thawed {
+            return;
+        }
         self.misses = 0;
         self.grown = false;
         let Some(piece) = self.piece else {
@@ -107,16 +185,48 @@ impl FreezeTracker {
         };
         self.finished += 1;
         if self.finished >= self.grow_after && piece < MAX_PIECE {
-            self.piece = Some((piece * 2).min(MAX_PIECE));
+            let piece = (piece * 2).min(MAX_PIECE);
+            self.piece = Some(piece);
             self.finished = 0;
             self.grown = true;
+            self.remember((piece < MAX_PIECE).then_some((piece, self.grow_after)));
         }
+    }
+
+    /// A piece that froze after growing is grown more slowly from then on
+    fn fall_back(&mut self, piece: u64) {
+        if self.grown {
+            self.grow_after = (self.grow_after.saturating_mul(4)).max(FIRST_GROWTH_AFTER);
+        }
+        self.set_piece(piece);
     }
 
     fn set_piece(&mut self, piece: u64) {
         self.piece = Some(piece);
         self.finished = 0;
         self.grown = false;
+        self.remember(Some((piece, self.grow_after)));
+    }
+
+    fn remember(&self, piece: Option<(u64, u32)>) {
+        if let Some((memory, host)) = &self.memory {
+            memory.set(host, piece);
+        }
+    }
+
+    /// Starts from what earlier requests to the same host learned
+    pub(crate) fn for_url(client: &RequestClient, url: &reqwest::Url) -> Self {
+        let Some(host) = url.host_str() else {
+            return Self::default();
+        };
+        let memory = client.pieces().clone();
+        let learned = memory.get(host);
+        Self {
+            piece: learned.map(|learned| learned.piece),
+            grow_after: learned.map_or(FIRST_GROWTH_AFTER, |learned| learned.grow_after),
+            memory: Some((memory, host.to_string())),
+            ..Self::default()
+        }
     }
 }
 
@@ -145,10 +255,95 @@ pub(crate) fn served_range(response: &Response) -> Option<(u64, u64)> {
     Some((first.parse().ok()?, total.parse().ok()?))
 }
 
+/// Length of the whole file, also for a partial response
+pub(crate) fn full_length(response: &Response) -> Option<u64> {
+    match served_range(response) {
+        Some((_, total)) => Some(total),
+        None => response.content_length(),
+    }
+}
+
 /// Compression weakens an `ETag` without the content behind it changing
 fn etag(response: &Response) -> Option<String> {
     let value = response.headers().get(ETAG)?.to_str().ok()?;
     Some(value.strip_prefix("W/").unwrap_or(value).to_string())
+}
+
+/// `request` limited to `piece` bytes from `from`, or all from there, on a
+/// connection of its own
+fn range_request(original: &HttpRequest, from: u64, piece: Option<u64>) -> Option<HttpRequest> {
+    let mut request = original.request.try_clone()?;
+    let range = match piece {
+        Some(piece) => format!("bytes={from}-{}", from + piece - 1),
+        None => format!("bytes={from}-"),
+    };
+    let headers = request.headers_mut();
+    headers.insert(RANGE, range.parse().ok()?);
+    // Offsets count decoded bytes
+    headers.insert(ACCEPT_ENCODING, HeaderValue::from_static("identity"));
+    let mut options = original.options.clone().fresh_connection(true);
+    options.header_timeout = Some(HEADER_TIMEOUT);
+    Some(HttpRequest { request, options })
+}
+
+/// Sends a GET whose body is then read with [`resumable_body`], which
+/// carries on from a partial answer to it. A host whose connections were seen
+/// freezing, or whose headers don't arrive in time, is asked for a small
+/// first piece on a fresh connection instead
+pub(crate) async fn send_first(
+    client: &RequestClient,
+    mut request: HttpRequest,
+    verified: bool,
+) -> Result<Response, RequestError> {
+    let probe_from = (request.request.method() == Method::GET
+        && !request.request.headers().contains_key(RANGE))
+    .then(|| request.request.try_clone())
+    .flatten();
+    let Some(probe_from) = probe_from else {
+        return client.send(request).await;
+    };
+    let original = HttpRequest {
+        request: probe_from,
+        options: request.options.clone(),
+    };
+    let mut freezes = FreezeTracker::for_url(client, request.request.url());
+    if freezes.piece().is_none() {
+        request.options.header_timeout = Some(HEADER_TIMEOUT);
+        match client.send(request).await {
+            Err(RequestError::HeadersStalled { url }) => {
+                tracing::info!(%url, "response headers stalled, asking for a small piece");
+                freezes.froze(0);
+            }
+            sent => return sent,
+        }
+    }
+    loop {
+        let Some(probe) = range_request(&original, 0, freezes.piece()) else {
+            return client.send(original).await;
+        };
+        match client.send(probe).await {
+            Err(err @ RequestError::HeadersStalled { .. }) => {
+                if !freezes.froze(0) {
+                    return Err(err);
+                }
+                tokio::time::sleep(resume_delay(freezes.misses())).await;
+            }
+            Ok(response) if response.status() == StatusCode::PARTIAL_CONTENT => {
+                // Only a body known to be the same file can be stitched together
+                let usable = served_range(&response).is_some_and(|(first, _)| first == 0)
+                    && (verified || etag(&response).is_some());
+                if !usable {
+                    return Err(RequestError::IncompleteBody {
+                        source_desc: format!("{} (unusable range)", response.url()),
+                        expected: 0,
+                        actual: 0,
+                    });
+                }
+                return Ok(response);
+            }
+            sent => return sent,
+        }
+    }
 }
 
 struct ResumableBody {
@@ -167,9 +362,17 @@ struct ResumableBody {
     freezes: FreezeTracker,
 }
 
+enum Opened {
+    New,
+    /// The stream that stalled delivered again before a new one was ready
+    Recovered(Bytes),
+    Failed,
+}
+
 /// The body of `response`, which carries on from the last byte on a new
 /// connection when it stalls. `request` is the one that was answered, `None`
-/// turns resuming off.
+/// turns resuming off. A partial `response` from byte 0, as [`send_first`]
+/// may return, is continued to the end of the file.
 ///
 /// Without `verified`, which promises that the caller checks a hash, only a
 /// body whose `ETag` still matches is continued
@@ -180,14 +383,19 @@ pub(crate) fn resumable_body(
     verified: bool,
 ) -> impl Stream<Item = Result<Bytes, RequestError>> + Send + use<> {
     let etag = etag(&response);
+    let total = served_range(&response)
+        .filter(|(first, _)| *first == 0)
+        .map(|(_, total)| total);
     let request = request.filter(|request| {
-        response.status() == StatusCode::OK
+        (response.status() == StatusCode::OK || total.is_some())
             && request.request.method() == Method::GET
             && !request.request.headers().contains_key(RANGE)
             && (verified || etag.is_some())
     });
     let body = ResumableBody {
+        freezes: FreezeTracker::for_url(client, response.url()),
         client: client.clone(),
+        total: total.filter(|_| request.is_some()),
         request,
         verified,
         etag,
@@ -195,8 +403,6 @@ pub(crate) fn resumable_body(
         stream: response.bytes_stream().boxed(),
         got: 0,
         opened_at: 0,
-        total: None,
-        freezes: FreezeTracker::default(),
     };
     try_unfold(body, |mut body| async move {
         Ok(body.next().await?.map(|chunk| (chunk, body)))
@@ -209,15 +415,22 @@ impl ResumableBody {
             let item = if self.request.is_some() && !self.freezes.exhausted() {
                 match tokio::time::timeout(STALL_TIMEOUT, self.stream.next()).await {
                     Ok(item) => item,
-                    Err(_stalled) => {
-                        if !self.resume().await? {
+                    Err(_stalled) => match self.resume(true).await? {
+                        Opened::New => continue,
+                        Opened::Recovered(chunk) => Some(Ok(chunk)),
+                        Opened::Failed => {
                             self.request = None;
+                            continue;
                         }
-                        continue;
-                    }
+                    },
                 }
             } else {
-                self.stream.next().await
+                let waited = Instant::now();
+                let item = self.stream.next().await;
+                if self.freezes.exhausted() && waited.elapsed() >= STALL_TIMEOUT {
+                    self.freezes.thawed();
+                }
+                item
             };
 
             match item {
@@ -226,7 +439,7 @@ impl ResumableBody {
                     return Ok(Some(chunk));
                 }
                 Some(Err(err)) => {
-                    if !self.resume().await? {
+                    if !matches!(self.resume(false).await?, Opened::New) {
                         return Err(err.into());
                     }
                 }
@@ -238,7 +451,7 @@ impl ResumableBody {
                         return Err(self.incomplete());
                     }
                     self.freezes.finished_piece();
-                    if !self.open().await {
+                    if !matches!(self.open(false).await, Opened::New) {
                         return Err(self.incomplete());
                     }
                 }
@@ -246,15 +459,15 @@ impl ResumableBody {
         }
     }
 
-    /// `Ok(false)` when the body can't be continued from where it stopped
-    async fn resume(&mut self) -> Result<bool, RequestError> {
+    /// `alive` when the current stream may still deliver
+    async fn resume(&mut self, alive: bool) -> Result<Opened, RequestError> {
         if self.request.is_none() {
-            return Ok(false);
+            return Ok(Opened::Failed);
         }
         if !self.freezes.froze(self.got - self.opened_at) {
             return Err(self.incomplete());
         }
-        Ok(self.open().await)
+        Ok(self.open(alive).await)
     }
 
     fn incomplete(&self) -> RequestError {
@@ -266,53 +479,65 @@ impl ResumableBody {
     }
 
     /// Leaves the current stream in place unless the server continues the same
-    /// file where it stopped
-    async fn open(&mut self) -> bool {
-        loop {
-            let Some(request) = self.range_request() else {
-                return false;
-            };
-            match self.client.send(request).await {
-                Ok(response) => {
-                    let Some(total) = self.continues(&response) else {
-                        return false;
-                    };
-                    if self.total.is_none() {
-                        tracing::info!(
-                            url = %self.url,
-                            got = self.got,
-                            total,
-                            "response body stopped, resuming on a new connection"
-                        );
-                    }
-                    self.total = Some(total);
-                    self.opened_at = self.got;
-                    self.stream = response.bytes_stream().boxed();
-                    return true;
-                }
-                Err(RequestError::ReqwestError(err)) if worth_resuming(&err) => {
-                    if !self.freezes.missed() {
-                        return false;
-                    }
-                    tokio::time::sleep(resume_delay(self.freezes.misses())).await;
-                }
-                Err(_) => return false,
-            }
-        }
-    }
-
-    fn range_request(&self) -> Option<HttpRequest> {
-        let original = self.request.as_ref()?;
-        let mut request = original.request.try_clone()?;
-        let range = match self.freezes.piece() {
-            Some(piece) => format!("bytes={}-{}", self.got, self.got + piece - 1),
-            None => format!("bytes={}-", self.got),
+    /// file where it stopped. While a new connection opens the current stream
+    /// is still read, or its read timeout would end it if it recovers
+    async fn open(&mut self, mut alive: bool) -> Opened {
+        let Some(original) = self.request.as_ref() else {
+            return Opened::Failed;
         };
-        request.headers_mut().insert(RANGE, range.parse().ok()?);
-        Some(HttpRequest {
-            request,
-            options: original.options.clone().fresh_connection(true),
-        })
+        let (client, got, freezes) = (&self.client, self.got, &mut self.freezes);
+        let response = {
+            let connect = async {
+                loop {
+                    let request = range_request(original, got, freezes.piece())?;
+                    match client.send(request).await {
+                        Ok(response) => return Some(response),
+                        Err(RequestError::HeadersStalled { .. }) => {
+                            if !freezes.froze(0) {
+                                return None;
+                            }
+                        }
+                        Err(RequestError::ReqwestError(err)) if worth_resuming(&err) => {
+                            if !freezes.missed() {
+                                return None;
+                            }
+                        }
+                        Err(_) => return None,
+                    }
+                    if freezes.misses() > 0 {
+                        tokio::time::sleep(resume_delay(freezes.misses())).await;
+                    }
+                }
+            };
+            let mut connect = std::pin::pin!(connect);
+            loop {
+                tokio::select! {
+                    response = &mut connect => break response,
+                    item = self.stream.next(), if alive => match item {
+                        Some(Ok(chunk)) => return Opened::Recovered(chunk),
+                        _ => alive = false,
+                    },
+                }
+            }
+        };
+        let Some(response) = response else {
+            return Opened::Failed;
+        };
+        let Some(total) = self.continues(&response) else {
+            return Opened::Failed;
+        };
+        if self.total.is_none() {
+            tracing::info!(
+                url = %self.url,
+                got = self.got,
+                total,
+                "response body stopped, resuming on a new connection"
+            );
+        }
+        self.total = Some(total);
+        self.opened_at = self.got;
+        self.stream = response.bytes_stream().boxed();
+        Opened::New
     }
 
     fn continues(&self, response: &Response) -> Option<u64> {
@@ -355,6 +580,9 @@ mod tests {
         let mut freezes = FreezeTracker::default();
         assert!(freezes.froze(16 * 1024));
         assert!(freezes.froze(16 * 1024));
+        while freezes.piece() != Some(PROBE) {
+            assert!(freezes.froze(0));
+        }
         for _ in 0..MAX_MISSES {
             assert!(!freezes.exhausted());
             assert!(freezes.froze(0));

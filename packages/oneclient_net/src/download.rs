@@ -14,8 +14,8 @@ use crate::error::RequestError;
 use crate::request::{HttpRequest, RequestOptions};
 use crate::response::{ResponseNotifyOptions, ResponseOptions, with_progress};
 use crate::resume::{
-    FreezeTracker, MIN_PIECE, STALL_TIMEOUT, resumable_body, resume_delay, served_range,
-    worth_resuming,
+    FreezeTracker, HEADER_TIMEOUT, MIN_PIECE, STALL_TIMEOUT, full_length, resumable_body,
+    resume_delay, send_first, served_range, worth_resuming,
 };
 use crate::service::RequestClient;
 
@@ -73,6 +73,7 @@ fn worth_retrying(err: &RequestError) -> bool {
     matches!(
         err,
         RequestError::ReqwestError(_)
+            | RequestError::HeadersStalled { .. }
             | RequestError::HashMismatch { .. }
             | RequestError::IncompleteBody { .. }
     )
@@ -197,7 +198,12 @@ async fn download_attempt(
     }
 
     let started = Instant::now();
-    let response = client.send(file_request(url, headers, None)?).await?;
+    let request = file_request(url, headers, None)?;
+    let response = if allow_ranged {
+        send_first(client, request, expected.is_some()).await?
+    } else {
+        client.send(request).await?
+    };
     let version = response.version();
     let remote = response.remote_addr();
 
@@ -214,13 +220,14 @@ async fn download_attempt(
 
     if allow_ranged
         && let Some(expected) = expected
-        && let Some(length) = response.content_length()
+        && let Some(length) = full_length(&response)
         && length >= RESUMABLE_MIN_SIZE
         && (expected_size == 0 || expected_size == length)
-        && response
-            .headers()
-            .get(ACCEPT_RANGES)
-            .is_some_and(|value| value.as_bytes().eq_ignore_ascii_case(b"bytes"))
+        && (served_range(&response).is_some()
+            || response
+                .headers()
+                .get(ACCEPT_RANGES)
+                .is_some_and(|value| value.as_bytes().eq_ignore_ascii_case(b"bytes")))
     {
         return download_ranged(
             client, events, url, headers, dest, expected, length, response, notify,
@@ -232,7 +239,7 @@ async fn download_attempt(
     let declared = if expected_size > 0 {
         Some(expected_size)
     } else {
-        response.content_length()
+        full_length(&response)
     };
     let total = declared.unwrap_or(0).max(1);
 
@@ -244,7 +251,7 @@ async fn download_attempt(
     } else {
         None
     };
-    let length = response.content_length().unwrap_or(0).max(1);
+    let length = full_length(&response).unwrap_or(0).max(1);
     let stream = with_progress(
         resumable_body(client, resume, response, expected.is_some()),
         length,
@@ -458,7 +465,7 @@ async fn download_part(
     let mut first = first;
     let mut reconnects = 0u32;
     let mut drops = 0u32;
-    let mut freezes = FreezeTracker::default();
+    let mut freezes = FreezeTracker::for_url(client, &url.parse()?);
     let mut froze_before = false;
     let mut last_report = Instant::now();
     while got < wanted {
@@ -470,8 +477,19 @@ async fn download_part(
             None => {
                 let mut request = file_request(url, headers, Some((start + got, start + until)))?;
                 request.options.fresh_connection = reconnects > 0 || drops > 0 || froze_before;
+                if (froze_before || freezes.piece().is_some()) && !freezes.exhausted() {
+                    request.options.header_timeout = Some(HEADER_TIMEOUT);
+                }
                 let response = match client.send(request).await {
                     Ok(response) => response,
+                    Err(err @ RequestError::HeadersStalled { .. }) => {
+                        froze_before = true;
+                        if !freezes.froze(0) {
+                            return Err(err);
+                        }
+                        tracing::debug!(%url, start, end, got, piece = ?freezes.piece(), "range headers stalled, asking for less");
+                        continue;
+                    }
                     Err(RequestError::ReqwestError(err))
                         if drops < MAX_PART_RESUMES && worth_resuming(&err) =>
                     {
@@ -497,6 +515,10 @@ async fn download_part(
             }
         };
 
+        // A first piece from `send_first` is shorter than asked for
+        let until = response
+            .content_length()
+            .map_or(until, |served| until.min(got + served));
         let mut stream = response.bytes_stream();
         let mut window_start = Instant::now();
         let mut window_bytes = 0u64;
@@ -521,6 +543,9 @@ async fn download_part(
                     break;
                 }
                 Ok(Some(Ok(chunk))) => {
+                    if freezes.exhausted() && last_byte.elapsed() >= STALL_TIMEOUT {
+                        freezes.thawed();
+                    }
                     let take = chunk.len().min((until - got) as usize);
                     writer
                         .write_all(&chunk[..take])
@@ -676,7 +701,10 @@ async fn fetch_attempt(
         .then(|| request.try_clone())
         .flatten()
         .map(HttpRequest::from);
-    let response = client.send(request).await?;
+    let response = match resume {
+        Some(_) => send_first(client, request.into(), true).await?,
+        None => client.send(request).await?,
+    };
 
     let status = response.status();
     if !status.is_success() {
@@ -691,7 +719,7 @@ async fn fetch_attempt(
     let options = ResponseOptions {
         notify: progress.cloned().map(ResponseNotifyOptions::grouped),
     };
-    let length = response.content_length().unwrap_or(0).max(1);
+    let length = full_length(&response).unwrap_or(0).max(1);
     let stream = with_progress(
         resumable_body(client, resume, response, true),
         length,
@@ -808,7 +836,7 @@ mod tests {
                     let mut socket = reader.into_inner();
                     let _ = socket.write_all(head.as_bytes()).await;
                     if stall_probe && range.is_none() {
-                        let _ = socket.write_all(&slice[..1000]).await;
+                        let _ = socket.write_all(&slice[..2 * MIN_PIECE as usize]).await;
                         tokio::time::sleep(Duration::from_secs(3600)).await;
                         return;
                     }
@@ -1011,7 +1039,9 @@ mod tests {
         let _ = tokio::fs::remove_file(&dest).await;
         finished.expect("kept reconnecting").unwrap();
         assert!(written.unwrap() == *body);
-        assert_eq!(ranged_hits.load(Ordering::Relaxed), 3);
+        // A probe and three replacements, then the one waited out shows the
+        // stalls are pauses and the rest comes in one request
+        assert_eq!(ranged_hits.load(Ordering::Relaxed), 5);
     }
 
     #[tokio::test]
@@ -1618,9 +1648,10 @@ mod tests {
         let result = download_to_temp("starved", &url, &body).await;
 
         assert!(result.is_err());
-        // Three replacements after the first freeze and one that is waited
-        // out, then three for the second attempt
-        assert_eq!(hits.ranged.load(Ordering::Relaxed), 7);
+        // A probe and three replacements after the first freeze and one that
+        // is waited out, then the remembered probe size, two replacements and
+        // one waited out for the second attempt
+        assert_eq!(hits.ranged.load(Ordering::Relaxed), 9);
     }
 
     #[tokio::test]
@@ -1675,7 +1706,11 @@ mod tests {
             .await
             .unwrap();
         assert!(fetched == *body);
-        assert_eq!(hits.whole.load(Ordering::Relaxed), 2);
+        assert_eq!(
+            hits.whole.load(Ordering::Relaxed),
+            1,
+            "the piece size learned for the host was not reused"
+        );
     }
 
     #[tokio::test]
@@ -1735,5 +1770,157 @@ mod tests {
         assert!(written == *body);
         assert_eq!(hits.whole.load(Ordering::Relaxed), 1);
         assert_eq!(hits.ranged.load(Ordering::Relaxed), 0);
+    }
+
+    /// Lets `left` bytes reach the client, counting the TLS handshake and
+    /// record framing, then goes silent
+    struct WireCutoff {
+        socket: std::net::TcpStream,
+        left: usize,
+        frozen: Arc<AtomicUsize>,
+    }
+
+    impl std::io::Read for WireCutoff {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            std::io::Read::read(&mut self.socket, buf)
+        }
+    }
+
+    impl std::io::Write for WireCutoff {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            if self.left == 0 {
+                self.frozen.fetch_add(1, Ordering::Relaxed);
+                std::thread::sleep(Duration::from_secs(30));
+                return Err(std::io::ErrorKind::TimedOut.into());
+            }
+            let sent = std::io::Write::write(&mut self.socket, &buf[..buf.len().min(self.left)])?;
+            self.left -= sent;
+            Ok(sent)
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            std::io::Write::flush(&mut self.socket)
+        }
+    }
+
+    /// HTTPS whose every connection freezes after `cutoff` wire bytes. With
+    /// `split_head` the headers go in a TLS record of their own, otherwise
+    /// they share the first one with up to 16 KB of body
+    fn serve_tls_cutoff(
+        body: Arc<Vec<u8>>,
+        cutoff: usize,
+        split_head: bool,
+    ) -> (String, Arc<AtomicUsize>) {
+        use std::io::{BufRead, Write};
+
+        use rustls::pki_types::{CertificateDer, PrivatePkcs8KeyDer};
+
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let config = rustls::ServerConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(
+                vec![CertificateDer::from(&include_bytes!("testdata/cert.der")[..]).into_owned()],
+                PrivatePkcs8KeyDer::from(include_bytes!("testdata/key.der").to_vec()).into(),
+            )
+            .unwrap();
+        let config = Arc::new(config);
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let frozen = Arc::new(AtomicUsize::new(0));
+        let counted = frozen.clone();
+        std::thread::spawn(move || {
+            for socket in listener.incoming().flatten() {
+                let (body, config, frozen) = (body.clone(), config.clone(), counted.clone());
+                std::thread::spawn(move || {
+                    let connection = rustls::ServerConnection::new(config).unwrap();
+                    let wire = WireCutoff {
+                        socket,
+                        left: cutoff,
+                        frozen,
+                    };
+                    let mut tls = rustls::StreamOwned::new(connection, wire);
+                    let mut range = None;
+                    {
+                        let mut reader = std::io::BufReader::new(&mut tls);
+                        loop {
+                            let mut line = String::new();
+                            if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                                return;
+                            }
+                            let line = line.trim_end().to_ascii_lowercase();
+                            if line.is_empty() {
+                                break;
+                            }
+                            if let Some(spec) = line.strip_prefix("range: bytes=") {
+                                let (a, b) = spec.split_once('-').unwrap();
+                                let last = b.parse().unwrap_or(usize::MAX).min(body.len() - 1);
+                                range = Some((a.parse::<usize>().unwrap(), last));
+                            }
+                        }
+                    }
+                    let (status, slice) = match range {
+                        Some((a, b)) => (
+                            format!(
+                                "206 Partial Content\r\nContent-Range: bytes {a}-{b}/{}",
+                                body.len()
+                            ),
+                            &body[a..=b],
+                        ),
+                        None => ("200 OK".to_string(), &body[..]),
+                    };
+                    let head = format!(
+                        "HTTP/1.1 {status}\r\nContent-Length: {}\r\nAccept-Ranges: bytes\r\nETag: \"v1\"\r\nConnection: close\r\n\r\n",
+                        slice.len()
+                    );
+                    let mut out = head.into_bytes();
+                    if split_head {
+                        let _ = tls.write_all(&out).and_then(|()| tls.flush());
+                        out.clear();
+                    }
+                    out.extend_from_slice(slice);
+                    let _ = tls.write_all(&out).and_then(|()| tls.flush());
+                });
+            }
+        });
+        (format!("https://127.0.0.1:{}/file", addr.port()), frozen)
+    }
+
+    #[tokio::test]
+    async fn files_download_when_a_frozen_tls_record_hides_the_response() {
+        for split_head in [false, true] {
+            for (name, len) in [
+                ("tls-small", 80 * 1024 + 7),
+                ("tls-resumable", RESUMABLE_MIN_SIZE as usize + 12345),
+            ] {
+                let body = patterned(len);
+                let (url, frozen) = serve_tls_cutoff(body.clone(), 16 * 1024, split_head);
+
+                let written = download_to_temp(name, &url, &body).await;
+
+                assert!(written.unwrap() == *body, "{name}, split head {split_head}");
+                assert!(frozen.load(Ordering::Relaxed) > 0);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn fetches_finish_when_a_frozen_tls_record_hides_the_response() {
+        let text = "x".repeat(60 * 1024);
+        let body = Arc::new(serde_json::to_vec(&text).unwrap());
+        let (url, frozen) = serve_tls_cutoff(body, 16 * 1024, false);
+        let client = RequestClient::new(crate::config::NetConfig::default()).unwrap();
+
+        let json: String = tokio::time::timeout(
+            Duration::from_secs(20),
+            client.send_as(reqwest::Request::new(Method::GET, url.parse().unwrap())),
+        )
+        .await
+        .expect("the fetch hung")
+        .unwrap();
+
+        assert!(json == text);
+        assert!(frozen.load(Ordering::Relaxed) > 0);
     }
 }

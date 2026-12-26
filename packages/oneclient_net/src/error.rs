@@ -63,6 +63,9 @@ pub enum RequestError {
         actual: u64,
     },
 
+    #[error("{url} sent no response headers in time")]
+    HeadersStalled { url: String },
+
     #[error(
         "OneClient did not contact {url} because the Terms of Service and Privacy Policy were \
          declined. Accept them in Settings to turn Polyfrost services back on."

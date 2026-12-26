@@ -7,7 +7,7 @@ use crate::components::{Icon, IconType, TooltipPlacement};
 use crate::hooks::{use_clusters, use_dispatch, use_launcher};
 use crate::i18n::tf;
 use crate::state::{AppChannel, GameState, LauncherInit};
-use crate::theme::{self, colors, rounded};
+use crate::theme::{colors, rounded};
 use crate::ui::border_all_color;
 use crate::view::app::{launch_button_state, launch_syncing, shared_dir_taken};
 
@@ -178,7 +178,8 @@ impl Component for InstancePlay {
                     (_, true) => 176,
                     _ => 148,
                 };
-                theme::glass::panel(face, &theme, INSTANCE_PLAY_PX / 2., tint.with_a(alpha))
+                // A plain fill: a list shows one per card, and glass redraws what's behind each
+                face.corner_radius(radius).background(tint.with_a(alpha))
             }
             Look::Pixel | Look::GlassAccent => face.corner_radius(radius).background(accent_fill),
             Look::Accent => face.corner_radius(radius).background(accent_fill).shadow(

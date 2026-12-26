@@ -1034,13 +1034,14 @@ impl NotificationState {
         });
     }
 
-    /// Keeps only the newest Undo offers of an instance
+    /// Keeps only the newest Undo offers of an instance, and any that is running, so its
+    /// result can still be shown
     pub fn trim_cluster_undos(&mut self, inbox: &mut Vec<InboxEntry>, cluster_id: i64) {
         let mut ids: Vec<u64> = inbox
             .iter()
             .filter(|entry| {
                 entry.actions.iter().any(
-                    |action| matches!(&action.kind, NotificationActionKind::UndoInstall(undo, _) if undo.cluster_id == cluster_id),
+                    |action| matches!(&action.kind, NotificationActionKind::UndoInstall(undo, _) if undo.cluster_id == cluster_id && !undo.is_claimed()),
                 )
             })
             .map(|entry| entry.id)

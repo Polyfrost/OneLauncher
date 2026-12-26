@@ -36,6 +36,12 @@ impl InstallUndo {
         !self.claimed.swap(true, Ordering::AcqRel)
     }
 
+    /// Whether it's being undone right now
+    #[must_use]
+    pub fn is_claimed(&self) -> bool {
+        self.claimed.load(Ordering::Acquire)
+    }
+
     pub fn release(&self) {
         self.claimed.store(false, Ordering::Release);
     }

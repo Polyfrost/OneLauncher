@@ -222,6 +222,15 @@ impl DialogFocusPlugin {
             return;
         };
         let current = *window.platform.focused_accessibility_id.peek();
+        // This runs on every redraw. Dialogs only open or close with a tree update, so until
+        // the focus moves or a Tab waits there is nothing to do.
+        if accessibility_updated
+            && window.focus_request.waiting.is_none()
+            && window.observed_focus == Some(current)
+            && !self.tabs.borrow().contains_key(&id)
+        {
+            return;
+        }
         window.focus_request.observe(current, accessibility_updated);
         let previous = window.observed_focus.replace(current);
         let registered = mounted_dialogs(id);

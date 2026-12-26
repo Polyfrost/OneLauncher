@@ -297,4 +297,5 @@ pub enum Signal {
     JavaChanged,
     /// Initial background sync finished
     SyncComplete,
+    DiscordAccessDenied,
 }

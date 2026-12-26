@@ -4989,6 +4989,7 @@ dependencies = [
  "chrono",
  "discord-rich-presence",
  "oneclient_common",
+ "sysinfo",
  "tokio",
  "tracing",
  "tracing-subscriber",

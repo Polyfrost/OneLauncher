@@ -261,7 +261,7 @@ pub async fn list_artifact_paths(pool: &SqlitePool) -> Result<Vec<String>, sqlx:
 }
 
 /// Records a release of which only the file is known, for the dependency
-/// backfill to complete. A release that is already stored stays as it is
+/// backfill to complete. One that is already stored keeps its details
 pub async fn insert_unsynced_release(
     pool: &SqlitePool,
     provider_id: i64,
@@ -275,13 +275,30 @@ pub async fn insert_unsynced_release(
             provider, project_id, version_id, hash, display_name, display_version
         )
         VALUES (?1, ?2, ?3, ?4, ?5, ?3)
-        ON CONFLICT(provider, project_id, version_id) DO NOTHING",
+        ON CONFLICT(provider, project_id, version_id) DO UPDATE SET hash = excluded.hash",
     )
     .bind(provider_id)
     .bind(project_id)
     .bind(version_id)
     .bind(hash)
     .bind(display_name)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+pub async fn delete_provider_release(
+    pool: &SqlitePool,
+    provider_id: i64,
+    project_id: &str,
+    version_id: &str,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "DELETE FROM provider_releases WHERE provider = ? AND project_id = ? AND version_id = ?",
+    )
+    .bind(provider_id)
+    .bind(project_id)
+    .bind(version_id)
     .execute(pool)
     .await?;
     Ok(())

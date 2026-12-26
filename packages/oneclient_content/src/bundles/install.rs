@@ -31,7 +31,7 @@ use oneclient_common::domain::{ContentType, GameLoader, ProviderId};
 use oneclient_events::{GroupedProgressChild, GroupedProgressSession, TaskCategory, TaskPhase};
 use oneclient_net::RequestError;
 
-pub(crate) fn is_base62(s: &str) -> bool {
+fn is_base62(s: &str) -> bool {
     !s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric())
 }
 
@@ -520,13 +520,22 @@ async fn local_bundle_version(
         )
         .await;
     }
-    let release = artifact_dao::get_release_by_hash(&ctx.db, &polyio::normalize_hash(sha1))
+    let hash = polyio::normalize_hash(sha1);
+    let named = artifact_dao::get_provider_release(&ctx.db, provider as i64, project_id, version_id)
         .await
         .ok()
         .flatten()
-        .filter(|release| {
-            release.provider == provider as i64 && release.project_id == project_id
-        })?;
+        .filter(|release| release.hash == hash);
+    let release = match named {
+        Some(release) => release,
+        None => artifact_dao::get_release_by_hash(&ctx.db, &hash)
+            .await
+            .ok()
+            .flatten()
+            .filter(|release| {
+                release.provider == provider as i64 && release.project_id == project_id
+            })?,
+    };
     let version = crate::packages::metadata_cache::cached_version_detail(
         ctx,
         provider,

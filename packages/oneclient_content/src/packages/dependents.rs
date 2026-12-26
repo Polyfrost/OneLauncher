@@ -25,7 +25,6 @@ use oneclient_common::domain::ProviderId;
 use oneclient_db::dao::artifact as artifact_dao;
 use oneclient_db::models::UnsyncedReleaseRow;
 
-use crate::bundles::install::is_base62;
 use crate::ctx::ContentCtx;
 use crate::error::ContentResult;
 use crate::packages::metadata_cache::read_cached_package_meta;
@@ -250,11 +249,7 @@ pub async fn ensure_cluster_dependencies(cluster_id: i64, ctx: &ContentCtx) -> C
 			// asking it would store "no dependencies" and mark the release
 			// done.
 			let version = match fetch_version(provider, &release, ctx).await {
-				// Kept under the id it is stored by, which can be a version number
-				Ok(version) => VersionDetail {
-					version_id: release.version_id.clone(),
-					..version
-				},
+				Ok(version) => version,
 				Err(err) => {
 					tracing::debug!(
 						project_id = %release.project_id,
@@ -266,9 +261,20 @@ pub async fn ensure_cluster_dependencies(cluster_id: i64, ctx: &ContentCtx) -> C
 				}
 			};
 
-			if let Err(err) =
-				store_release(provider, &release.project_id, &version, &release.hash, ctx).await
-			{
+			let stored = async {
+				store_release(provider, &release.project_id, &version, &release.hash, ctx).await?;
+				if version.version_id != release.version_id {
+					artifact_dao::delete_provider_release(
+						&ctx.db,
+						release.provider,
+						&release.project_id,
+						&release.version_id,
+					)
+					.await?;
+				}
+				ContentResult::Ok(())
+			};
+			if let Err(err) = stored.await {
 				tracing::warn!(
 					project_id = %release.project_id,
 					%err,
@@ -344,17 +350,19 @@ async fn fetch_version(
 	release: &UnsyncedReleaseRow,
 	ctx: &ContentCtx,
 ) -> ContentResult<VersionDetail> {
-	// Bundles can name a file by its version number, which can't be looked up
-	if !is_base62(&release.version_id)
-		&& let Some((found, version)) = ctx.providers.lookup_version(&release.hash, ctx).await?
-		&& found == provider
-	{
-		return Ok(version);
-	}
-	ctx.providers
+	let by_id = ctx
+		.providers
 		.get(provider)?
 		.get_version(&release.project_id, &release.version_id, ctx)
-		.await
+		.await;
+	if by_id.is_ok() {
+		return by_id;
+	}
+	// Bundles can name a file by its version number, which only its hash finds
+	match ctx.providers.lookup_version(&release.hash, ctx).await {
+		Ok(Some((found, version))) if found == provider => Ok(version),
+		_ => by_id,
+	}
 }
 
 /// The keys the walk starts from, and the artifacts that are the target itself

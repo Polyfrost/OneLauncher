@@ -158,6 +158,8 @@ impl Component for Clusters {
         let show_create = use_state(|| false);
         let mut selected = use_state(|| None::<GridSelection>);
         let mut selected_cluster = use_state(|| None::<i64>);
+        let last_press = use_state(|| None::<(GridSelection, std::time::Instant)>);
+        let dispatch = use_dispatch();
         let mut filter = use_state(|| Filter::All);
         let query = use_state(String::new);
         let loaders = use_state(Vec::<String>::new);
@@ -340,7 +342,18 @@ impl Component for Clusters {
                     (true, Some(c), _) | (_, _, [c]) => cluster_caption(c),
                     _ => tf("oneclient.clusters.page.instance_count", &[&list.len()]),
                 };
+                // a line with several instances needs its picker, so only a lone one launches
+                let lone = match list.as_slice() {
+                    [only] => Some(only.id),
+                    _ => None,
+                };
+                let dispatch = dispatch.clone();
                 let on_press = move |_| {
+                    if is_double_press(last_press, item)
+                        && let Some(id) = lone
+                    {
+                        dispatch.launch_cluster(id);
+                    }
                     selected.set(Some(item));
                     selected_cluster.set(None);
                 };
@@ -361,7 +374,13 @@ impl Component for Clusters {
                 .map(|c| {
                     let item = GridSelection::Instance(c.id);
                     let is_selected = current == Some(item);
-                    let on_press = move |_| selected.set(Some(item));
+                    let (id, dispatch) = (c.id, dispatch.clone());
+                    let on_press = move |_| {
+                        if is_double_press(last_press, item) {
+                            dispatch.launch_cluster(id);
+                        }
+                        selected.set(Some(item));
+                    };
                     let menu = Some(ClusterMenuTarget::for_cluster(c, true));
                     if grid {
                         VersionCard::for_instance(c, is_selected, on_press)
@@ -998,6 +1017,18 @@ fn meta_list(meta: &[(&'static str, String)]) -> Element {
                 .into_element()
         }))
         .into_element()
+}
+
+/// Two presses on the same card this close together count as a double click
+fn is_double_press(
+    mut last: State<Option<(GridSelection, std::time::Instant)>>,
+    item: GridSelection,
+) -> bool {
+    let now = std::time::Instant::now();
+    let double = matches!(*last.read(), Some((prev, at)) if prev == item
+        && now.duration_since(at) < std::time::Duration::from_millis(400));
+    last.set(if double { None } else { Some((item, now)) });
+    double
 }
 
 fn art_height_for(sidebar_height: f32) -> Option<f32> {

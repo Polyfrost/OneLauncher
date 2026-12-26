@@ -167,6 +167,14 @@ impl MetadataStore {
         Ok(())
     }
 
+    #[tracing::instrument(level = "debug", skip(self, ctx))]
+    pub async fn fetch_vanilla_from_mojang(&mut self, ctx: &McCtx) -> McResult<()> {
+        let manifest = fetch_mojang_vanilla_manifest(ctx).await?;
+        self.inner.minecraft = Some(manifest);
+        self.version_loader_cache.clear();
+        Ok(())
+    }
+
     #[tracing::instrument(level = "debug", skip_all)]
     pub async fn refetch_errored(&mut self, ctx: &McCtx) -> u8 {
         let mut changed: u8 = 0;
@@ -384,17 +392,20 @@ async fn fetch_vanilla_manifest(ctx: &McCtx) -> McResult<VanillaManifest> {
                 "failed to fetch vanilla manifest from metadata mirror: {err}; falling back to Mojang"
             );
 
-            {
-                let url = interfrost::api::minecraft::VERSION_MANIFEST_URL
-                    .parse()
-                    .map_err(McError::Url)?;
-                ctx.net
-                    .send_json(Method::GET, url, None, &[])
-                    .await
-                    .map_err(McError::from)
-            }
+            fetch_mojang_vanilla_manifest(ctx).await
         }
     }
+}
+
+#[tracing::instrument(level = "debug", skip_all)]
+async fn fetch_mojang_vanilla_manifest(ctx: &McCtx) -> McResult<VanillaManifest> {
+    let url = interfrost::api::minecraft::VERSION_MANIFEST_URL
+        .parse()
+        .map_err(McError::Url)?;
+    ctx.net
+        .send_json(Method::GET, url, None, &[])
+        .await
+        .map_err(McError::from)
 }
 
 #[tracing::instrument(level = "debug", skip_all)]

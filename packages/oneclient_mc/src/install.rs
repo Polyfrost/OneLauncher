@@ -1806,6 +1806,12 @@ pub async fn resolve_minecraft_version(
         version_index = manifest.versions.iter().position(|it| it.id == mc_version);
     }
 
+    if version_index.is_none() {
+        metadata.fetch_vanilla_from_mojang(ctx).await?;
+        manifest = metadata.get_vanilla()?;
+        version_index = manifest.versions.iter().position(|it| it.id == mc_version);
+    }
+
     let version_index =
         version_index.ok_or_else(|| McError::InvalidVersion(mc_version.to_string()))?;
     let versions = &manifest.versions;

@@ -2,74 +2,68 @@ use std::collections::HashSet;
 use std::fs::File;
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::LazyLock;
 use std::time::{Duration, SystemTime};
 
 use oneclient_common::paths;
+use parking_lot::Mutex;
+use polyio::sha1_bytes;
+
+use crate::state::LauncherState;
 
 const MAX_DISK_BYTES: u64 = 512 * 1024 * 1024;
-
-/// Pruning goes well below the limit so the next few images do not trigger another pass
-const PRUNED_DISK_BYTES: u64 = MAX_DISK_BYTES / 4 * 3;
-
-/// Keeps the pass away from launcher start and lets a burst of downloads share one pass
-const PRUNE_DELAY: Duration = Duration::from_secs(2 * 60);
 
 /// How old a file's timestamp gets before a read renews it, so most reads write nothing
 const RENEW_AFTER: Duration = Duration::from_secs(24 * 60 * 60);
 
 const HASH_LEN: usize = 40;
 
-#[derive(Debug)]
-pub(super) struct DiskBudget {
-    /// Counts as full until the first pass has measured the folder
-    bytes: AtomicU64,
-    scheduled: AtomicBool,
+static CLAIMED: LazyLock<Mutex<HashSet<PathBuf>>> = LazyLock::new(Mutex::default);
+
+pub(crate) fn wait_for_deletion() {
+    drop(CLAIMED.lock());
 }
 
-impl Default for DiskBudget {
-    fn default() -> Self {
-        Self {
-            bytes: AtomicU64::new(MAX_DISK_BYTES),
-            scheduled: AtomicBool::new(false),
-        }
+pub(crate) async fn prune_unused(state: &LauncherState) {
+    tokio::task::spawn_blocking(sweep_unfinished_writes)
+        .await
+        .ok();
+
+    let known_before = state.versions.has_both_manifests().await;
+    let art = crate::versions::version_art_urls(state).await;
+    if !known_before || !state.versions.has_both_manifests().await {
+        tracing::debug!("not pruning the image cache; the version art is not fully known");
+        return;
+    }
+    let protected: HashSet<String> = art.iter().map(|url| sha1_bytes(url.as_bytes())).collect();
+
+    let pass = tokio::task::spawn_blocking(move || {
+        let dir = paths::images_cache_dir().map_err(std::io::Error::other)?;
+        prune(
+            &dir,
+            &protected,
+            MAX_DISK_BYTES,
+            crate::relocate::in_progress,
+        )
+    });
+    match pass.await {
+        Ok(Ok(())) => {}
+        Ok(Err(err)) => tracing::debug!("could not prune the image cache: {err}"),
+        Err(err) => tracing::warn!("image cache pruning failed: {err}"),
     }
 }
 
-impl DiskBudget {
-    /// Schedules a background pass once the cache may be over its limit
-    pub(super) fn grew(self: &Arc<Self>, written: usize) {
-        if !self.claim_pass(written as u64) {
-            return;
-        }
-
-        let budget = Arc::clone(self);
-        tokio::spawn(async move {
-            tokio::time::sleep(PRUNE_DELAY).await;
-
-            let pass = tokio::task::spawn_blocking(|| {
-                let dir = paths::images_cache_dir().map_err(std::io::Error::other)?;
-                // Moving the data folder fails if a file it listed disappears
-                prune(
-                    &dir,
-                    MAX_DISK_BYTES,
-                    PRUNED_DISK_BYTES,
-                    crate::relocate::in_progress,
-                )
-            });
-            match pass.await {
-                Ok(Ok(left)) => budget.bytes.store(left, Ordering::Relaxed),
-                Ok(Err(err)) => tracing::debug!("could not prune the image cache: {err}"),
-                Err(err) => tracing::warn!("image cache pruning failed: {err}"),
-            }
-            budget.scheduled.store(false, Ordering::Release);
-        });
+fn sweep_unfinished_writes() {
+    let _guard = CLAIMED.lock();
+    if crate::relocate::in_progress() {
+        return;
     }
-
-    fn claim_pass(&self, written: u64) -> bool {
-        let total = self.bytes.fetch_add(written, Ordering::Relaxed) + written;
-        total > MAX_DISK_BYTES && !self.scheduled.swap(true, Ordering::AcqRel)
+    let Ok(dir) = paths::images_cache_dir() else {
+        return;
+    };
+    let sweep = polyio::sweep_temp_files(dir);
+    if let Err(err) = tokio::runtime::Handle::current().block_on(sweep) {
+        tracing::debug!("could not sweep unfinished image writes: {err}");
     }
 }
 
@@ -92,8 +86,17 @@ pub(super) async fn read_used(path: PathBuf) -> std::io::Result<Vec<u8>> {
     Ok(bytes)
 }
 
-pub(super) async fn mark_used(path: PathBuf) {
-    tokio::task::spawn_blocking(move || renew(&path)).await.ok();
+pub(super) async fn claim(path: PathBuf) -> bool {
+    tokio::task::spawn_blocking(move || {
+        CLAIMED.lock().insert(path.clone());
+        let exists = path.exists();
+        if exists {
+            renew(&path);
+        }
+        exists
+    })
+    .await
+    .unwrap_or(false)
 }
 
 fn renew(path: &Path) {
@@ -106,18 +109,23 @@ fn renew(path: &Path) {
     }
 }
 
-/// Deletes the least recently used images until `keep` bytes are left when the cache is over
-/// `limit`, and returns the bytes that remain
-fn prune(dir: &Path, limit: u64, keep: u64, stop: impl Fn() -> bool) -> std::io::Result<u64> {
+fn prune(
+    dir: &Path,
+    protected: &HashSet<String>,
+    limit: u64,
+    stop: impl Fn() -> bool,
+) -> std::io::Result<()> {
     let mut files = Vec::new();
-    let mut refreshed = HashSet::new();
     let mut total = 0u64;
 
     for entry in std::fs::read_dir(dir)?.flatten() {
         let name = entry.file_name();
-        let Some((hash, suffix)) = name.to_str().and_then(split_cache_name) else {
+        let Some(hash) = name.to_str().and_then(cache_hash) else {
             continue;
         };
+        if protected.contains(hash) {
+            continue;
+        }
         // Describes the entry itself, so a link never counts as a file
         let Ok(metadata) = entry.metadata() else {
             continue;
@@ -126,30 +134,27 @@ fn prune(dir: &Path, limit: u64, keep: u64, stop: impl Fn() -> bool) -> std::io:
             continue;
         }
 
-        if suffix == ".source.etag" {
-            refreshed.insert(hash.to_string());
-        }
         total += metadata.len();
         files.push((
             metadata.modified().unwrap_or(SystemTime::UNIX_EPOCH),
             metadata.len(),
-            hash.to_string(),
             entry.path(),
         ));
     }
 
-    if total <= limit {
-        return Ok(total);
-    }
-
-    // Only version art is fetched with an ETag, and it has to stay available offline
-    files.retain(|(_, _, hash, _)| !refreshed.contains(hash));
     files.sort_unstable_by_key(|(modified, ..)| *modified);
 
     let mut deleted = 0usize;
-    for (_, size, _, path) in files {
-        if total <= keep || stop() {
+    for (_, size, path) in files {
+        if total <= limit {
             break;
+        }
+        let claimed = CLAIMED.lock();
+        if stop() {
+            break;
+        }
+        if claimed.contains(&path) {
+            continue;
         }
         match std::fs::remove_file(&path) {
             Ok(()) => {
@@ -162,20 +167,21 @@ fn prune(dir: &Path, limit: u64, keep: u64, stop: impl Fn() -> bool) -> std::io:
         }
     }
 
-    tracing::info!(deleted, left = total, "pruned the image cache");
-    Ok(total)
+    if deleted > 0 {
+        tracing::info!(deleted, left = total, "pruned the image cache");
+    }
+    Ok(())
 }
 
-/// Splits `<sha1>.source`, `<sha1>.source.etag` and `<sha1>_<edge>[.ext]` after the hash.
 /// Any other name is not ours to delete.
-fn split_cache_name(name: &str) -> Option<(&str, &str)> {
+fn cache_hash(name: &str) -> Option<&str> {
     let (hash, suffix) = name.split_at_checked(HASH_LEN)?;
     if !hash.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
         return None;
     }
 
     if matches!(suffix, ".source" | ".source.etag") {
-        return Some((hash, suffix));
+        return Some(hash);
     }
 
     let sized = suffix.strip_prefix('_')?;
@@ -188,7 +194,7 @@ fn split_cache_name(name: &str) -> Option<(&str, &str)> {
         (1..=5).contains(&ext.len()) && ext.bytes().all(|b| b.is_ascii_alphanumeric())
     });
 
-    (edge_ok && ext_ok).then_some((hash, suffix))
+    (edge_ok && ext_ok).then_some(hash)
 }
 
 #[cfg(test)]
@@ -234,7 +240,7 @@ mod tests {
         put(dir.path(), &recent, 100, 2);
         put(dir.path(), &old, 100, 30);
 
-        assert_eq!(prune(dir.path(), 300, 200, || false).unwrap(), 200);
+        prune(dir.path(), &HashSet::new(), 200, || false).unwrap();
         assert_eq!(names(dir.path()), [recent, newest]);
     }
 
@@ -244,7 +250,7 @@ mod tests {
         let name = format!("{}.source", hash('a'));
         put(dir.path(), &name, 300, 400);
 
-        assert_eq!(prune(dir.path(), 300, 0, || false).unwrap(), 300);
+        prune(dir.path(), &HashSet::new(), 300, || false).unwrap();
         assert_eq!(names(dir.path()), [name]);
     }
 
@@ -265,7 +271,7 @@ mod tests {
             format!(".{a}.source.1.2.tmp"),
         ];
         // Windows drops the trailing dot when it creates such a file
-        assert_eq!(split_cache_name(&format!("{a}_256.")), None);
+        assert_eq!(cache_hash(&format!("{a}_256.")), None);
         for name in &foreign {
             put(dir.path(), name, 100, 400);
         }
@@ -282,7 +288,7 @@ mod tests {
             put(dir.path(), &format!("{}{name}", hash('d')), 100, 400);
         }
 
-        assert_eq!(prune(dir.path(), 0, 0, || false).unwrap(), 0);
+        prune(dir.path(), &HashSet::new(), 0, || false).unwrap();
 
         let mut expected = foreign.to_vec();
         expected.extend(["local".to_string(), folder.clone()]);
@@ -301,27 +307,48 @@ mod tests {
         let link = format!("{}.source", hash('a'));
         std::os::unix::fs::symlink(outside.join("world.dat"), dir.join(&link)).unwrap();
 
-        assert_eq!(prune(dir.path(), 0, 0, || false).unwrap(), 0);
+        prune(dir.path(), &HashSet::new(), 0, || false).unwrap();
         assert_eq!(names(dir.path()), [link]);
         assert_eq!(names(outside.path()), ["world.dat"]);
     }
 
     #[test]
-    fn prune_keeps_version_art() {
+    fn prune_keeps_version_art_outside_the_limit() {
         let dir = ScratchDir::new("images_prune_art");
         let art = hash('a');
-        let art = [
-            format!("{art}.source"),
-            format!("{art}.source.etag"),
-            format!("{art}_512.webp"),
-        ];
+        let protected = HashSet::from([art.clone()]);
+        let art = [format!("{art}.source"), format!("{art}_512.webp")];
         for name in &art {
-            put(dir.path(), name, 100, 400);
+            put(dir.path(), name, 1000, 400);
         }
-        put(dir.path(), &format!("{}.source", hash('b')), 100, 1);
+        let recent = format!("{}.source", hash('b'));
+        let old = format!("{}.source", hash('c'));
+        put(dir.path(), &recent, 100, 1);
+        put(dir.path(), &old, 100, 2);
 
-        assert_eq!(prune(dir.path(), 0, 0, || false).unwrap(), 300);
-        assert_eq!(names(dir.path()), art);
+        prune(dir.path(), &protected, 100, || false).unwrap();
+        let [source, sized] = art;
+        assert_eq!(names(dir.path()), [source, sized, recent]);
+    }
+
+    #[tokio::test]
+    async fn prune_keeps_a_claimed_file_even_when_it_is_read_only() {
+        let dir = ScratchDir::new("images_prune_claimed");
+        let claimed = format!("{}_256.png", hash('a'));
+        put(dir.path(), &claimed, 100, 400);
+        put(dir.path(), &format!("{}_256.png", hash('b')), 100, 1);
+        let path = dir.join(&claimed);
+        let writable = std::fs::metadata(&path).unwrap().permissions();
+        let mut read_only = writable.clone();
+        read_only.set_readonly(true);
+        std::fs::set_permissions(&path, read_only).unwrap();
+
+        assert!(claim(path.clone()).await);
+        assert!(!claim(dir.join("missing")).await);
+        prune(dir.path(), &HashSet::new(), 0, || false).unwrap();
+        assert_eq!(names(dir.path()), [claimed]);
+
+        std::fs::set_permissions(&path, writable).unwrap();
     }
 
     #[test]
@@ -330,7 +357,7 @@ mod tests {
         let name = format!("{}.source", hash('a'));
         put(dir.path(), &name, 100, 400);
 
-        assert_eq!(prune(dir.path(), 0, 0, || true).unwrap(), 100);
+        prune(dir.path(), &HashSet::new(), 0, || true).unwrap();
         assert_eq!(names(dir.path()), [name]);
     }
 
@@ -349,7 +376,7 @@ mod tests {
             .open(dir.join(&busy))
             .unwrap();
 
-        assert_eq!(prune(dir.path(), 0, 0, || false).unwrap(), 100);
+        prune(dir.path(), &HashSet::new(), 0, || false).unwrap();
         assert_eq!(names(dir.path()), [busy]);
     }
 
@@ -374,19 +401,7 @@ mod tests {
         .await
         .unwrap();
 
-        assert_eq!(prune(dir.path(), 100, 100, || false).unwrap(), 100);
+        prune(dir.path(), &HashSet::new(), 100, || false).unwrap();
         assert_eq!(names(dir.path()), [used]);
-    }
-
-    #[test]
-    fn passes_run_only_when_over_the_limit_and_one_at_a_time() {
-        let budget = DiskBudget::default();
-        assert!(budget.claim_pass(1));
-        assert!(!budget.claim_pass(1));
-
-        budget.bytes.store(PRUNED_DISK_BYTES, Ordering::Relaxed);
-        budget.scheduled.store(false, Ordering::Relaxed);
-        assert!(!budget.claim_pass(MAX_DISK_BYTES - PRUNED_DISK_BYTES));
-        assert!(budget.claim_pass(1));
     }
 }

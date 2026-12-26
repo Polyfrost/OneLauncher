@@ -13,8 +13,7 @@ const PREFETCH_EDGES: [u32; 3] = [
     BACKGROUND_IMAGE_EDGE,
 ];
 
-#[tracing::instrument(level = "debug", skip(state))]
-pub async fn prefetch_version_art(state: &LauncherState) {
+pub(crate) async fn version_art_urls(state: &LauncherState) -> BTreeSet<String> {
     let meta_url_base = state.services.requester.config().meta_url_base.clone();
 
     let mut urls: BTreeSet<String> = state
@@ -33,6 +32,13 @@ pub async fn prefetch_version_art(state: &LauncherState) {
             .into_iter()
             .filter_map(|entry| entry.art_url),
     );
+
+    urls
+}
+
+#[tracing::instrument(level = "debug", skip(state))]
+pub async fn prefetch_version_art(state: &LauncherState) {
+    let urls = version_art_urls(state).await;
 
     if urls.is_empty() {
         tracing::debug!("no version art to prefetch");

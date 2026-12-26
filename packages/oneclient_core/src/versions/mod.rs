@@ -11,3 +11,4 @@ pub use manifest::{
     resolve_migration_chain,
 };
 pub use prefetch::prefetch_version_art;
+pub(crate) use prefetch::version_art_urls;

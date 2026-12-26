@@ -1,6 +1,5 @@
 use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
-use std::sync::Arc;
 
 use bytes::Bytes;
 use reqwest::Method;
@@ -13,7 +12,7 @@ use oneclient_net::RequestError;
 use oneclient_net::{EtagPolicy, fetch_cached};
 use polyio::sha1_bytes;
 
-use disk::DiskBudget;
+pub(crate) use disk::{prune_unused, wait_for_deletion};
 
 mod disk;
 
@@ -86,7 +85,6 @@ impl MemoryCache {
 #[derive(Debug, Default)]
 pub struct ImageCacheStore {
     memory: Mutex<MemoryCache>,
-    disk: Arc<DiskBudget>,
 }
 
 impl ImageCacheStore {
@@ -122,18 +120,15 @@ impl ImageCacheStore {
         // icon unpacked for a jar is already on disk
         let raw = match paths::local_image_path(url) {
             Some(source) => Bytes::from(polyio::read(&source).await?),
-            None => match polyio::read(&source).await {
+            None => match disk::read_used(source.clone()).await {
                 Ok(original) => Bytes::from(original),
                 Err(_) => {
                     let original = download(net, url).await?;
                     if let Some(parent) = source.parent() {
                         polyio::create_dir_all(parent).await?;
                     }
-                    match polyio::write_atomic(&source, &original).await {
-                        Ok(()) => self.disk.grew(original.len()),
-                        Err(err) => {
-                            tracing::warn!("failed to persist original image for {url}: {err}");
-                        }
+                    if let Err(err) = polyio::write_atomic(&source, &original).await {
+                        tracing::warn!("failed to persist original image for {url}: {err}");
                     }
                     original
                 }
@@ -147,9 +142,8 @@ impl ImageCacheStore {
         if let Some(parent) = path.parent() {
             polyio::create_dir_all(parent).await?;
         }
-        match polyio::write(&path, &bytes).await {
-            Ok(()) => self.disk.grew(bytes.len()),
-            Err(err) => tracing::warn!("failed to persist cached image for {url}: {err}"),
+        if let Err(err) = polyio::write(&path, &bytes).await {
+            tracing::warn!("failed to persist cached image for {url}: {err}");
         }
 
         self.memory.lock().await.insert(mem_key, bytes.clone());
@@ -191,9 +185,8 @@ impl ImageCacheStore {
             if let Some(parent) = path.parent() {
                 polyio::create_dir_all(parent).await?;
             }
-            match polyio::write(&path, &bytes).await {
-                Ok(()) => self.disk.grew(bytes.len()),
-                Err(err) => tracing::warn!("failed to persist prefetched image for {url}: {err}"),
+            if let Err(err) = polyio::write(&path, &bytes).await {
+                tracing::warn!("failed to persist prefetched image for {url}: {err}");
             }
         }
 
@@ -220,10 +213,6 @@ impl ImageCacheStore {
 
         if fetched.bytes.len() > MAX_IMAGE_BYTES {
             return Err(refused(url, "body is too large"));
-        }
-
-        if fetched.changed {
-            self.disk.grew(fetched.bytes.len());
         }
 
         let mut stale = Vec::new();
@@ -253,7 +242,6 @@ impl ImageCacheStore {
                 tracing::warn!("failed to persist refreshed image for {url}: {err}");
                 continue;
             }
-            self.disk.grew(bytes.len());
             self.memory.lock().await.remove(&Self::mem_key(url, edge));
         }
 
@@ -268,9 +256,7 @@ impl ImageCacheStore {
         max_edge: u32,
     ) -> LauncherResult<PathBuf> {
         let path = Self::disk_path(url, max_edge)?;
-        if tokio::fs::try_exists(&path).await.unwrap_or(false) {
-            // The caller copies the file later, so it must not be the next one to go
-            disk::mark_used(path.clone()).await;
+        if disk::claim(path.clone()).await {
             return Ok(path);
         }
 

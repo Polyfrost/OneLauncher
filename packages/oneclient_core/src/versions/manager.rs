@@ -117,6 +117,10 @@ impl VersionsManager {
         VersionArts::new(&arts, meta_url_base)
     }
 
+    pub(crate) async fn has_both_manifests(&self) -> bool {
+        !self.manifest.read().await.clusters.is_empty() && !self.arts.read().await.is_empty()
+    }
+
     pub async fn migrations(&self) -> Vec<RemoteMigration> {
         self.manifest.read().await.migrations.clone()
     }
@@ -172,5 +176,29 @@ impl VersionsManager {
 impl Default for VersionsManager {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn both_manifests_are_needed_to_know_all_version_art() {
+        let versions = VersionsManager::new();
+        assert!(!versions.has_both_manifests().await);
+
+        *versions.manifest.write().await = serde_json::from_value(serde_json::json!({
+            "clusters": [{ "major_version": 21, "entries": [] }]
+        }))
+        .unwrap();
+        assert!(!versions.has_both_manifests().await);
+
+        let art = ("default".to_string(), "/art/dirt.webp".to_string());
+        versions.arts.write().await.extend([art]);
+        assert!(versions.has_both_manifests().await);
+
+        *versions.manifest.write().await = VersionsManifest::default();
+        assert!(!versions.has_both_manifests().await);
     }
 }

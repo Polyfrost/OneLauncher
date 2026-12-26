@@ -284,6 +284,15 @@ impl Actions {
         }
     }
 
+    pub fn skip_incompatible_install_warning(&self) {
+        if self
+            .mutate_settings(|settings| settings.skip_incompatible_install_warning = true)
+            .is_some()
+        {
+            self.persist();
+        }
+    }
+
     pub fn mark_onboarding_seen(&self) {
         if self
             .mutate_settings(|settings| settings.seen_onboarding = true)
@@ -1644,17 +1653,24 @@ impl Actions {
             {
                 Ok(install) => install,
                 Err(crate::install::InstallBlocked::Incompatible { name }) => {
-                    let mut station = actions.station;
-                    let mut app = station.write_channel(AppChannel::Installs);
-                    app.installs.incompatible = Some(IncompatibleInstallPrompt {
+                    let prompt = IncompatibleInstallPrompt {
                         cluster_id,
                         provider,
                         project_id: project_id.clone(),
                         version_id: version_id.clone(),
                         name,
                         allow_flagged,
-                    });
+                    };
+                    let skip = state.settings.read().skip_incompatible_install_warning;
+                    let mut station = actions.station;
+                    let mut app = station.write_channel(AppChannel::Installs);
                     app.installs.finish(cluster_id, provider, &project_id);
+                    if skip {
+                        drop(app);
+                        actions.install_incompatible_anyway(prompt);
+                    } else {
+                        app.installs.incompatible = Some(prompt);
+                    }
                     return;
                 }
                 Err(crate::install::InstallBlocked::Flagged(flagged)) => {

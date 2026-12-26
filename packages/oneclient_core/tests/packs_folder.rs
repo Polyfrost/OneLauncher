@@ -1,5 +1,7 @@
 #![recursion_limit = "256"]
 
+mod common;
+
 use oneclient_common::domain::{ContentType, GameLoader};
 use oneclient_common::paths;
 use oneclient_content::packages::PackageStore;
@@ -803,17 +805,14 @@ async fn custom_instances_can_use_the_shared_packs() {
     for name in old {
         std::fs::remove_file(packs.join(name)).unwrap();
     }
-    std::fs::write(packs.join("shared.zip"), pack("replaced copy")).unwrap();
+    let replaced = common::real_pack(&packs.join("shared.zip"), "replaced copy").await;
     for _ in 0..2 {
         launch().await;
         assert!(
             old.iter().all(|name| !packs.join(name).exists()),
             "a replaced shared copy counts as the user's own pack"
         );
-        assert_eq!(
-            std::fs::read(packs.join("shared.zip")).unwrap(),
-            pack("replaced copy")
-        );
+        assert_eq!(std::fs::read(packs.join("shared.zip")).unwrap(), replaced);
     }
 }
 
@@ -991,11 +990,11 @@ async fn swapping_every_shared_pack_sticks_for_each_instance() {
         std::fs::remove_file(&copy).unwrap();
 
         delete_old();
-        std::fs::write(packs.join(&mine), pack(&mine)).unwrap();
+        let bytes = common::real_pack(&packs.join(&mine), &mine).await;
         for cluster in [first, second, first] {
             launch(cluster).await;
             assert_eq!(on_disk(), 0, "the deleted {folder} stay deleted");
-            assert_eq!(std::fs::read(packs.join(&mine)).unwrap(), pack(&mine));
+            assert_eq!(std::fs::read(packs.join(&mine)).unwrap(), bytes);
         }
         for cluster in [first, second] {
             let enabled = enabled(cluster.id).await;

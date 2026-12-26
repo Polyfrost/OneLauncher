@@ -1929,8 +1929,7 @@ async fn swapping_every_pack_of_an_instance_with_its_own_folder_sticks() {
         let (cluster, packs) = dedicated_pack_instance(&state, folder, folder).await;
 
         delete_old_packs(&packs);
-        let mine = jar(&format!("{folder}/mine.zip"));
-        std::fs::write(packs.join("mine.zip"), &mine).unwrap();
+        let mine = common::real_pack(&packs.join("mine.zip"), folder).await;
         for _ in 0..2 {
             dedicated_forge_launch(&state, &cluster).await;
             assert_old_packs(&state, &cluster, &packs, false).await;
@@ -1943,14 +1942,25 @@ async fn swapping_every_pack_of_an_instance_with_its_own_folder_sticks() {
 #[tokio::test]
 async fn an_emptied_pack_folder_is_filled_again_when_no_pack_was_added() {
     let _shared_dir = SHARED_DIR.lock().await;
-    let state = oneclient_core::dev::ephemeral_state().await.unwrap();
-    let (cluster, packs) = dedicated_pack_instance(&state, "Packs Emptied", "resourcepacks").await;
+    for folder in ["resourcepacks", "shaderpacks"] {
+        let state = oneclient_core::dev::ephemeral_state().await.unwrap();
+        let (cluster, packs) = dedicated_pack_instance(&state, folder, folder).await;
 
-    delete_old_packs(&packs);
-    std::fs::write(packs.join("half.zip"), b"not a zip").unwrap();
-    std::fs::write(packs.join("two (1).zip"), jar("resourcepacks/two.zip")).unwrap();
-    dedicated_forge_launch(&state, &cluster).await;
-    assert_old_packs(&state, &cluster, &packs, true).await;
+        delete_old_packs(&packs);
+        std::fs::write(packs.join("half.zip"), b"not a zip").unwrap();
+        std::fs::write(packs.join("two (1).zip"), jar(&format!("{folder}/two.zip"))).unwrap();
+        common::write_archive(
+            &packs.join("backup.zip"),
+            vec![
+                ("old/pack.mcmeta", b"{}".to_vec()),
+                ("old/assets/minecraft/shaders/a.fsh", folder.into()),
+            ],
+        )
+        .await;
+        dedicated_forge_launch(&state, &cluster).await;
+        assert_old_packs(&state, &cluster, &packs, true).await;
+        assert!(packs.join("backup.zip").exists());
+    }
 }
 
 #[tokio::test]

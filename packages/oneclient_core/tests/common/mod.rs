@@ -64,6 +64,19 @@ pub async fn write_archive<N: Into<String>>(path: &std::path::Path, entries: Vec
     file.sync_all().await.unwrap();
 }
 
+/// A zip the launcher recognises as both a resource pack and a shader pack
+pub async fn real_pack(path: &std::path::Path, tag: &str) -> Vec<u8> {
+    write_archive(
+        path,
+        vec![
+            ("pack.mcmeta", tag.as_bytes().to_vec()),
+            ("shaders/final.fsh", tag.as_bytes().to_vec()),
+        ],
+    )
+    .await;
+    std::fs::read(path).unwrap()
+}
+
 /// Serves `body` with a 200 declaring `content_length` however long `body` is
 /// pass a larger one to imitate a mirror holding the wrong file
 pub async fn serve(body: Vec<u8>, content_length: usize) -> String {

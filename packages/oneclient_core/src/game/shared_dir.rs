@@ -1372,16 +1372,22 @@ async fn has_added_pack(
             .iter()
             .find(|link| link.hash == hash)
             .is_none_or(|link| link.enabled != 0 && link.file_name == name);
-        if new_here
-            && polyio::read_zip_file_entries(&path, |_| false)
-                .await
-                .is_ok()
-        {
+        if new_here && is_pack_archive(&path, content_type).await {
             return Ok(true);
         }
     }
 
     Ok(false)
+}
+
+/// Shader packs may sit one folder deep, which shader loaders accept
+async fn is_pack_archive(path: &Path, content_type: ContentType) -> bool {
+    polyio::zip_entry_names(path).await.is_ok_and(|names| {
+        names.iter().any(|name| match content_type {
+            ContentType::Shader => name.split('/').take(2).any(|part| part == "shaders"),
+            _ => name == "pack.mcmeta",
+        })
+    })
 }
 
 // turns hand-removed content off so the next launch stops putting it back

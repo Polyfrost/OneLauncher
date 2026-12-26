@@ -126,7 +126,10 @@ fn window_config(position: Option<PhysicalPosition<i32>>) -> WindowConfig {
         .with_size(WINDOW_WIDTH_PX, WINDOW_HEIGHT_PX)
         .with_min_size(360., 400.)
         .with_background(colors::page())
-        .with_window_handle(|window| CHAT_WINDOW.opened(window.id()))
+        .with_window_handle(|window| {
+            CHAT_WINDOW.opened(window.id());
+            crate::platform::set_current_window_icon(window);
+        })
         .with_on_close(|_, _| {
             CHAT_WINDOW.forget();
             CloseDecision::Close

@@ -55,7 +55,10 @@ fn window_config() -> WindowConfig {
         .with_background(colors::page())
         // Native decorations a developer tool is not worth a second bespoke titlebar
         .with_decorations(true)
-        .with_window_handle(|window| CONSOLE_WINDOW.opened(window.id()))
+        .with_window_handle(|window| {
+            CONSOLE_WINDOW.opened(window.id());
+            crate::platform::set_current_window_icon(window);
+        })
         .with_on_close(|_, _| {
             CONSOLE_WINDOW.forget();
             restore_directives();

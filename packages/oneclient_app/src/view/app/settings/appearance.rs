@@ -2,13 +2,14 @@ use std::time::Duration;
 
 use freya::prelude::*;
 use freya::router::RouterContext;
-use oneclient_core::settings::LauncherSettings;
+use oneclient_core::settings::{AppIcon, LauncherSettings};
 
 use super::settings_page;
 use crate::components::{Button, ColorPicker, ContextMenu, Icon, IconType, link_button, toggle};
 use crate::hooks::{Actions, use_debounced, use_dispatch, use_settings_snapshot};
 use crate::i18n::{t, tf};
 use crate::layout::SearchItem;
+use crate::platform::{app_icon_needs_restart, app_icon_png, launch_app_icon, restart};
 use crate::routes::Route;
 use crate::theme::{
     colors, copy_family, delete_theme, duplicate_theme, export_theme, family_variants,
@@ -101,6 +102,7 @@ impl Component for SettingsAppearance {
                         defaults.dynamic_background_enabled,
                     ))
                     .child(animations_row(animations_on, defaults.animations_enabled))
+                    .child(app_icon_row(settings.app_icon, &dispatch))
                     .child(language_row()),
             )
             .into_element()
@@ -434,6 +436,70 @@ inventory::submit! {
         title: "oneclient.settings.appearance.parallax_background.title",
         description: "oneclient.layout.search.appearance.parallax_background.description",
         keywords: &["background", "parallax", "motion"],
+        route: Route::SettingsAppearance {},
+    }
+}
+
+fn app_icon_row(current: AppIcon, dispatch: &Actions) -> impl IntoElement {
+    let options = AppIcon::ALL.map(|icon| {
+        let dispatch = dispatch.clone();
+        let text = match icon {
+            AppIcon::Light => t("oneclient.settings.appearance.app_icon.light"),
+            AppIcon::Dark => t("oneclient.settings.appearance.app_icon.dark"),
+        };
+        let button = Button::new()
+            .icon()
+            .width(Size::px(44.))
+            .height(Size::px(44.))
+            .tooltip(text)
+            .on_press(move |_| dispatch.edit_settings(|settings| settings.app_icon = icon))
+            .child(
+                ImageViewer::new(app_icon_png(icon))
+                    .width(Size::px(32.))
+                    .height(Size::px(32.)),
+            );
+        if icon == current {
+            button.secondary()
+        } else {
+            button.ghost()
+        }
+        .into_element()
+    });
+    let restart_button = (app_icon_needs_restart()
+        && current != launch_app_icon()
+        && std::env::var_os("FLATPAK_ID").is_none())
+    .then(|| {
+        Button::new()
+            .secondary()
+            .small()
+            .on_press(|_| restart())
+            .text(t("oneclient.common.restart"))
+    });
+
+    settings_row(
+        IconType::LayoutTop,
+        t("oneclient.settings.appearance.app_icon.title"),
+        if app_icon_needs_restart() {
+            t("oneclient.settings.appearance.app_icon.description_restart")
+        } else {
+            t("oneclient.settings.appearance.app_icon.description")
+        },
+        rect()
+            .horizontal()
+            .cross_align(Alignment::Center)
+            .spacing(8.)
+            .maybe_child(restart_button)
+            .child(rect().horizontal().spacing(4.).children(options)),
+    )
+}
+
+inventory::submit! {
+    SearchItem {
+        id: "appearance.app_icon",
+        icon: IconType::LayoutTop,
+        title: "oneclient.settings.appearance.app_icon.title",
+        description: "oneclient.layout.search.appearance.app_icon.description",
+        keywords: &["icon", "dock", "taskbar", "window", "logo", "dark", "light"],
         route: Route::SettingsAppearance {},
     }
 }

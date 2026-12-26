@@ -299,6 +299,8 @@ fn main() {
 
     let start_maximized = settings.start_maximized;
     let show_tray_icon = settings.show_tray_icon;
+    let app_icon = settings.app_icon;
+    platform::set_launch_app_icon(app_icon);
 
     platform::set_main_window_config(move || {
         main_window_config(
@@ -310,6 +312,7 @@ fn main() {
             },
             start_maximized,
         )
+        .with_window_handle(|window| platform::set_current_window_icon(window))
     });
 
     let window_config = main_window_config(
@@ -320,7 +323,8 @@ fn main() {
             boot_share: Cell::new(cli.share_code()),
         },
         start_maximized,
-    );
+    )
+    .with_window_handle(move |window| platform::set_window_icon(window, app_icon));
 
     let mut launch_config = LaunchConfig::new()
         .with_window(window_config)

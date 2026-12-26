@@ -49,6 +49,14 @@ fn announce(dir: &Path) {
         .output();
 }
 
+pub fn refresh_gnome_icons() {
+    if let Some(path) = applications_dir().map(|dir| dir.join(handler_name()))
+        && let Ok(entry) = std::fs::read(&path)
+    {
+        let _ = std::fs::write(&path, entry);
+    }
+}
+
 pub fn is_registered() -> bool {
     applications_dir().is_some_and(|dir| dir.join(handler_name()).is_file())
 }

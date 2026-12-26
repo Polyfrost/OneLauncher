@@ -463,6 +463,7 @@ fn config_owned_names(dir: &Path) -> Vec<OsString> {
             paths::damaged_settings_file(),
             paths::auth_file(),
             paths::logs_dir(),
+            paths::app_icon_dir(),
             paths::ipc_socket(),
             paths::ipc_lock(),
         ]
@@ -911,6 +912,13 @@ mod tests {
             names.is_empty(),
             "settings only stay behind when the source folder is the one holding them"
         );
+    }
+
+    #[test]
+    fn the_app_icon_stays_in_the_config_folder() {
+        let names = config_owned_names(paths::config_dir().unwrap());
+
+        assert!(names.iter().any(|name| name == "app-icon"));
     }
 
     #[tokio::test]

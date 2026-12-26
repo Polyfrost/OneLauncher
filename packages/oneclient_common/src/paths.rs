@@ -112,6 +112,10 @@ pub fn themes_dir() -> PathsResult<PathBuf> {
     Ok(config_dir()?.join("themes"))
 }
 
+pub fn app_icon_dir() -> PathsResult<PathBuf> {
+    Ok(config_dir()?.join("app-icon"))
+}
+
 pub fn ipc_socket() -> PathsResult<PathBuf> {
     Ok(config_dir()?.join("ipc.sock"))
 }

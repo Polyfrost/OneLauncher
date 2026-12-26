@@ -6,10 +6,10 @@ use freya::prelude::{
     WindowConfig, WinitPlatformExt, spawn_global,
 };
 use freya::radio::RadioStation;
-use freya::winit::window::WindowId;
+use freya::winit::window::{Window, WindowId};
 use freya_core::integration::{KeyboardEventName, PlatformEvent};
 use freya_winit::plugins::PluginHandle;
-use oneclient_core::settings::LaunchBehaviour;
+use oneclient_core::settings::{AppIcon, LaunchBehaviour};
 
 use crate::state::{AppChannel, AppState};
 
@@ -72,6 +72,95 @@ pub fn type_line_break() -> bool {
     true
 }
 
+fn current_app_icon() -> AppIcon {
+    crate::launcher::state()
+        .map(|state| state.settings.read().app_icon)
+        .unwrap_or_default()
+}
+
+#[must_use]
+pub fn app_icon_png(icon: AppIcon) -> &'static [u8] {
+    match icon {
+        AppIcon::Light => include_bytes!("../icons/128x128.png"),
+        AppIcon::Dark => include_bytes!("../icons/app-icon-dark-256.png"),
+    }
+}
+
+#[must_use]
+pub fn app_icon_needs_restart() -> bool {
+    #[cfg(target_os = "macos")]
+    return false;
+    #[cfg(not(target_os = "macos"))]
+    oneclient_protocol::app_icon::needs_restart()
+}
+
+static LAUNCH_APP_ICON: std::sync::OnceLock<AppIcon> = std::sync::OnceLock::new();
+
+pub fn set_launch_app_icon(icon: AppIcon) {
+    let _ = LAUNCH_APP_ICON.set(icon);
+}
+
+#[must_use]
+pub fn launch_app_icon() -> AppIcon {
+    LAUNCH_APP_ICON.get().copied().unwrap_or_default()
+}
+
+pub fn set_current_window_icon(window: &Window) {
+    set_window_icon(window, current_app_icon());
+}
+
+#[cfg_attr(target_os = "macos", allow(unused_variables))]
+pub fn set_window_icon(window: &Window, icon: AppIcon) {
+    #[cfg(not(target_os = "macos"))]
+    {
+        #[cfg(target_os = "windows")]
+        let dark = icon == AppIcon::Dark;
+        let icon = freya::prelude::LaunchConfig::window_icon(app_icon_png(icon));
+        #[cfg(target_os = "windows")]
+        {
+            use freya::winit::platform::windows::WindowExtWindows;
+            window.set_taskbar_icon(dark.then(|| icon.clone()));
+        }
+        window.set_window_icon(Some(icon));
+    }
+}
+
+#[cfg_attr(not(target_os = "macos"), allow(unused_variables))]
+pub fn apply_app_icon(icon: AppIcon) {
+    #[cfg(target_os = "macos")]
+    macos::set_app_icon(match icon {
+        AppIcon::Light => None,
+        AppIcon::Dark => Some(include_bytes!("../icons/app-icon-dark.png")),
+    });
+    #[cfg(not(target_os = "macos"))]
+    {
+        let platform = Platform::get();
+        spawn_global(async move {
+            let installed = tokio::task::spawn_blocking(|| {
+                let dark = || current_app_icon() == AppIcon::Dark;
+                oneclient_protocol::app_icon::apply(dark, None)
+            });
+            if let Ok(Err(err)) = installed.await {
+                tracing::warn!("could not update the installed app icon: {err:#}");
+            }
+            let set_window_icons = || {
+                drop(platform.post_callback(|ctx: &mut RendererContext| {
+                    for window in ctx.windows.values() {
+                        set_current_window_icon(window.window());
+                    }
+                }));
+            };
+            set_window_icons();
+            #[cfg(target_os = "linux")]
+            {
+                const GTK_ICON_RESCAN: std::time::Duration = std::time::Duration::from_secs(6);
+                tokio::time::sleep(GTK_ICON_RESCAN).await;
+                set_window_icons();
+            }
+        });
+    }
+}
+
 pub fn focus_window() {
     let Some(id) = MAIN_WINDOW.get() else {
         reopen_main_window();
@@ -122,6 +211,14 @@ pub fn close() {
 }
 
 pub fn quit() {
+    exit(false);
+}
+
+pub fn restart() {
+    exit(true);
+}
+
+fn exit(restart: bool) {
     let platform = Platform::get();
     spawn_global(async move {
         oneclient_cli::ipc::release().await;
@@ -131,7 +228,23 @@ pub fn quit() {
         )
         .await;
         if let Ok(state) = crate::launcher::state() {
+            if restart
+                && let Err(err) =
+                    oneclient_core::settings::store::save_current_settings(&state.settings).await
+            {
+                tracing::warn!("couldn't save settings before restarting: {err:#}");
+            }
             oneclient_core::shutdown(&state).await;
+        }
+        if restart {
+            let relaunched = oneclient_protocol::shortcut::launcher_exe().and_then(|exe| {
+                let mut command = std::process::Command::new(exe);
+                oneclient_common::process::strip_appimage_env(&mut command);
+                Ok(command.spawn()?)
+            });
+            if let Err(err) = relaunched {
+                tracing::warn!("couldn't restart OneClient: {err:#}");
+            }
         }
         drop(platform.post_callback(|ctx| ctx.exit()));
     });
@@ -771,6 +884,176 @@ pub mod macos {
                 should_handle_reopen as *const core::ffi::c_void,
                 c"c@:@c".as_ptr(),
             );
+        }
+    }
+
+    pub fn set_app_icon(png: Option<&[u8]>) {
+        type Id = *mut core::ffi::c_void;
+        type Msg0 = unsafe extern "C" fn(Id, Id) -> Id;
+        type MsgBytes = unsafe extern "C" fn(Id, Id, *const core::ffi::c_void, usize) -> Id;
+        type Msg1 = unsafe extern "C" fn(Id, Id, Id) -> Id;
+        type MsgVoid1 = unsafe extern "C" fn(Id, Id, Id);
+        type MsgVoid = unsafe extern "C" fn(Id, Id);
+        type MsgSetSize = unsafe extern "C" fn(Id, Id, f64, f64);
+        type MsgSetIcon = unsafe extern "C" fn(Id, Id, Id, Id, usize) -> i8;
+
+        unsafe {
+            unsafe extern "C" {
+                fn objc_getClass(name: *const core::ffi::c_char) -> Id;
+                fn sel_registerName(name: *const core::ffi::c_char) -> Id;
+                fn objc_msgSend();
+            }
+
+            let msg0: Msg0 = core::mem::transmute(objc_msgSend as *const ());
+            let msg_bytes: MsgBytes = core::mem::transmute(objc_msgSend as *const ());
+            let msg1: Msg1 = core::mem::transmute(objc_msgSend as *const ());
+            let msg_void1: MsgVoid1 = core::mem::transmute(objc_msgSend as *const ());
+            let msg_void: MsgVoid = core::mem::transmute(objc_msgSend as *const ());
+            let msg_set_size: MsgSetSize = core::mem::transmute(objc_msgSend as *const ());
+            let msg_set_icon: MsgSetIcon = core::mem::transmute(objc_msgSend as *const ());
+
+            let image = match png {
+                None => core::ptr::null_mut(),
+                Some(png) => {
+                    let data = msg_bytes(
+                        objc_getClass(c"NSData".as_ptr()),
+                        sel_registerName(c"dataWithBytes:length:".as_ptr()),
+                        png.as_ptr().cast(),
+                        png.len(),
+                    );
+                    let image = msg0(
+                        objc_getClass(c"NSImage".as_ptr()),
+                        sel_registerName(c"alloc".as_ptr()),
+                    );
+                    let image = msg1(image, sel_registerName(c"initWithData:".as_ptr()), data);
+                    if image.is_null() {
+                        return;
+                    }
+                    image
+                }
+            };
+
+            let mut dock_image = image;
+            if let Some(bundle) = InstalledIcon::find() {
+                let workspace = msg0(
+                    objc_getClass(c"NSWorkspace".as_ptr()),
+                    sel_registerName(c"sharedWorkspace".as_ptr()),
+                );
+                let path = msg1(
+                    objc_getClass(c"NSString".as_ptr()),
+                    sel_registerName(c"stringWithUTF8String:".as_ptr()),
+                    bundle.path.as_ptr().cast_mut().cast(),
+                );
+                let set_icon = || {
+                    let selector = sel_registerName(c"setIcon:forFile:options:".as_ptr());
+                    msg_set_icon(workspace, selector, image, path, 0) != 0
+                };
+                if bundle.sync(png.is_some(), set_icon) && image.is_null() {
+                    let icon_for_file = sel_registerName(c"iconForFile:".as_ptr());
+                    dock_image = msg1(workspace, icon_for_file, path);
+                    let set_size = sel_registerName(c"setSize:".as_ptr());
+                    msg_set_size(dock_image, set_size, 1024.0, 1024.0);
+                }
+            }
+
+            let app = msg0(
+                objc_getClass(c"NSApplication".as_ptr()),
+                sel_registerName(c"sharedApplication".as_ptr()),
+            );
+            let set_dock_icon = sel_registerName(c"setApplicationIconImage:".as_ptr());
+            msg_void1(app, set_dock_icon, dock_image);
+            if !image.is_null() {
+                msg_void(image, sel_registerName(c"release".as_ptr()));
+            }
+        }
+    }
+
+    struct InstalledIcon {
+        path: std::ffi::CString,
+        custom_icon: std::path::PathBuf,
+        set_by_us: std::path::PathBuf,
+    }
+
+    impl InstalledIcon {
+        fn find() -> Option<Self> {
+            let exe = std::env::current_exe().ok()?;
+            let bundle = exe
+                .ancestors()
+                .nth(3)
+                .filter(|dir| dir.extension().is_some_and(|extension| extension == "app"))?;
+            let dir = oneclient_common::paths::app_icon_dir().ok()?;
+            Some(Self {
+                path: std::ffi::CString::new(bundle.to_str()?).ok()?,
+                custom_icon: bundle.join("Icon\r"),
+                set_by_us: dir.join("installed-icon-is-ours"),
+            })
+        }
+
+        fn sync(&self, dark: bool, set_icon: impl FnOnce() -> bool) -> bool {
+            let has_custom_icon = self.custom_icon.exists();
+            let ours = self.set_by_us.exists();
+            if dark == has_custom_icon || (!dark && !ours) {
+                return false;
+            }
+            if !set_icon() {
+                tracing::warn!("couldn't change the installed app's icon");
+                return false;
+            }
+            let recorded = if dark {
+                self.set_by_us
+                    .parent()
+                    .map_or(Ok(()), std::fs::create_dir_all)
+                    .and_then(|()| std::fs::write(&self.set_by_us, []))
+            } else {
+                std::fs::remove_file(&self.set_by_us)
+            };
+            if let Err(err) = recorded {
+                tracing::warn!("couldn't record who set the installed app's icon: {err}");
+            }
+            true
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        fn installed(name: &str) -> InstalledIcon {
+            let root = std::env::temp_dir().join(format!("oneclient-installed-icon-{name}"));
+            let _ = std::fs::remove_dir_all(&root);
+            std::fs::create_dir_all(&root).unwrap();
+            InstalledIcon {
+                path: c"unused".into(),
+                custom_icon: root.join("Icon\r"),
+                set_by_us: root.join("config/ours"),
+            }
+        }
+
+        #[test]
+        fn our_icon_is_set_once_then_removed() {
+            let icon = installed("round-trip");
+            let add = || std::fs::write(&icon.custom_icon, []).is_ok();
+            assert!(icon.sync(true, add));
+            assert!(!icon.sync(true, || panic!("already dark")));
+            assert!(icon.sync(false, || std::fs::remove_file(&icon.custom_icon).is_ok()));
+            assert!(!icon.sync(false, || panic!("already light")));
+        }
+
+        #[test]
+        fn an_update_that_replaced_the_app_gets_the_icon_again() {
+            let icon = installed("update");
+            let add = || std::fs::write(&icon.custom_icon, []).is_ok();
+            assert!(icon.sync(true, add));
+            std::fs::remove_file(&icon.custom_icon).unwrap();
+            assert!(icon.sync(true, add));
+        }
+
+        #[test]
+        fn an_icon_the_user_chose_is_kept() {
+            let icon = installed("custom");
+            std::fs::write(&icon.custom_icon, []).unwrap();
+            assert!(!icon.sync(true, || panic!("replaced the user's icon")));
+            assert!(!icon.sync(false, || panic!("removed the user's icon")));
         }
     }
 }

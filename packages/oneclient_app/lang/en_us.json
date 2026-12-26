@@ -497,6 +497,8 @@
   "oneclient.browser.world_prompt.loading": "Loading worlds...",
   "oneclient.browser.world_prompt.none": "This version has no worlds yet. Create one in game first.",
   "oneclient.browser.world_prompt.title": "Install into which world?",
+  "oneclient.bundles.declined_dependents.body": "These need a mod you switched off, so they were turned off too: %s. You can turn them back on in the package manager.",
+  "oneclient.bundles.declined_dependents.title": "Turned off mods missing a dependency",
   "oneclient.chat.blocked.description": "Blocked players can't message you, send invites or see your status.",
   "oneclient.chat.blocked.empty": "No blocked players.",
   "oneclient.chat.blocked.title": "Blocked players",

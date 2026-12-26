@@ -21,6 +21,8 @@ use crate::ctx::ContentCtx;
 use crate::error::ContentError;
 use crate::error::ContentResult;
 use crate::packages::dependencies::artifact_path;
+use crate::packages::dependents::{DisableRoot, required_dependent_hashes};
+use crate::packages::local_manifest::complete_jar_dependencies;
 use crate::packages::read_jar_dependencies;
 use crate::packages::store::{
     CachedCopy, DownloadMeta, LiveSync, OldVersions, PackageStore, cached_copy, drop_unmanaged_mod,
@@ -1794,13 +1796,33 @@ pub(crate) async fn bundle_cluster(
     Ok(cluster.uses_bundles().then_some(cluster))
 }
 
-#[tracing::instrument(skip(bundles, progress, ctx))]
 pub async fn install_cluster_bundles(
     cluster_id: i64,
     bundles: &BundlesManager,
     progress: Option<&GroupedProgressSession>,
     ctx: &ContentCtx,
     deadline: Option<Instant>,
+) -> ContentResult<()> {
+    install_bundles(cluster_id, bundles, progress, ctx, deadline, true).await
+}
+
+pub async fn install_shared_cluster_bundles(
+    cluster_id: i64,
+    bundles: &BundlesManager,
+    progress: Option<&GroupedProgressSession>,
+    ctx: &ContentCtx,
+) -> ContentResult<()> {
+    install_bundles(cluster_id, bundles, progress, ctx, None, false).await
+}
+
+#[tracing::instrument(skip(bundles, progress, ctx))]
+async fn install_bundles(
+    cluster_id: i64,
+    bundles: &BundlesManager,
+    progress: Option<&GroupedProgressSession>,
+    ctx: &ContentCtx,
+    deadline: Option<Instant>,
+    check_declined: bool,
 ) -> ContentResult<()> {
     let _mutation = crate::packages::package_mutation_guard().await;
     let cluster = PackageStore::get_cluster(cluster_id, ctx).await?;
@@ -1829,8 +1851,9 @@ pub async fn install_cluster_bundles(
         bundles = archives.len(),
         "installing enabled bundle content"
     );
+    let first_install = !bundle_dao::has_bundle_tracked(&ctx.db, cluster_id).await?;
     let deadline = match deadline {
-        Some(given) if !bundle_dao::has_bundle_tracked(&ctx.db, cluster_id).await? => {
+        Some(given) if first_install => {
             tracing::info!(
                 cluster_id,
                 "first bundle install, allowing extra time before launch"
@@ -1862,7 +1885,204 @@ pub async fn install_cluster_bundles(
             "installed bundle files"
         );
     }
-    restore_needed_hidden_libraries(cluster_id, &archives, ctx).await
+    restore_needed_hidden_libraries(cluster_id, &archives, ctx).await?;
+    // Only right after the picks are made: a later run would undo a mod the
+    // user has since turned back on, and would reach installs that predate it
+    if first_install
+        && check_declined
+        && let Err(err) = disable_dependents_of_declined(cluster_id, &archives, ctx).await
+    {
+        tracing::warn!(cluster_id, %err, "failed to turn off mods that need a switched-off mod");
+    }
+    Ok(())
+}
+
+async fn disable_dependents_of_declined(
+    cluster_id: i64,
+    archives: &[BundleArchive],
+    ctx: &ContentCtx,
+) -> ContentResult<()> {
+    let overrides = bundle_dao::list_overrides(&ctx.db, cluster_id).await?;
+    let declined = declined_packages(archives.iter().map(|archive| &archive.manifest), &overrides);
+    if declined.is_empty() {
+        return Ok(());
+    }
+
+    let linked = PackageStore::list_linked_artifacts(cluster_id, ctx).await?;
+    let installed: std::collections::HashSet<&str> = linked
+        .iter()
+        .filter(|info| info.enabled)
+        .filter_map(|info| info.project_id.as_deref())
+        .collect();
+    let missing: Vec<_> = declined
+        .into_iter()
+        .filter(|(_, project_id, _)| !installed.contains(project_id))
+        .collect();
+    let tracked = bundle_dao::list_bundle_tracked(&ctx.db, cluster_id).await?;
+    let dependents: Vec<String> =
+        required_dependent_hashes(cluster_id, &roots(&missing), &linked, ctx)
+            .await?
+            .into_iter()
+            .filter(|hash| {
+                tracked
+                    .iter()
+                    .find(|row| &row.hash == hash)
+                    .and_then(|row| row.package_id.as_deref())
+                    .is_some_and(|package_id| !user_kept(&overrides, package_id))
+            })
+            .collect();
+    if dependents.is_empty() {
+        return Ok(());
+    }
+
+    let cluster = PackageStore::get_cluster(cluster_id, ctx).await?;
+    let Some(loader) = GameLoader::from_repr(cluster.mc_loader as u8) else {
+        return Ok(());
+    };
+    let Some(overridden) = overrides::mods_with_dependency_overrides(&cluster).await else {
+        return Ok(());
+    };
+    let hashes = missing_a_required_mod(&dependents, &linked, loader, &overridden, ctx).await;
+    if hashes.is_empty() {
+        return Ok(());
+    }
+
+    tracing::info!(
+        cluster_id,
+        count = hashes.len(),
+        "turning off bundle content that requires a switched-off mod"
+    );
+    crate::packages::dependents::apply_disable(cluster_id, &hashes, &[], ctx).await?;
+
+    let names = linked
+        .iter()
+        .filter(|info| hashes.contains(&info.hash))
+        .map(|info| info.display_name.as_deref().unwrap_or(&info.file_name))
+        .collect::<Vec<_>>()
+        .join(", ");
+    ctx.events
+        .notify(DECLINED_DEPENDENTS_NOTICE)
+        .body(names)
+        .send();
+    Ok(())
+}
+
+async fn missing_a_required_mod(
+    dependents: &[String],
+    linked: &[LinkedArtifactInfo],
+    loader: GameLoader,
+    overridden: &std::collections::HashSet<String>,
+    ctx: &ContentCtx,
+) -> Vec<String> {
+    let mut jars = std::collections::HashMap::new();
+    for info in linked
+        .iter()
+        .filter(|info| info.enabled && info.content_type == ContentType::Mod)
+    {
+        if let Some(jar) = artifact_path(&info.hash, ctx).await {
+            let Some(deps) = complete_jar_dependencies(&jar, loader).await else {
+                return Vec::new();
+            };
+            jars.insert(info.hash.as_str(), deps);
+        }
+    }
+
+    let mut off: Vec<String> = Vec::new();
+    loop {
+        let provided: std::collections::HashSet<&str> = jars
+            .iter()
+            .filter(|(hash, _)| !off.iter().any(|off| off == *hash))
+            .flat_map(|(_, deps)| deps.provides.iter().chain(&deps.bundled))
+            .map(String::as_str)
+            .collect();
+        let newly: Vec<String> = dependents
+            .iter()
+            .filter(|hash| !off.contains(hash))
+            .filter(|hash| {
+                jars.get(hash.as_str()).is_some_and(|deps| {
+                    !deps.provides.iter().any(|id| overridden.contains(id))
+                        && deps.requires
+                        .iter()
+                        .any(|id| !is_platform_mod(id) && !provided.contains(id.as_str()))
+                })
+            })
+            .cloned()
+            .collect();
+        if newly.is_empty() {
+            return off;
+        }
+        off.extend(newly);
+    }
+}
+
+fn is_platform_mod(id: &str) -> bool {
+    matches!(
+        id,
+        "java"
+            | "minecraft"
+            | "fabricloader"
+            | "fabric-loader"
+            | "quilt_loader"
+            | "forge"
+            | "neoforge"
+            | "fml"
+            | "javafml"
+            | "mixinextras"
+    )
+}
+
+/// Title of the notice listing what the declined-dependency pass switched off,
+/// with the names joined into the body. The content crate has no i18n, so the
+/// app recognises this title and translates both
+pub const DECLINED_DEPENDENTS_NOTICE: &str = "Turned off mods missing a dependency";
+
+fn roots(declined: &[(ProviderId, &str, &str)]) -> Vec<DisableRoot> {
+    declined
+        .iter()
+        .flat_map(|(provider, project_id, version_id)| {
+            [
+                DisableRoot::Package(*provider, (*project_id).to_string()),
+                DisableRoot::Package(*provider, (*version_id).to_string()),
+            ]
+        })
+        .collect()
+}
+
+fn declined_packages<'a>(
+    manifests: impl IntoIterator<Item = &'a BundleManifest>,
+    overrides: &[oneclient_db::models::ClusterBundleOverrideRow],
+) -> Vec<(ProviderId, &'a str, &'a str)> {
+    let mut declined = Vec::new();
+    for manifest in manifests {
+        for file in &manifest.files {
+            let BundleFileKind::Managed {
+                provider,
+                project_id,
+                version_id,
+                ..
+            } = &file.kind
+            else {
+                continue;
+            };
+            if matches!(
+                find_override(overrides, &manifest.name, project_id),
+                Some(OverrideType::Disabled | OverrideType::Removed)
+            ) {
+                declined.push((*provider, project_id.as_str(), version_id.as_str()));
+            }
+        }
+    }
+    declined
+}
+
+fn user_kept(
+    overrides: &[oneclient_db::models::ClusterBundleOverrideRow],
+    package_id: &str,
+) -> bool {
+    overrides.iter().any(|row| {
+        row.package_id == package_id
+            && OverrideType::parse(&row.override_type) == Some(OverrideType::Enabled)
+    })
 }
 
 #[tracing::instrument(level = "debug", skip(ctx))]
@@ -2330,6 +2550,63 @@ mod tests {
             package_id: pid.to_string(),
             override_type: ty.as_str().to_string(),
         }
+    }
+
+    fn managed(project_id: &str, version_id: &str) -> BundleFile {
+        let mut file = file(true);
+        file.kind = BundleFileKind::Managed {
+            provider: ProviderId::Modrinth,
+            project_id: project_id.to_string(),
+            version_id: version_id.to_string(),
+            sha1: project_id.to_string(),
+        };
+        file
+    }
+
+    #[test]
+    fn a_mod_switched_off_in_a_taken_bundle_is_declined() {
+        let manifests = [manifest(
+            "QoL",
+            true,
+            vec![managed("itemphysiclite", "v1"), managed("config", "v2")],
+        )];
+        let overrides = [row("QoL", "itemphysiclite", OverrideType::Disabled)];
+
+        assert_eq!(
+            declined_packages(&manifests, &overrides),
+            vec![(ProviderId::Modrinth, "itemphysiclite", "v1")]
+        );
+    }
+
+    #[test]
+    fn a_removal_counts_in_a_default_or_declined_bundle() {
+        let manifests = [
+            manifest("QoL", true, vec![managed("deselected", "v1")]),
+            manifest("SkyBlock", false, vec![managed("declined", "v2")]),
+        ];
+        let overrides = [
+            row("QoL", "deselected", OverrideType::Removed),
+            row("SkyBlock", "declined", OverrideType::Removed),
+        ];
+
+        assert_eq!(
+            declined_packages(&manifests, &overrides),
+            vec![
+                (ProviderId::Modrinth, "deselected", "v1"),
+                (ProviderId::Modrinth, "declined", "v2")
+            ]
+        );
+    }
+
+    #[test]
+    fn an_enabled_override_marks_a_mod_the_user_kept() {
+        let overrides = [
+            row("QoL", "config", OverrideType::Enabled),
+            row("QoL", "other", OverrideType::Disabled),
+        ];
+
+        assert!(user_kept(&overrides, "config"));
+        assert!(!user_kept(&overrides, "other"));
     }
 
     #[test]

@@ -31,7 +31,7 @@ use oneclient_common::domain::{ContentType, GameLoader, ProviderId};
 use oneclient_events::{GroupedProgressChild, GroupedProgressSession, TaskCategory, TaskPhase};
 use oneclient_net::RequestError;
 
-fn is_base62(s: &str) -> bool {
+pub(crate) fn is_base62(s: &str) -> bool {
     !s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric())
 }
 
@@ -2817,6 +2817,7 @@ mod tests {
     }
 
     const NO_ANSWER: u16 = 0;
+    const KNOWN_BY_HASH: u16 = 1;
 
     struct BatchOnly {
         batches: std::sync::Arc<std::sync::atomic::AtomicUsize>,
@@ -2912,10 +2913,14 @@ mod tests {
         }
         async fn lookup_versions(
             &self,
-            _: &[crate::packages::FileIdentity],
+            files: &[crate::packages::FileIdentity],
             _: &ContentCtx,
         ) -> ContentResult<crate::packages::VersionLookup> {
-            panic!("looked up by hash")
+            assert_eq!(self.fail, Some(KNOWN_BY_HASH), "looked up by hash");
+            Ok(files
+                .iter()
+                .map(|file| (file.sha1.clone(), batch_version("realId01")))
+                .collect())
         }
         async fn latest_for_game_version(
             &self,
@@ -3236,6 +3241,40 @@ mod tests {
             assert_eq!(version.name, "Real name");
             assert_eq!(version.version_number, "1.2.3");
         }
+    }
+
+    #[tokio::test]
+    async fn a_link_install_named_by_version_number_gets_its_real_id() {
+        let dir = polyio::tempdir().await.unwrap();
+        let (ctx, _) = batch_ctx(dir.dir_path(), Some(KNOWN_BY_HASH)).await;
+        let cluster_id = insert_cluster(&ctx).await;
+        let hash = polyio::sha1_bytes(b"numbered");
+        artifact_dao::insert_artifact(&ctx.db, &hash, 0, "numbered.jar", "numbered.jar", None)
+            .await
+            .unwrap();
+        let provider = ProviderId::Modrinth as i64;
+        artifact_dao::insert_unsynced_release(
+            &ctx.db, provider, "project", "1.0+mc", &hash, "Mod",
+        )
+        .await
+        .unwrap();
+        artifact_dao::link_cluster_artifact(&ctx.db, cluster_id, &hash, "numbered.jar")
+            .await
+            .unwrap();
+
+        crate::packages::ensure_cluster_dependencies(cluster_id, &ctx)
+            .await
+            .unwrap();
+
+        let ids = artifact_dao::list_cluster_release_identities(&ctx.db, cluster_id)
+            .await
+            .unwrap();
+        assert_eq!(ids.len(), 1);
+        assert_eq!(ids[0].version_id, "realId01");
+        let unsynced = artifact_dao::list_releases_missing_dependencies(&ctx.db, cluster_id)
+            .await
+            .unwrap();
+        assert!(unsynced.is_empty());
     }
 
     #[tokio::test]

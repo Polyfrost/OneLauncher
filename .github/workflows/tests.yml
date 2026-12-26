@@ -27,6 +27,6 @@ jobs:
       - name: Content and database tests
         run: cargo test --locked --no-fail-fast -p oneclient_content -p oneclient_db
 
-      - name: Bundle update tests
+      - name: Bundle update and pack tests
         if: ${{ !cancelled() }}
-        run: cargo test --locked --no-fail-fast -p oneclient_core --test bundle_updates
+        run: cargo test --locked --no-fail-fast -p oneclient_core --test bundle_updates --test packs_folder --test reinstall

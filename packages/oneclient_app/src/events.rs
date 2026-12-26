@@ -159,7 +159,7 @@ impl EventPump {
         let mut engine_events = Vec::new();
         let mut stages: Vec<(i64, LaunchStage)> = Vec::new();
         let mut logs: Vec<(i64, String)> = Vec::new();
-        let mut failed: Option<(i64, String)> = None;
+        let mut failed: Vec<(i64, String)> = Vec::new();
         let mut crashed: Vec<oneclient_events::GameCrash> = Vec::new();
         let mut login: Option<Option<LoginProgress>> = None;
         let mut storage_scan: Option<Option<StorageScanProgress>> = None;
@@ -203,7 +203,7 @@ impl EventPump {
                     message,
                 }) => {
                     folded.saw_stage = true;
-                    failed = Some((cluster_id, message));
+                    failed.push((cluster_id, message));
                 }
                 Event::Game(GameEvent::Crashed(crash)) => crashed.push(*crash),
                 Event::Progress(ProgressEvent::Update {
@@ -234,7 +234,7 @@ impl EventPump {
             }
         }
 
-        if stages.is_empty() && failed.is_none() && crashed.is_empty() {
+        if stages.is_empty() && failed.is_empty() && crashed.is_empty() {
             pending_logs.extend(logs);
         } else {
             let keep = live_log_lines(&self.station);
@@ -457,7 +457,7 @@ fn apply_game_status(
     pending_logs: &mut Vec<(i64, String)>,
     stages: Vec<(i64, LaunchStage)>,
     logs: Vec<(i64, String)>,
-    failed: Option<(i64, String)>,
+    failed: Vec<(i64, String)>,
     crashed: Vec<oneclient_events::GameCrash>,
     keep: usize,
 ) -> bool {
@@ -473,7 +473,7 @@ fn apply_game_status(
         }
     }
     append_game_logs(game, logs, keep);
-    if let Some((cluster_id, message)) = failed {
+    for (cluster_id, message) in failed {
         game.stages.insert(cluster_id, LaunchStage::Exited);
         game.error = Some(message);
     }
@@ -503,7 +503,7 @@ mod tests {
             &mut pending,
             vec![(1, LaunchStage::Checking)],
             vec![(1, "new session".into())],
-            None,
+            Vec::new(),
             Vec::new(),
             DEFAULT_LIVE_LOG_LINES,
         );
@@ -524,7 +524,7 @@ mod tests {
             &mut pending,
             Vec::new(),
             vec![(1, "third".into())],
-            Some((1, "launch failed".into())),
+            vec![(1, "launch failed".into())],
             Vec::new(),
             DEFAULT_LIVE_LOG_LINES,
         );

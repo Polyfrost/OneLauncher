@@ -39,6 +39,8 @@ pub struct MaterializedManifest {
     pub version: u32,
     pub cluster_id: i64,
     pub entries: Vec<ManifestEntry>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub vanished: Vec<ManifestEntry>,
 }
 
 impl MaterializedManifest {
@@ -48,6 +50,7 @@ impl MaterializedManifest {
             version: MANIFEST_VERSION,
             cluster_id,
             entries,
+            vanished: Vec::new(),
         }
     }
 

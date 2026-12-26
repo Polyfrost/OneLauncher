@@ -23,7 +23,8 @@ use oneclient_content::packages::store::manifest::{
     self, FileStamp, ManifestEntry, MaterializedManifest,
 };
 use oneclient_content::packages::store::{
-    artifact_absolute_path, link_or_copy, materialize_file, remove_entry, sweep_staging_files,
+    artifact_absolute_path, cache_local_file, link_or_copy, materialize_file, remove_entry,
+    sweep_staging_files,
 };
 
 const REDIRECTED_DIRS: [&str; 2] = ["logs", "crash-reports"];
@@ -116,20 +117,6 @@ pub async fn materialize_content(
     let mods_swapped = !dedicated && !mods_in_cluster;
     drop_stale_notes(&[game_dir, &cluster_dir, &global_root], mods_swapped).await;
 
-    // In the shared directory this often belongs to another cluster so every
-    // use of it checks the id
-    let loaded_previous = manifest::load(game_dir, manifest::MANIFEST_NAME).await;
-    let previous = if own_packs {
-        loaded_previous
-    } else {
-        loaded_previous.map(without_global_entries)
-    };
-    let previous_global = if own_packs {
-        None
-    } else {
-        manifest::load(&global_root, manifest::GLOBAL_MANIFEST_NAME).await
-    };
-
     let repair_unlinked = mods_in_cluster && !cluster.user_created && !isolated;
     if repair_unlinked && manifest::mods_live_in_cluster(&cluster_dir).await {
         clear_unlinked_mods_once(
@@ -140,11 +127,32 @@ pub async fn materialize_content(
         .await;
     }
 
-    if mods_in_cluster {
-        sync_mods_folder(services, bundles, cluster).await;
+    let synced_folder = if mods_in_cluster {
+        Some(ModsFolder::in_cluster(&cluster_dir))
+    } else if dedicated {
+        Some(ModsFolder::in_game_dir(game_dir))
+    } else {
+        None
+    };
+    if let Some(folder) = &synced_folder {
+        sync_mods_folder(services, bundles, cluster, folder, true).await;
     }
     drop(mods_sync);
     let previous_mods = manifest::load(&cluster_dir, manifest::MODS_MANIFEST_NAME).await;
+
+    // In the shared directory this often belongs to another cluster so every
+    // use of it checks the id
+    let loaded_previous = manifest::load(game_dir, manifest::MANIFEST_NAME).await;
+    let mut previous = if own_packs {
+        loaded_previous
+    } else {
+        loaded_previous.map(without_global_entries)
+    };
+    let mut previous_global = if own_packs {
+        None
+    } else {
+        manifest::load(&global_root, manifest::GLOBAL_MANIFEST_NAME).await
+    };
 
     crate::game::heal::clear_zeroed_files(game_dir).await;
     if mods_in_cluster {
@@ -168,13 +176,23 @@ pub async fn materialize_content(
     }
 
     for content_type in GLOBAL_TYPES {
-        let dir = global_root.join(content_type.folder_name());
-        let seen = if own_packs {
-            previous.as_ref()
+        let (seen, manifest_name) = if own_packs {
+            (previous.as_mut(), manifest::MANIFEST_NAME)
         } else {
-            previous_global.as_ref()
+            (previous_global.as_mut(), manifest::GLOBAL_MANIFEST_NAME)
         };
-        let disabled = disable_hand_removed(services, cluster, &dir, content_type, seen).await;
+        let Some(seen) = seen else {
+            continue;
+        };
+        let disabled = disable_hand_removed(
+            services,
+            cluster,
+            &global_root,
+            manifest_name,
+            content_type,
+            seen,
+        )
+        .await;
 
         if !disabled.is_empty() {
             let (title, body) = removal_notice(&disabled, !own_packs);
@@ -216,7 +234,14 @@ pub async fn materialize_content(
         game_dir
     }
     .join(ContentType::Mod.folder_name());
-    clear_disabled_mod_files(services, cluster, &active_mods_dir).await;
+    let synced_manifest = match &synced_folder {
+        Some(folder) if folder.is_in_cluster() => previous_mods.as_ref(),
+        Some(_) => previous.as_ref(),
+        None => None,
+    }
+    .filter(|manifest| manifest.cluster_id == cluster.id);
+    let late_jars =
+        clear_disabled_mod_files(services, cluster, &active_mods_dir, synced_manifest).await;
 
     let mut unrestored = Vec::new();
     let mut damaged = Vec::new();
@@ -345,11 +370,10 @@ pub async fn materialize_content(
         let mut mod_entries = link_desired(&cluster_dir, &mods, copy_mod_files, &mut failed).await;
         mods_placed(&failed)?;
         mod_entries.extend(held_mods);
-        let spared = if isolated {
-            failed_imports
-        } else {
-            HashSet::new()
-        };
+        let mut spared = late_jars;
+        if isolated {
+            spared.extend(failed_imports);
+        }
         drop_unmaterialized(
             &cluster_dir.join(ContentType::Mod.folder_name()),
             ContentType::Mod,
@@ -667,6 +691,22 @@ async fn shared_copy_stamp(path: &Path, entry: &ManifestEntry) -> Option<Option<
         .await
         .is_ok_and(|disk| polyio::normalize_hash(&disk) == polyio::normalize_hash(&entry.hash))
         .then_some(stamp)
+}
+
+/// The shared pack copies in this folder the user has not replaced
+async fn unchanged_shared_packs(game_dir: &Path) -> Option<MaterializedManifest> {
+    let mut shared_packs = manifest::load(game_dir, manifest::SHARED_PACKS_MANIFEST_NAME).await?;
+    let mut unchanged = Vec::with_capacity(shared_packs.entries.len());
+    for entry in mem::take(&mut shared_packs.entries) {
+        if shared_copy_stamp(&game_dir.join(&entry.path), &entry)
+            .await
+            .is_some()
+        {
+            unchanged.push(entry);
+        }
+    }
+    shared_packs.entries = unchanged;
+    Some(shared_packs)
 }
 
 pub(crate) async fn unlink_shared_packs(game_dir: &Path) {
@@ -1174,14 +1214,27 @@ async fn edited_by_hand(services: &LauncherServices, path: &Path, hash: &str) ->
 
 const MASS_REMOVAL_FLOOR: usize = 3;
 
+#[cfg(test)]
 async fn hand_removed_content(
     dir: &Path,
     content_type: ContentType,
     previous: Option<&MaterializedManifest>,
+    user_added: bool,
 ) -> Vec<(String, String)> {
-    let (mut removed, renamed) = hand_removed_or_renamed(dir, content_type, previous).await;
+    let HandRemoved {
+        mut removed,
+        renamed,
+        ..
+    } = hand_removed_or_renamed(dir, content_type, previous, user_added).await;
     removed.extend(renamed);
     removed
+}
+
+#[derive(Default)]
+struct HandRemoved {
+    removed: Vec<(String, String)>,
+    renamed: Vec<(String, String)>,
+    vanished: Vec<ManifestEntry>,
 }
 
 // names in a manifest whose file is no longer on disk paired with the hash that identifies the row to disable
@@ -1189,18 +1242,15 @@ async fn hand_removed_or_renamed(
     dir: &Path,
     content_type: ContentType,
     previous: Option<&MaterializedManifest>,
-) -> (Vec<(String, String)>, Vec<(String, String)>) {
+    user_added: bool,
+) -> HandRemoved {
     let Some(previous) = previous else {
         return Default::default();
     };
 
-    if polyio::read_dir(dir).await.is_err() {
-        tracing::warn!(
-            dir = %dir.display(),
-            "cannot read the content folder; leaving activity alone"
-        );
+    let Some(names) = file_names(dir).await else {
         return Default::default();
-    }
+    };
 
     let prefix = format!("{}/", content_type.folder_name());
     let mut considered = 0usize;
@@ -1213,7 +1263,7 @@ async fn hand_removed_or_renamed(
         };
         considered += 1;
 
-        if polyio::symlink_metadata(dir.join(name)).await.is_ok() {
+        if still_in_folder(dir, &names, name, &entry.hash).await {
             continue;
         }
 
@@ -1224,27 +1274,154 @@ async fn hand_removed_or_renamed(
         }
     }
 
-    if renamed.is_empty() && removed.len() == considered && considered >= MASS_REMOVAL_FLOOR {
+    if !user_added
+        && renamed.is_empty()
+        && removed.len() == considered
+        && considered >= MASS_REMOVAL_FLOOR
+    {
         tracing::warn!(
             count = considered,
             dir = %dir.display(),
             "everything materialized here is missing; reading that as a folder problem, not as deletions"
         );
-        return Default::default();
+        return HandRemoved {
+            vanished: previous.entries.clone(),
+            ..Default::default()
+        };
     }
 
-    (removed, renamed)
+    HandRemoved {
+        removed,
+        renamed,
+        vanished: Vec::new(),
+    }
+}
+
+async fn file_names(dir: &Path) -> Option<HashSet<String>> {
+    let listed = async {
+        let mut entries = polyio::read_dir(dir).await?;
+        let mut names = HashSet::new();
+        while let Some(entry) = entries.next_entry().await? {
+            names.insert(entry.file_name().to_string_lossy().into_owned());
+        }
+        LauncherResult::Ok(names)
+    }
+    .await;
+
+    listed
+        .inspect_err(|err| {
+            tracing::warn!(
+                dir = %dir.display(),
+                error = %err,
+                "cannot read the content folder; leaving activity alone"
+            );
+        })
+        .ok()
+}
+
+/// Windows and macOS also find a file whose name differs only by case, which is
+/// the user's own unless the content matches
+async fn still_in_folder(dir: &Path, names: &HashSet<String>, name: &str, hash: &str) -> bool {
+    names.contains(name) || hash_matches(&dir.join(name), hash).await
+}
+
+/// Whether a pack landed in the folder since the last launch.
+/// Imports leave switched-off packs and renamed copies unlisted, so those don't count
+async fn has_added_pack(
+    services: &LauncherServices,
+    cluster: &Cluster,
+    root: &Path,
+    content_type: ContentType,
+    previous: &MaterializedManifest,
+) -> LauncherResult<bool> {
+    let sharing = if cluster.shares_content(content_type) {
+        oneclient_content::packages::store::sharing_cluster_ids(
+            &services.db,
+            cluster.shared_group().as_deref(),
+        )
+        .await?
+    } else {
+        vec![cluster.id]
+    };
+    let linked =
+        artifact_dao::list_global_artifacts(&services.db, content_type as i64, &sharing).await?;
+    let shared_packs = unchanged_shared_packs(root).await;
+    let mut ours = ours_in_folder(content_type, &[], Some(previous));
+    ours.extend(ours_in_folder(content_type, &[], shared_packs.as_ref()));
+
+    let dir = root.join(content_type.folder_name());
+    for name in file_names(&dir).await.unwrap_or_default() {
+        if name.starts_with('.')
+            || !has_content_extension(content_type, &name)
+            || ours.contains(&name)
+        {
+            continue;
+        }
+        let path = dir.join(&name);
+        if !polyio::symlink_metadata(&path)
+            .await
+            .is_ok_and(|meta| meta.is_file())
+        {
+            continue;
+        }
+        let Ok(hash) = polyio::sha1_file(&path).await else {
+            continue;
+        };
+        let hash = polyio::normalize_hash(&hash);
+        let new_here = linked
+            .iter()
+            .find(|link| link.hash == hash)
+            .is_none_or(|link| link.enabled != 0 && link.file_name == name);
+        if new_here && is_pack_archive(&path, content_type).await {
+            return Ok(true);
+        }
+    }
+
+    Ok(false)
+}
+
+/// Shader packs may sit one folder deep, which shader loaders accept
+async fn is_pack_archive(path: &Path, content_type: ContentType) -> bool {
+    polyio::zip_entry_names(path).await.is_ok_and(|names| {
+        names.iter().any(|name| match content_type {
+            ContentType::Shader => name.split('/').take(2).any(|part| part == "shaders"),
+            _ => name == "pack.mcmeta",
+        })
+    })
 }
 
 // turns hand-removed content off so the next launch stops putting it back
 async fn disable_hand_removed(
     services: &LauncherServices,
     cluster: &Cluster,
-    dir: &Path,
+    root: &Path,
+    manifest_name: &str,
     content_type: ContentType,
-    previous: Option<&MaterializedManifest>,
+    previous: &mut MaterializedManifest,
 ) -> Vec<String> {
-    let removed = hand_removed_content(dir, content_type, previous).await;
+    let dir = root.join(content_type.folder_name());
+    let mut found = hand_removed_or_renamed(&dir, content_type, Some(previous), false).await;
+    if !found.vanished.is_empty() {
+        match has_added_pack(services, cluster, root, content_type, previous).await {
+            Ok(true) => {
+                found = hand_removed_or_renamed(&dir, content_type, Some(previous), true).await;
+            }
+            Ok(false) => {}
+            Err(err) => tracing::warn!(
+                cluster_id = cluster.id,
+                error = %err,
+                "cannot list the linked packs; leaving the missing ones on"
+            ),
+        }
+    }
+    let mut removed = found.removed;
+    removed.extend(found.renamed);
+    forget_removed_entries(root, manifest_name, content_type, &removed).await;
+    previous.entries.retain(|entry| {
+        !removed
+            .iter()
+            .any(|(name, _)| entry.path == manifest::entry_path(content_type.folder_name(), name))
+    });
     disable_removed(services, cluster, content_type, removed).await
 }
 
@@ -1366,8 +1543,19 @@ pub async fn sync_cluster_mods(state: &LauncherState, cluster_id: i64) -> bool {
         return false;
     }
 
-    if manifest::mods_live_in_cluster(&cluster_dir).await {
-        return sync_mods_folder(&state.services, &state.bundles, &cluster).await;
+    let synced_folder = if manifest::mods_live_in_cluster(&cluster_dir).await {
+        Some(ModsFolder::in_cluster(&cluster_dir))
+    } else if !in_cluster
+        && manifest::load(&cluster_dir, manifest::MANIFEST_NAME)
+            .await
+            .is_some_and(|loaded| loaded.cluster_id == cluster_id)
+    {
+        Some(ModsFolder::in_game_dir(&cluster_dir))
+    } else {
+        None
+    };
+    if let Some(folder) = synced_folder {
+        return sync_mods_folder(&state.services, &state.bundles, &cluster, &folder, false).await;
     }
 
     let dir = cluster_dir.join(ContentType::Mod.folder_name());
@@ -1387,7 +1575,11 @@ pub async fn sync_cluster_mods(state: &LauncherState, cluster_id: i64) -> bool {
         .map(|(name, _)| name.as_str())
         .collect();
 
-    import_added(&state.services, &cluster, &dir, &added, true).await
+    let changed = import_added(&state.services, &cluster, &dir, &added, true).await;
+    !forget_replaced_builds(&state.services, &cluster)
+        .await
+        .is_empty()
+        || changed
 }
 
 async fn launch_uses_cluster_mods(state: &LauncherState, cluster: &Cluster) -> bool {
@@ -1432,6 +1624,72 @@ async fn import_added(
     changed
 }
 
+async fn mark_removed_by_hand(
+    services: &LauncherServices,
+    cluster: &Cluster,
+    name: &str,
+    hash: &str,
+) {
+    if let Err(err) = artifact_dao::mark_removed_by_hand(&services.db, cluster.id, hash).await {
+        tracing::warn!(file = %name, error = %err, "failed to record a mod as removed by hand");
+    }
+}
+
+async fn forget_replaced_builds(services: &LauncherServices, cluster: &Cluster) -> Vec<String> {
+    let flagged = match artifact_dao::list_removed_by_hand(&services.db, cluster.id).await {
+        Ok(flagged) => flagged,
+        Err(err) => {
+            tracing::warn!(error = %err, "cannot list mods removed by hand; keeping their cards");
+            return Vec::new();
+        }
+    };
+    if flagged.is_empty() {
+        return Vec::new();
+    }
+    let Some(linked) = linked_mods(cluster, &services.content()).await else {
+        return Vec::new();
+    };
+
+    let mut ids = HashSet::new();
+    for link in linked.iter().filter(|link| link.enabled) {
+        if let Some(id) = jar_mod_id(services, &link.hash).await {
+            ids.insert(id.id);
+        }
+    }
+
+    let mut forgotten = Vec::new();
+    for hash in flagged {
+        let Some(link) = linked.iter().find(|link| link.hash == hash) else {
+            continue;
+        };
+        let Some(id) = jar_mod_id(services, &hash).await else {
+            continue;
+        };
+        if !ids.contains(&id.id) {
+            continue;
+        }
+
+        match artifact_dao::forget_removed_by_hand(&services.db, cluster.id, &hash).await {
+            Ok(true) => {
+                tracing::info!(
+                    file = %link.cluster_file_name,
+                    mod_id = %id.id,
+                    "a build removed by hand was replaced by a new one; dropping its card"
+                );
+                forgotten.push(hash);
+            }
+            Ok(false) => {}
+            Err(err) => tracing::warn!(
+                file = %link.cluster_file_name,
+                error = %err,
+                "failed to drop the card of a replaced build"
+            ),
+        }
+    }
+
+    forgotten
+}
+
 fn merge_live_writes(
     mut current: MaterializedManifest,
     previous: &MaterializedManifest,
@@ -1450,21 +1708,48 @@ fn merge_live_writes(
     current
 }
 
+/// A folder this instance alone keeps its mods in, and the manifest that lists them
+struct ModsFolder {
+    root: PathBuf,
+    manifest_name: &'static str,
+}
+
+impl ModsFolder {
+    fn in_cluster(cluster_dir: &Path) -> Self {
+        Self {
+            root: cluster_dir.to_path_buf(),
+            manifest_name: manifest::MODS_MANIFEST_NAME,
+        }
+    }
+
+    /// Loaders that can't be pointed at another folder, like Forge. The manifest covers packs too
+    fn in_game_dir(game_dir: &Path) -> Self {
+        Self {
+            root: game_dir.to_path_buf(),
+            manifest_name: manifest::MANIFEST_NAME,
+        }
+    }
+
+    fn is_in_cluster(&self) -> bool {
+        self.manifest_name == manifest::MODS_MANIFEST_NAME
+    }
+}
+
 async fn sync_mods_folder(
     services: &LauncherServices,
     bundles: &BundlesManager,
     cluster: &Cluster,
+    folder: &ModsFolder,
+    launching: bool,
 ) -> bool {
-    let Ok(cluster_dir) = cluster.dir() else {
-        return false;
-    };
-    let Some(previous) = manifest::load(&cluster_dir, manifest::MODS_MANIFEST_NAME)
+    let root = &folder.root;
+    let Some(previous) = manifest::load(root, folder.manifest_name)
         .await
         .filter(|loaded| loaded.cluster_id == cluster.id)
     else {
         return false;
     };
-    let dir = cluster_dir.join(ContentType::Mod.folder_name());
+    let dir = root.join(ContentType::Mod.folder_name());
     let ctx = services.content();
 
     let Some(linked) = linked_mods(cluster, &ctx).await else {
@@ -1473,8 +1758,8 @@ async fn sync_mods_folder(
     let Some(on_disk) = jars_on_disk(services, &dir, &linked).await else {
         return false;
     };
-    let names_on_disk: HashSet<&str> = on_disk.iter().map(|(name, _)| name.as_str()).collect();
     let mut changed = false;
+    let mut unexplained = Vec::new();
     let mut added = Vec::new();
     let mut replaced: Vec<(String, String, String)> = Vec::new();
 
@@ -1488,6 +1773,7 @@ async fn sync_mods_folder(
         if materialized {
             continue;
         }
+        unexplained.push(hash);
 
         replaced.extend(
             linked
@@ -1500,7 +1786,7 @@ async fn sync_mods_folder(
 
         if let Some(link) = linked.iter().find(|link| &link.hash == hash) {
             if link.cluster_file_name != *name
-                && !names_on_disk.contains(link.cluster_file_name.as_str())
+                && !on_disk.contains(&(link.cluster_file_name.clone(), hash.clone()))
             {
                 tracing::info!(from = %link.cluster_file_name, to = %name, "mod renamed by hand");
                 match artifact_dao::link_cluster_artifact(&services.db, cluster.id, hash, name)
@@ -1537,46 +1823,85 @@ async fn sync_mods_folder(
     let Some(linked) = linked_mods(cluster, &ctx).await else {
         return changed;
     };
+    let user_added = unexplained
+        .iter()
+        .any(|hash| linked.iter().any(|link| link.hash == **hash));
 
     for (name, old_hash, new_hash) in &replaced {
         if !linked.iter().any(|link| link.hash == *new_hash) {
             continue;
         }
-        tracing::info!(file = %name, "mod replaced by hand; switching the old copy off");
         detach_overwritten_link(services, &dir.join(name), old_hash).await;
         let relative = manifest::entry_path(ContentType::Mod.folder_name(), name);
-        forget_manifest_entry(&cluster_dir, &relative).await;
+        forget_manifest_entries(root, folder.manifest_name, &[relative]).await;
+        if let Some((moved_to, _)) = on_disk.iter().find(|(_, hash)| hash == old_hash) {
+            // Writing over a linked jar damages the cached copy, and this may be the only good one left
+            if let Err(err) = cache_local_file(&dir.join(moved_to), ContentType::Mod, &ctx).await {
+                tracing::warn!(file = %moved_to, error = %err, "failed to cache a renamed mod");
+            }
+            continue;
+        }
+        tracing::info!(file = %name, "mod replaced by hand; switching the old copy off");
         match PackageStore::set_artifact_enabled_to(cluster.id, old_hash, false, &ctx).await {
-            Ok(_) => changed = true,
+            Ok(_) => {
+                changed = true;
+                mark_removed_by_hand(services, cluster, name, old_hash).await;
+            }
             Err(err) => {
                 tracing::warn!(file = %name, error = %err, "failed to switch the replaced mod off")
             }
         }
     }
 
-    let (removed, renamed) = {
+    let HandRemoved {
+        mut removed,
+        mut renamed,
+        mut vanished,
+    } = {
         let _guard = manifest::lock().await;
-        match manifest::load(&cluster_dir, manifest::MODS_MANIFEST_NAME).await {
+        match manifest::load(root, folder.manifest_name).await {
             Some(fresh) => {
                 let mut live = live_mod_entries(&previous, &linked);
                 live.entries.retain(|entry| fresh.entries.contains(entry));
-                hand_removed_or_renamed(&dir, ContentType::Mod, Some(&live)).await
+                hand_removed_or_renamed(&dir, ContentType::Mod, Some(&live), user_added).await
             }
             None => Default::default(),
         }
     };
+    let earlier = MaterializedManifest::new(cluster.id, previous.vanished.clone());
+    let names = file_names(&dir).await;
+    for entry in live_mod_entries(&earlier, &linked).entries {
+        let Some((_, name)) = entry.path.split_once('/') else {
+            continue;
+        };
+        if let Some(names) = &names
+            && still_in_folder(&dir, names, name, &entry.hash).await
+        {
+            continue;
+        }
+        if hash_matches(&dir.join(format!("{name}.disabled")), &entry.hash).await {
+            renamed.push((name.to_owned(), entry.hash));
+        } else if user_added && names.is_some() {
+            removed.push((name.to_owned(), entry.hash));
+        } else {
+            vanished.push(entry);
+        }
+    }
     let removed = spare_hidden_libraries(services, bundles, cluster, &dir, removed).await;
-    let disabled = disable_removed(
-        services,
-        cluster,
-        ContentType::Mod,
-        removed.iter().chain(&renamed).cloned().collect(),
-    )
-    .await;
+    let off: Vec<(String, String)> = removed.iter().chain(&renamed).cloned().collect();
+    forget_removed_entries(root, folder.manifest_name, ContentType::Mod, &off).await;
+    let disabled = disable_removed(services, cluster, ContentType::Mod, off).await;
     changed |= !disabled.is_empty();
+    for (name, hash) in &removed {
+        if disabled.contains(name) {
+            mark_removed_by_hand(services, cluster, name, hash).await;
+        }
+    }
+    let forgotten = forget_replaced_builds(services, cluster).await;
+    changed |= !forgotten.is_empty();
     let parked: Vec<ManifestEntry> = renamed
         .into_iter()
-        .filter(|(name, _)| disabled.contains(name))
+        .filter(|(name, _)| folder.is_in_cluster() && disabled.contains(name))
         .map(|(name, hash)| ManifestEntry {
             path: manifest::entry_path(ContentType::Mod.folder_name(), &format!("{name}.disabled")),
             hash,
@@ -1585,8 +1910,8 @@ async fn sync_mods_folder(
         .collect();
     let gone: Vec<String> = removed
         .into_iter()
+        .filter(|(name, hash)| disabled.contains(name) && !forgotten.contains(hash))
         .map(|(name, _)| name)
-        .filter(|name| disabled.contains(name))
         .collect();
     if !gone.is_empty() {
         let (title, body) = removal_notice(&gone, cluster.shares_content(ContentType::Mod));
@@ -1597,13 +1922,21 @@ async fn sync_mods_folder(
         return changed;
     };
     let mut current = next_mods_manifest(&previous, on_disk, &linked);
+    if !launching {
+        current.vanished = vanished;
+    }
     for entry in parked {
         if !current.contains(&entry.path) {
             current.entries.push(entry);
         }
     }
+    let mods_prefix = format!("{}/", ContentType::Mod.folder_name());
     for entry in &previous.entries {
-        let path = cluster_dir.join(&entry.path);
+        if !entry.path.starts_with(&mods_prefix) {
+            current.entries.push(entry.clone());
+            continue;
+        }
+        let path = root.join(&entry.path);
         let kept = if entry.path.ends_with(".disabled") {
             still_parked(&path, &entry.hash).await
         } else {
@@ -1616,11 +1949,11 @@ async fn sync_mods_folder(
     }
     {
         let _guard = manifest::lock().await;
-        let current = match manifest::load(&cluster_dir, manifest::MODS_MANIFEST_NAME).await {
+        let current = match manifest::load(root, folder.manifest_name).await {
             Some(fresh) => merge_live_writes(current, &previous, &fresh),
             None => current,
         };
-        manifest::save(&cluster_dir, manifest::MODS_MANIFEST_NAME, &current).await;
+        manifest::save(root, folder.manifest_name, &current).await;
     }
 
     changed
@@ -1739,6 +2072,7 @@ async fn cache_link_hash(
     name: &str,
     linked: &[oneclient_content::packages::LinkedArtifactInfo],
 ) -> Option<String> {
+    // A hard link (Windows) keeps its file id when it is overwritten in place, so it is hashed instead
     let target = polyio::read_link(path).await.ok()?;
 
     for link in linked.iter().filter(|link| link.cluster_file_name == name) {
@@ -1778,12 +2112,30 @@ async fn detach_overwritten_link(services: &LauncherServices, path: &Path, old_h
     true
 }
 
-async fn forget_manifest_entry(cluster_dir: &Path, relative: &str) {
-    let _guard = manifest::lock().await;
-    if let Some(mut loaded) = manifest::load(cluster_dir, manifest::MODS_MANIFEST_NAME).await {
-        loaded.entries.retain(|entry| entry.path != relative);
-        manifest::save(cluster_dir, manifest::MODS_MANIFEST_NAME, &loaded).await;
+async fn forget_manifest_entries(root: &Path, manifest_name: &str, paths: &[String]) {
+    if paths.is_empty() {
+        return;
     }
+    let _guard = manifest::lock().await;
+    if let Some(mut loaded) = manifest::load(root, manifest_name).await {
+        loaded.entries.retain(|entry| !paths.contains(&entry.path));
+        manifest::save(root, manifest_name, &loaded).await;
+    }
+}
+
+/// Switching content off deletes the file its manifest entry names, and that can
+/// be the user's own file when the two names differ only by case
+async fn forget_removed_entries(
+    root: &Path,
+    manifest_name: &str,
+    content_type: ContentType,
+    removed: &[(String, String)],
+) {
+    let paths: Vec<String> = removed
+        .iter()
+        .map(|(name, _)| manifest::entry_path(content_type.folder_name(), name))
+        .collect();
+    forget_manifest_entries(root, manifest_name, &paths).await;
 }
 
 fn live_mod_entries(
@@ -2021,6 +2373,24 @@ async fn desired_linked(
     if let Some(mods_dir) = parked_in
         && wanted.contains(&ContentType::Mod)
     {
+        let sharing = if cluster.shares_content(ContentType::Mod) {
+            oneclient_content::packages::store::sharing_cluster_ids(
+                &services.db,
+                cluster.shared_group().as_deref(),
+            )
+            .await?
+        } else {
+            vec![cluster.id]
+        };
+        let removed_by_hand: HashSet<String> =
+            artifact_dao::removed_by_hand_in(&services.db, &sharing)
+                .await?
+                .into_iter()
+                .collect();
+        let disabled = disabled
+            .into_iter()
+            .filter(|link| !removed_by_hand.contains(&link.hash))
+            .collect();
         let parked = parked_mods(services, mods_dir, disabled, live_projects, &desired).await?;
         desired.extend(parked);
     }
@@ -2768,18 +3138,31 @@ async fn prune_previous(
 }
 
 #[tracing::instrument(skip(services, cluster), fields(cluster_id = cluster.id), level = "debug")]
-async fn clear_disabled_mod_files(services: &LauncherServices, cluster: &Cluster, mods_dir: &Path) {
+async fn clear_disabled_mod_files(
+    services: &LauncherServices,
+    cluster: &Cluster,
+    mods_dir: &Path,
+    synced: Option<&MaterializedManifest>,
+) -> HashSet<String> {
+    let mut late = HashSet::new();
     let linked = match PackageStore::list_linked_artifacts(cluster.id, &services.content()).await {
         Ok(linked) => linked,
         Err(err) => {
             tracing::warn!(error = %err, "cannot list links; leaving the mods folder alone");
-            return;
+            return late;
         }
     };
 
     for name in disabled_mod_names(&linked) {
         let path = mods_dir.join(&name);
         if polyio::symlink_metadata(&path).await.is_err() {
+            continue;
+        }
+        // the sync before this lists every jar it saw, so this one landed after it and is the user's
+        let relative = manifest::entry_path(ContentType::Mod.folder_name(), &name);
+        if synced.is_some_and(|manifest| !manifest.contains(&relative)) {
+            tracing::info!(file = %name, "a jar landed during the launch; leaving it for the next sync");
+            late.insert(name);
             continue;
         }
 
@@ -2808,6 +3191,8 @@ async fn clear_disabled_mod_files(services: &LauncherServices, cluster: &Cluster
             tracing::warn!(file = %path.display(), error = %err, "failed to clear a live mod's disabled twin");
         }
     }
+
+    late
 }
 
 fn disabled_mod_names(
@@ -2892,25 +3277,13 @@ async fn import_manual_content_with(
     };
 
     // Not held across the import loop below, which is long and does not need it
-    let (manifest, mut shared_packs) = {
+    let (manifest, shared_packs) = {
         let _guard = manifest::lock().await;
         (
             manifest::load(game_dir, manifest::MANIFEST_NAME).await,
-            manifest::load(game_dir, manifest::SHARED_PACKS_MANIFEST_NAME).await,
+            unchanged_shared_packs(game_dir).await,
         )
     };
-    if let Some(shared_packs) = shared_packs.as_mut() {
-        let mut unchanged = Vec::with_capacity(shared_packs.entries.len());
-        for entry in mem::take(&mut shared_packs.entries) {
-            if shared_copy_stamp(&game_dir.join(&entry.path), &entry)
-                .await
-                .is_some()
-            {
-                unchanged.push(entry);
-            }
-        }
-        shared_packs.entries = unchanged;
-    }
 
     // under the old layout mods sit in the game directory and are matched
     // against its manifest exactly like resource packs and shaders
@@ -3155,6 +3528,12 @@ async fn import_from_dir(
                 linked_hashes.insert(row.hash.clone());
                 if discard_originals {
                     discard_adopted_original(&row, &path, name).await;
+                } else if content_type == ContentType::Mod
+                    && let Some(root) = dir.parent()
+                    // left unlisted, a switched-off mod put back by hand is switched on by the next sync
+                    && !matches_disabled_link(services, cluster, &path, &row.hash).await
+                {
+                    list_adopted_mod(cluster, root, relative, row.hash).await;
                 }
             }
             Some(Err(_)) => {
@@ -3214,6 +3593,28 @@ async fn adopt_file(
         ),
     }
     Some(imported)
+}
+
+/// An unlisted jar reads as added since, so the next sync would switch it back
+/// on after the user switched it off
+async fn list_adopted_mod(cluster: &Cluster, root: &Path, path: String, hash: String) {
+    let manifest_name = if manifest::mods_live_in_cluster(root).await {
+        manifest::MODS_MANIFEST_NAME
+    } else {
+        manifest::MANIFEST_NAME
+    };
+    let _guard = manifest::lock().await;
+    if let Some(mut loaded) = manifest::load(root, manifest_name).await
+        && loaded.cluster_id == cluster.id
+        && !loaded.contains(&path)
+    {
+        loaded.entries.push(ManifestEntry {
+            path,
+            hash,
+            stamp: None,
+        });
+        manifest::save(root, manifest_name, &loaded).await;
+    }
 }
 
 async fn discard_adopted_original(
@@ -3784,6 +4185,53 @@ async fn sync_fabric_dep_overrides(cluster: &Cluster, game_dir: &Path) -> Launch
 
 #[cfg(test)]
 mod tests {
+    #[tokio::test]
+    async fn a_jar_that_lands_after_the_sync_is_not_cleared() {
+        use super::*;
+        use crate::clusters::CreateClusterOptions;
+        use oneclient_common::domain::GameLoader;
+
+        let state = crate::dev::ephemeral_state().await.unwrap();
+        let global = state.settings.read().global_game_settings.clone();
+        let cluster = state
+            .clusters
+            .create(
+                &global,
+                CreateClusterOptions::new("Late Jar", "1.21.1", GameLoader::Fabric),
+            )
+            .await
+            .unwrap();
+        let mods = cluster.dir().unwrap().join("mods");
+        polyio::create_dir_all(&mods).await.unwrap();
+        let ctx = state.services.content();
+        let mut entries = Vec::new();
+        for name in ["seen.jar", "late.jar"] {
+            let path = mods.join(name);
+            polyio::write(&path, name.as_bytes()).await.unwrap();
+            let row =
+                PackageStore::import_local_file(&path, None, ContentType::Mod, cluster.id, &ctx)
+                    .await
+                    .unwrap();
+            PackageStore::set_artifact_enabled_to(cluster.id, &row.hash, false, &ctx)
+                .await
+                .unwrap();
+            polyio::write(&path, name.as_bytes()).await.unwrap();
+            entries.push(ManifestEntry {
+                path: manifest::entry_path("mods", name),
+                hash: row.hash,
+                stamp: None,
+            });
+        }
+        entries.truncate(1);
+        let synced = MaterializedManifest::new(cluster.id, entries);
+
+        let late = clear_disabled_mod_files(&state.services, &cluster, &mods, Some(&synced)).await;
+
+        assert_eq!(late, HashSet::from(["late.jar".to_owned()]));
+        assert!(mods.join("late.jar").exists());
+        assert!(!mods.join("seen.jar").exists());
+    }
+
     #[tokio::test]
     async fn a_cached_jar_with_a_zeroed_tail_is_damaged_despite_its_size() {
         use super::*;
@@ -4758,7 +5206,8 @@ mod tests {
         let dir = mods_scratch("hand_removed", &["kept.jar", "also_kept.jar"]).await;
         let manifest = mods_manifest(&["kept.jar", "gone.jar", "also_kept.jar"]);
 
-        let removed = hand_removed_content(dir.path(), ContentType::Mod, Some(&manifest)).await;
+        let removed =
+            hand_removed_content(dir.path(), ContentType::Mod, Some(&manifest), false).await;
 
         assert_eq!(removed, vec![("gone.jar".into(), "hash-gone.jar".into())]);
 
@@ -4770,7 +5219,8 @@ mod tests {
         let dir = mods_scratch("renamed_away", &["sodium.jar.disabled", "other.jar"]).await;
         let manifest = mods_manifest(&["sodium.jar", "other.jar"]);
 
-        let removed = hand_removed_content(dir.path(), ContentType::Mod, Some(&manifest)).await;
+        let removed =
+            hand_removed_content(dir.path(), ContentType::Mod, Some(&manifest), false).await;
 
         assert_eq!(removed.len(), 1);
         assert_eq!(removed[0].0, "sodium.jar");
@@ -4792,7 +5242,8 @@ mod tests {
             entry.hash.clone_from(&jar_hash);
         }
 
-        let removed = hand_removed_content(dir.path(), ContentType::Mod, Some(&manifest)).await;
+        let removed =
+            hand_removed_content(dir.path(), ContentType::Mod, Some(&manifest), false).await;
         assert_eq!(removed.len(), 3);
 
         polyio::remove_file(dir.join("b.jar.disabled"))
@@ -4801,14 +5252,16 @@ mod tests {
         polyio::remove_file(dir.join("c.jar.disabled"))
             .await
             .unwrap();
-        let removed = hand_removed_content(dir.path(), ContentType::Mod, Some(&manifest)).await;
+        let removed =
+            hand_removed_content(dir.path(), ContentType::Mod, Some(&manifest), false).await;
         let names: Vec<&str> = removed.iter().map(|(name, _)| name.as_str()).collect();
         assert_eq!(names, ["b.jar", "c.jar", "a.jar"]);
 
         polyio::write(dir.join("a.jar.disabled"), b"other".as_slice())
             .await
             .unwrap();
-        let removed = hand_removed_content(dir.path(), ContentType::Mod, Some(&manifest)).await;
+        let removed =
+            hand_removed_content(dir.path(), ContentType::Mod, Some(&manifest), false).await;
         assert!(removed.is_empty());
 
         std::fs::remove_dir_all(dir.path()).ok();
@@ -4820,7 +5273,7 @@ mod tests {
         let missing = Path::new("definitely-not-a-directory-ю");
 
         assert!(
-            hand_removed_content(missing, ContentType::Mod, Some(&manifest))
+            hand_removed_content(missing, ContentType::Mod, Some(&manifest), false)
                 .await
                 .is_empty()
         );
@@ -4832,11 +5285,58 @@ mod tests {
         let manifest = mods_manifest(&["a.jar", "b.jar", "c.jar", "d.jar"]);
 
         assert!(
-            hand_removed_content(dir.path(), ContentType::Mod, Some(&manifest))
+            hand_removed_content(dir.path(), ContentType::Mod, Some(&manifest), false)
                 .await
                 .is_empty(),
             "an empty folder where everything was is not four deliberate deletions"
         );
+
+        std::fs::remove_dir_all(dir.path()).ok();
+    }
+
+    #[tokio::test]
+    async fn a_wholesale_disappearance_next_to_an_added_jar_reads_as_deletions() {
+        let dir = mods_scratch("all_swapped", &["mine.jar"]).await;
+        let manifest = mods_manifest(&["a.jar", "b.jar", "c.jar", "d.jar"]);
+
+        let swapped =
+            hand_removed_or_renamed(dir.path(), ContentType::Mod, Some(&manifest), true).await;
+        assert_eq!(swapped.removed.len(), 4);
+        assert!(swapped.vanished.is_empty());
+
+        let unexplained =
+            hand_removed_or_renamed(dir.path(), ContentType::Mod, Some(&manifest), false).await;
+        assert!(unexplained.removed.is_empty());
+        assert_eq!(unexplained.vanished, manifest.entries);
+
+        std::fs::remove_dir_all(dir.path()).ok();
+    }
+
+    #[tokio::test]
+    async fn a_jar_whose_name_differs_only_by_case_does_not_stand_in_for_the_old_one() {
+        let dir = mods_scratch("case_only", &["Sodium.jar"]).await;
+        let mut manifest = mods_manifest(&["sodium.jar"]);
+
+        assert_eq!(
+            hand_removed_content(dir.path(), ContentType::Mod, Some(&manifest), false)
+                .await
+                .len(),
+            1
+        );
+
+        if std::fs::exists(dir.path().join("sodium.jar")).unwrap() {
+            manifest.entries[0].hash = polyio::normalize_hash(
+                &polyio::sha1_file(dir.path().join("Sodium.jar"))
+                    .await
+                    .unwrap(),
+            );
+            assert!(
+                hand_removed_content(dir.path(), ContentType::Mod, Some(&manifest), false)
+                    .await
+                    .is_empty(),
+                "the same file under another case is still there"
+            );
+        }
 
         std::fs::remove_dir_all(dir.path()).ok();
     }
@@ -4847,7 +5347,7 @@ mod tests {
         let manifest = mods_manifest(&["a.jar", "b.jar"]);
 
         assert_eq!(
-            hand_removed_content(dir.path(), ContentType::Mod, Some(&manifest))
+            hand_removed_content(dir.path(), ContentType::Mod, Some(&manifest), false)
                 .await
                 .len(),
             2
@@ -4861,7 +5361,7 @@ mod tests {
         let dir = mods_scratch("no_manifest", &[]).await;
 
         assert!(
-            hand_removed_content(dir.path(), ContentType::Mod, None)
+            hand_removed_content(dir.path(), ContentType::Mod, None, false)
                 .await
                 .is_empty()
         );

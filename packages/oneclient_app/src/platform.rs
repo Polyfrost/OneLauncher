@@ -113,11 +113,13 @@ pub fn set_current_window_icon(window: &Window) {
 pub fn set_window_icon(window: &Window, icon: AppIcon) {
     #[cfg(not(target_os = "macos"))]
     {
+        #[cfg(target_os = "windows")]
+        let dark = icon == AppIcon::Dark;
         let icon = freya::prelude::LaunchConfig::window_icon(app_icon_png(icon));
         #[cfg(target_os = "windows")]
         {
             use freya::winit::platform::windows::WindowExtWindows;
-            window.set_taskbar_icon(Some(icon.clone()));
+            window.set_taskbar_icon(dark.then(|| icon.clone()));
         }
         window.set_window_icon(Some(icon));
     }
@@ -131,16 +133,15 @@ pub fn apply_app_icon(icon: AppIcon) {
     });
     #[cfg(not(target_os = "macos"))]
     {
-        let windows = [
-            MAIN_WINDOW.get(),
-            crate::view::console::window_id(),
-            crate::view::chat::chat_window_id(),
-        ];
-        for id in windows.into_iter().flatten() {
-            Platform::get().with_window(id, move |window| set_window_icon(window, icon));
-        }
+        drop(
+            Platform::get().post_callback(move |ctx: &mut RendererContext| {
+                for window in ctx.windows.values() {
+                    set_window_icon(window.window(), icon);
+                }
+            }),
+        );
         tokio::task::spawn_blocking(|| {
-            let dark = current_app_icon() == AppIcon::Dark;
+            let dark = || current_app_icon() == AppIcon::Dark;
             if let Err(err) = oneclient_protocol::app_icon::apply(dark, None) {
                 tracing::warn!("could not update the installed app icon: {err:#}");
             }
@@ -215,11 +216,20 @@ fn exit(restart: bool) {
         )
         .await;
         if let Ok(state) = crate::launcher::state() {
+            if restart
+                && let Err(err) =
+                    oneclient_core::settings::store::save_current_settings(&state.settings).await
+            {
+                tracing::warn!("couldn't save settings before restarting: {err:#}");
+            }
             oneclient_core::shutdown(&state).await;
         }
         if restart {
-            let relaunched = oneclient_protocol::shortcut::launcher_exe()
-                .and_then(|exe| Ok(std::process::Command::new(exe).spawn()?));
+            let relaunched = oneclient_protocol::shortcut::launcher_exe().and_then(|exe| {
+                let mut command = std::process::Command::new(exe);
+                oneclient_common::process::strip_appimage_env(&mut command);
+                Ok(command.spawn()?)
+            });
             if let Err(err) = relaunched {
                 tracing::warn!("couldn't restart OneClient: {err:#}");
             }

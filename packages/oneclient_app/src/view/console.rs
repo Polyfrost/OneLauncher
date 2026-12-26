@@ -23,11 +23,6 @@ static CONSOLE_WINDOW: SingleWindow = SingleWindow::new();
 
 static PREVIOUS_DIRECTIVES: Mutex<Option<String>> = Mutex::new(None);
 
-#[cfg(not(target_os = "macos"))]
-pub fn window_id() -> Option<freya::winit::window::WindowId> {
-    CONSOLE_WINDOW.window_id()
-}
-
 pub fn open_log_console() {
     let opening = match CONSOLE_WINDOW.claim() {
         Claim::Focus(id) => {

@@ -54,11 +54,6 @@ pub fn open_chat_window() {
     });
 }
 
-#[cfg(not(target_os = "macos"))]
-pub fn chat_window_id() -> Option<freya::winit::window::WindowId> {
-    CHAT_WINDOW.window_id()
-}
-
 pub fn is_chat_window_open() -> bool {
     CHAT_WINDOW.is_open()
 }

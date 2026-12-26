@@ -12,9 +12,12 @@ pub use imp::needs_restart;
 
 const DARK_PNG: &[u8] = include_bytes!("../../icons/app-icon-dark.png");
 
-pub fn apply(dark: bool, launcher: Option<&std::path::Path>) -> anyhow::Result<()> {
+pub fn apply(
+    dark: impl FnOnce() -> bool,
+    launcher: Option<&std::path::Path>,
+) -> anyhow::Result<()> {
     static APPLYING: std::sync::Mutex<()> = std::sync::Mutex::new(());
     let _applying = APPLYING.lock().unwrap_or_else(|err| err.into_inner());
-    let dir = oneclient_common::paths::config_dir()?.join("app-icon");
-    imp::apply(dark.then_some(DARK_PNG), &dir, launcher)
+    let dir = oneclient_common::paths::app_icon_dir()?;
+    imp::apply(dark().then_some(DARK_PNG), &dir, launcher)
 }

@@ -365,12 +365,20 @@ async fn apply_change(
         }
         #[cfg(not(target_os = "macos"))]
         "app_icon" => {
-            let dark = state.settings.read().app_icon == oneclient_core::settings::AppIcon::Dark;
             let launcher = match host {
-                super::Host::Headless if cfg!(windows) => super::cluster::app_exe().ok(),
+                super::Host::Headless if cfg!(windows) => {
+                    let Ok(exe) = super::cluster::app_exe() else {
+                        out.line(dim("Applies the next time OneClient opens."));
+                        return Ok(());
+                    };
+                    Some(exe)
+                }
                 _ => None,
             };
+            let state = state.clone();
             tokio::task::spawn_blocking(move || {
+                let dark =
+                    || state.settings.read().app_icon == oneclient_core::settings::AppIcon::Dark;
                 oneclient_protocol::app_icon::apply(dark, launcher.as_deref())
             })
             .await??;

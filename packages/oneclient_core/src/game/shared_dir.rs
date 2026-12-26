@@ -183,8 +183,6 @@ pub async fn materialize_content(
         let Some(seen) = seen else {
             continue;
         };
-        let user_added =
-            own_packs && has_added_pack(&global_root, content_type, &linked, seen).await;
         let disabled = disable_hand_removed(
             services,
             cluster,
@@ -192,7 +190,6 @@ pub async fn materialize_content(
             manifest_name,
             content_type,
             seen,
-            user_added,
         )
         .await;
 
@@ -1200,6 +1197,7 @@ async fn edited_by_hand(services: &LauncherServices, path: &Path, hash: &str) ->
 
 const MASS_REMOVAL_FLOOR: usize = 3;
 
+#[cfg(test)]
 async fn hand_removed_content(
     dir: &Path,
     content_type: ContentType,
@@ -1310,14 +1308,26 @@ async fn still_in_folder(dir: &Path, names: &HashSet<String>, name: &str, hash: 
     names.contains(name) || hash_matches(&dir.join(name), hash).await
 }
 
-/// Whether a pack landed in the instance's own folder since the last launch.
+/// Whether a pack landed in the folder since the last launch.
 /// Imports leave switched-off packs and renamed copies unlisted, so those don't count
 async fn has_added_pack(
+    services: &LauncherServices,
+    cluster: &Cluster,
     root: &Path,
     content_type: ContentType,
-    linked: &[oneclient_content::packages::LinkedArtifactInfo],
     previous: &MaterializedManifest,
-) -> bool {
+) -> LauncherResult<bool> {
+    let sharing = if cluster.shares_content(content_type) {
+        oneclient_content::packages::store::sharing_cluster_ids(
+            &services.db,
+            cluster.shared_group().as_deref(),
+        )
+        .await?
+    } else {
+        vec![cluster.id]
+    };
+    let linked =
+        artifact_dao::list_global_artifacts(&services.db, content_type as i64, &sharing).await?;
     let shared_packs = manifest::load(root, manifest::SHARED_PACKS_MANIFEST_NAME).await;
     let mut ours = ours_in_folder(content_type, &[], Some(previous));
     ours.extend(ours_in_folder(content_type, &[], shared_packs.as_ref()));
@@ -1343,18 +1353,18 @@ async fn has_added_pack(
         let hash = polyio::normalize_hash(&hash);
         let new_here = linked
             .iter()
-            .find(|link| link.content_type == content_type && link.hash == hash)
-            .is_none_or(|link| link.enabled && link.cluster_file_name == name);
+            .find(|link| link.hash == hash)
+            .is_none_or(|link| link.enabled != 0 && link.file_name == name);
         if new_here
             && polyio::read_zip_file_entries(&path, |_| false)
                 .await
                 .is_ok()
         {
-            return true;
+            return Ok(true);
         }
     }
 
-    false
+    Ok(false)
 }
 
 // turns hand-removed content off so the next launch stops putting it back
@@ -1365,10 +1375,24 @@ async fn disable_hand_removed(
     manifest_name: &str,
     content_type: ContentType,
     previous: &mut MaterializedManifest,
-    user_added: bool,
 ) -> Vec<String> {
     let dir = root.join(content_type.folder_name());
-    let removed = hand_removed_content(&dir, content_type, Some(previous), user_added).await;
+    let mut found = hand_removed_or_renamed(&dir, content_type, Some(previous), false).await;
+    if !found.vanished.is_empty() {
+        match has_added_pack(services, cluster, root, content_type, previous).await {
+            Ok(true) => {
+                found = hand_removed_or_renamed(&dir, content_type, Some(previous), true).await;
+            }
+            Ok(false) => {}
+            Err(err) => tracing::warn!(
+                cluster_id = cluster.id,
+                error = %err,
+                "cannot list the linked packs; leaving the missing ones on"
+            ),
+        }
+    }
+    let mut removed = found.removed;
+    removed.extend(found.renamed);
     forget_removed_entries(root, manifest_name, content_type, &removed).await;
     previous.entries.retain(|entry| {
         !removed

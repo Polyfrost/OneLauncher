@@ -5,8 +5,8 @@ use oneclient_common::paths;
 use oneclient_content::packages::PackageStore;
 use oneclient_content::packages::store::manifest;
 use oneclient_core::clusters::{
-    ClusterKind, CreateClusterOptions, ExportMode, ModpackSource, create_modpack_instance,
-    export_cluster, install_modpack_instance, prepare_modpack,
+    ClusterKind, CreateClusterOptions, DirTarget, ExportMode, ModpackSource,
+    create_modpack_instance, export_cluster, install_modpack_instance, prepare_modpack,
 };
 use oneclient_core::game::{list_folder_packs, materialize_content};
 use tokio::sync::Mutex;
@@ -837,5 +837,118 @@ async fn identical_shaders_under_different_names_all_survive_launches() {
 
     for name in names {
         std::fs::remove_file(shaders.join(name)).ok();
+    }
+}
+
+#[tokio::test]
+async fn swapping_every_shared_pack_sticks_for_each_instance() {
+    let _shared_dir = SHARED_DIR.lock().await;
+    let state = oneclient_core::dev::ephemeral_state().await.unwrap();
+    let global = state.settings.read().global_game_settings.clone();
+    let ctx = state.services.content();
+    let group = state
+        .clusters
+        .create_shared_group("Swapped Packs")
+        .await
+        .unwrap();
+    let mut clusters = Vec::new();
+    for name in ["Swap One", "Swap Two"] {
+        let cluster = state
+            .clusters
+            .create(
+                &global,
+                CreateClusterOptions::new(name, "1.21.1", GameLoader::Fabric),
+            )
+            .await
+            .unwrap();
+        state
+            .clusters
+            .set_dir_target(cluster.id, &DirTarget::Shared(Some(group.clone())), false)
+            .await
+            .unwrap();
+        clusters.push(state.clusters.get(cluster.id).await.unwrap());
+    }
+    let (first, second) = (&clusters[0], &clusters[1]);
+    let game_dir = first.game_dir().unwrap();
+    assert_eq!(second.game_dir().unwrap(), game_dir);
+
+    let launch = |cluster| {
+        let (state, game_dir) = (&state, &game_dir);
+        async move {
+            materialize_content(
+                &state.services,
+                &state.bundles,
+                cluster,
+                game_dir,
+                false,
+                false,
+            )
+            .await
+            .unwrap();
+        }
+    };
+    let enabled = |cluster_id: i64| {
+        let ctx = &ctx;
+        async move {
+            let mut names: Vec<String> = PackageStore::list_linked_artifacts(cluster_id, ctx)
+                .await
+                .unwrap()
+                .into_iter()
+                .filter(|link| link.enabled)
+                .map(|link| link.cluster_file_name)
+                .collect();
+            names.sort();
+            names
+        }
+    };
+
+    for (folder, content_type) in [
+        ("resourcepacks", ContentType::ResourcePack),
+        ("shaderpacks", ContentType::Shader),
+    ] {
+        assert!(first.shares_content(content_type));
+        let packs = game_dir.join(folder);
+        let old = ["one.zip", "two.zip", "three.zip"].map(|name| format!("{folder}-{name}"));
+        let mine = format!("{folder}-mine.zip");
+        let on_disk = || old.iter().filter(|name| packs.join(name).exists()).count();
+        let delete_old = || {
+            for name in &old {
+                std::fs::remove_file(packs.join(name)).unwrap();
+            }
+        };
+
+        std::fs::create_dir_all(&packs).unwrap();
+        std::fs::write(packs.join(&old[0]), pack(&old[0])).unwrap();
+        std::fs::write(packs.join(&old[1]), pack(&old[1])).unwrap();
+        launch(first).await;
+        std::fs::write(packs.join(&old[2]), pack(&old[2])).unwrap();
+        launch(second).await;
+        assert_eq!(on_disk(), 3);
+        assert!(enabled(second.id).await.contains(&old[2]));
+        assert!(!enabled(first.id).await.contains(&old[2]));
+
+        delete_old();
+        let copy = packs.join("copy.zip");
+        std::fs::write(&copy, pack(&old[2])).unwrap();
+        launch(first).await;
+        assert_eq!(
+            on_disk(),
+            3,
+            "a copy of the other instance's pack is not new"
+        );
+        std::fs::remove_file(&copy).unwrap();
+
+        delete_old();
+        std::fs::write(packs.join(&mine), pack(&mine)).unwrap();
+        for cluster in [first, second, first] {
+            launch(cluster).await;
+            assert_eq!(on_disk(), 0, "the deleted {folder} stay deleted");
+            assert_eq!(std::fs::read(packs.join(&mine)).unwrap(), pack(&mine));
+        }
+        for cluster in [first, second] {
+            let enabled = enabled(cluster.id).await;
+            assert!(old.iter().all(|name| !enabled.contains(name)));
+        }
+        assert!(enabled(first.id).await.contains(&mine));
     }
 }

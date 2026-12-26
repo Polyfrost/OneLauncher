@@ -763,6 +763,58 @@ async fn custom_instances_can_use_the_shared_packs() {
         std::fs::read(packs.join("shared.zip")).unwrap(),
         pack("edited copy")
     );
+
+    let edited = PackageStore::list_linked_artifacts(custom.id, &ctx)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|link| link.cluster_file_name == "shared.zip")
+        .unwrap();
+    oneclient_db::dao::artifact::unlink_cluster_artifact(
+        &state.services.db,
+        custom.id,
+        &edited.hash,
+    )
+    .await
+    .unwrap();
+    let old = ["one.zip", "two.zip", "three.zip"];
+    std::fs::remove_file(packs.join("shared.zip")).unwrap();
+    std::fs::remove_file(packs.join("mine.zip")).unwrap();
+    for name in old {
+        std::fs::write(packs.join(name), pack(name)).unwrap();
+    }
+    let launch = || async {
+        materialize_content(
+            &state.services,
+            &state.bundles,
+            &custom,
+            &game_dir,
+            false,
+            false,
+        )
+        .await
+        .unwrap();
+    };
+    launch().await;
+    assert_eq!(
+        std::fs::read(packs.join("shared.zip")).unwrap(),
+        pack("shared")
+    );
+    for name in old {
+        std::fs::remove_file(packs.join(name)).unwrap();
+    }
+    std::fs::write(packs.join("shared.zip"), pack("replaced copy")).unwrap();
+    for _ in 0..2 {
+        launch().await;
+        assert!(
+            old.iter().all(|name| !packs.join(name).exists()),
+            "a replaced shared copy counts as the user's own pack"
+        );
+        assert_eq!(
+            std::fs::read(packs.join("shared.zip")).unwrap(),
+            pack("replaced copy")
+        );
+    }
 }
 
 #[tokio::test]

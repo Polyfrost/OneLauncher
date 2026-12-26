@@ -692,6 +692,22 @@ async fn shared_copy_stamp(path: &Path, entry: &ManifestEntry) -> Option<Option<
         .then_some(stamp)
 }
 
+/// The shared pack copies in this folder the user has not replaced
+async fn unchanged_shared_packs(game_dir: &Path) -> Option<MaterializedManifest> {
+    let mut shared_packs = manifest::load(game_dir, manifest::SHARED_PACKS_MANIFEST_NAME).await?;
+    let mut unchanged = Vec::with_capacity(shared_packs.entries.len());
+    for entry in mem::take(&mut shared_packs.entries) {
+        if shared_copy_stamp(&game_dir.join(&entry.path), &entry)
+            .await
+            .is_some()
+        {
+            unchanged.push(entry);
+        }
+    }
+    shared_packs.entries = unchanged;
+    Some(shared_packs)
+}
+
 pub(crate) async fn unlink_shared_packs(game_dir: &Path) {
     let Some(previous) = manifest::load(game_dir, manifest::SHARED_PACKS_MANIFEST_NAME).await
     else {
@@ -1328,7 +1344,7 @@ async fn has_added_pack(
     };
     let linked =
         artifact_dao::list_global_artifacts(&services.db, content_type as i64, &sharing).await?;
-    let shared_packs = manifest::load(root, manifest::SHARED_PACKS_MANIFEST_NAME).await;
+    let shared_packs = unchanged_shared_packs(root).await;
     let mut ours = ours_in_folder(content_type, &[], Some(previous));
     ours.extend(ours_in_folder(content_type, &[], shared_packs.as_ref()));
 
@@ -1826,7 +1842,7 @@ async fn sync_mods_folder(
 
     let HandRemoved {
         mut removed,
-        renamed,
+        mut renamed,
         mut vanished,
     } = {
         let _guard = manifest::lock().await;
@@ -1850,7 +1866,9 @@ async fn sync_mods_folder(
         {
             continue;
         }
-        if user_added && names.is_some() {
+        if hash_matches(&dir.join(format!("{name}.disabled")), &entry.hash).await {
+            renamed.push((name.to_owned(), entry.hash));
+        } else if user_added && names.is_some() {
             removed.push((name.to_owned(), entry.hash));
         } else {
             vanished.push(entry);
@@ -3256,25 +3274,13 @@ async fn import_manual_content_with(
     };
 
     // Not held across the import loop below, which is long and does not need it
-    let (manifest, mut shared_packs) = {
+    let (manifest, shared_packs) = {
         let _guard = manifest::lock().await;
         (
             manifest::load(game_dir, manifest::MANIFEST_NAME).await,
-            manifest::load(game_dir, manifest::SHARED_PACKS_MANIFEST_NAME).await,
+            unchanged_shared_packs(game_dir).await,
         )
     };
-    if let Some(shared_packs) = shared_packs.as_mut() {
-        let mut unchanged = Vec::with_capacity(shared_packs.entries.len());
-        for entry in mem::take(&mut shared_packs.entries) {
-            if shared_copy_stamp(&game_dir.join(&entry.path), &entry)
-                .await
-                .is_some()
-            {
-                unchanged.push(entry);
-            }
-        }
-        shared_packs.entries = unchanged;
-    }
 
     // under the old layout mods sit in the game directory and are matched
     // against its manifest exactly like resource packs and shaders

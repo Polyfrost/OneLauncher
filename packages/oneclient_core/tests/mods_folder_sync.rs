@@ -1492,6 +1492,30 @@ async fn an_emptied_folder_that_gets_its_own_mods_back_ends_with_all_of_them_on(
 }
 
 #[tokio::test]
+async fn a_mod_put_back_as_disabled_after_the_folder_was_seen_empty_stays_off() {
+    let _shared_dir = SHARED_DIR.lock().await;
+    let state = oneclient_core::dev::ephemeral_state().await.unwrap();
+    let (cluster, mods) = old_mods_cluster(&state, "Back Disabled").await;
+    let alpha = std::fs::read(mods.join("alpha.jar")).unwrap();
+
+    delete_all_jars(&mods);
+    sync_cluster_mods(&state, cluster.id).await;
+    std::fs::write(mods.join("alpha.jar.disabled"), &alpha).unwrap();
+
+    for _ in 0..2 {
+        assert!(launch(&state, &cluster, false).await);
+        assert!(!linked(&state, cluster.id, "alpha.jar").await.enabled);
+        assert!(!mods.join("alpha.jar").exists());
+        assert_eq!(
+            std::fs::read(mods.join("alpha.jar.disabled")).unwrap(),
+            alpha
+        );
+        assert!(linked(&state, cluster.id, "beta.jar").await.enabled);
+        assert!(mods.join("beta.jar").exists());
+    }
+}
+
+#[tokio::test]
 async fn an_emptied_folder_is_filled_again_on_launch_when_nothing_was_added() {
     let _shared_dir = SHARED_DIR.lock().await;
     let state = oneclient_core::dev::ephemeral_state().await.unwrap();

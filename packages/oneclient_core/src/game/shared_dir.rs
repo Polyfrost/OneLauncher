@@ -3422,7 +3422,11 @@ fn allowed_symlinks_body(roots: &[PathBuf]) -> String {
 
     roots
         .iter()
-        .map(|root| format!("[prefix]{}{}", root.to_string_lossy(), sep))
+        .map(|root| {
+            let root = root.to_string_lossy();
+            let root = root.trim_end_matches(std::path::is_separator);
+            format!("[prefix]{root}{sep}")
+        })
         .collect::<Vec<_>>()
         .join("\n")
 }
@@ -3970,6 +3974,23 @@ mod tests {
         let body = allowed_symlinks_body(&[PathBuf::from("/home/alex/.local/share/OneClient")]);
 
         assert_eq!(body.lines().count(), 1);
+    }
+
+    #[test]
+    fn a_trailing_separator_is_not_doubled() {
+        let root = PathBuf::from(format!(
+            "/home/alex/.local/share/OneClient{}",
+            std::path::MAIN_SEPARATOR
+        ));
+        let body = allowed_symlinks_body(&[root]);
+
+        assert_eq!(
+            body,
+            format!(
+                "[prefix]/home/alex/.local/share/OneClient{}",
+                std::path::MAIN_SEPARATOR
+            )
+        );
     }
 
     use super::*;

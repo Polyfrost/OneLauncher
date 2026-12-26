@@ -45,6 +45,11 @@ impl Component for SettingsLauncher {
             move || v
         });
 
+        let hide_title_bar_buttons = use_state({
+            let v = settings.hide_title_bar_buttons;
+            move || v
+        });
+
         let run_in_background = use_state({
             let v = settings.run_in_background;
             move || v
@@ -90,6 +95,7 @@ impl Component for SettingsLauncher {
             let discord = *discord_rpc.read();
             let crash = *crash_reporting.read();
             let maximized = *start_maximized.read();
+            let hide_buttons = *hide_title_bar_buttons.read();
             let background = *run_in_background.read();
             let tray = *show_tray_icon.read();
             let behaviour = *launch_behaviour.read();
@@ -102,6 +108,7 @@ impl Component for SettingsLauncher {
                 next.discord_enabled = discord;
                 next.crash_reporting = crash;
                 next.start_maximized = maximized;
+                next.hide_title_bar_buttons = hide_buttons;
                 next.run_in_background = background;
                 next.show_tray_icon = tray;
                 next.launch_behaviour = behaviour;
@@ -161,6 +168,16 @@ impl Component for SettingsLauncher {
                     toggle(start_maximized),
                     start_maximized,
                     defaults.start_maximized,
+                ),
+            ))
+            .child(settings_row(
+                IconType::X,
+                t("oneclient.settings.launcher.hide_title_bar_buttons.title"),
+                t("oneclient.settings.launcher.hide_title_bar_buttons.description"),
+                resettable(
+                    toggle(hide_title_bar_buttons),
+                    hide_title_bar_buttons,
+                    defaults.hide_title_bar_buttons,
                 ),
             ))
             .child(settings_row(
@@ -610,6 +627,17 @@ inventory::submit! {
         title: "oneclient.settings.launcher.start_maximized.title",
         description: "oneclient.settings.launcher.start_maximized.description",
         keywords: &["maximized", "window", "fullscreen", "startup"],
+        route: Route::SettingsLauncher {},
+    }
+}
+
+inventory::submit! {
+    SearchItem {
+        id: "launcher.hide_title_bar_buttons",
+        icon: IconType::X,
+        title: "oneclient.settings.launcher.hide_title_bar_buttons.title",
+        description: "oneclient.settings.launcher.hide_title_bar_buttons.description",
+        keywords: &["window", "buttons", "titlebar", "minimize", "close", "tiling"],
         route: Route::SettingsLauncher {},
     }
 }

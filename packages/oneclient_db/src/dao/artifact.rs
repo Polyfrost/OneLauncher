@@ -496,7 +496,8 @@ pub async fn list_releases_missing_dependencies(
 		SELECT DISTINCT
 			pr.provider as "provider!: i64",
 			pr.project_id,
-			pr.version_id
+			pr.version_id,
+			pr.hash
 		FROM cluster_artifacts ca
 		JOIN provider_releases pr ON pr.hash = ca.hash
 		WHERE ca.cluster_id = ? AND pr.dependencies_synced_at IS NULL

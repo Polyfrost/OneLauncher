@@ -6,7 +6,7 @@
 //! that is already installed, while the user waits on a toggle, possibly
 //! offline. That rules the provider out, so the dependency lists the installer
 //! already receives are persisted with the release (see
-//! [`crate::packages::store::store_release_dependencies`]) and read back from
+//! [`crate::packages::store::store_release`]) and read back from
 //! `provider_release_dependencies`.
 //!
 //! Only [`DependencyKind::Required`] propagates. A mod that lists another as
@@ -27,8 +27,8 @@ use oneclient_db::dao::artifact as artifact_dao;
 use crate::ctx::ContentCtx;
 use crate::error::ContentResult;
 use crate::packages::metadata_cache::read_cached_package_meta;
-use crate::packages::store::{PackageStore, store_release_dependencies};
-use crate::packages::types::{DependencyKind, LinkedArtifactInfo};
+use crate::packages::store::{PackageStore, store_release};
+use crate::packages::types::{DependencyKind, LinkedArtifactInfo, VersionDetail};
 
 /// How many releases the backfill asks about at once. Matches the update
 /// check's fan-out; the providers are the bottleneck, not us.
@@ -250,7 +250,11 @@ pub async fn ensure_cluster_dependencies(cluster_id: i64, ctx: &ContentCtx) -> C
 			let version = match fetch_version(provider, &release.project_id, &release.version_id, ctx)
 				.await
 			{
-				Ok(version) => version,
+				// Kept under the id it is stored by, which can be a version number
+				Ok(version) => VersionDetail {
+					version_id: release.version_id.clone(),
+					..version
+				},
 				Err(err) => {
 					tracing::debug!(
 						project_id = %release.project_id,
@@ -263,7 +267,7 @@ pub async fn ensure_cluster_dependencies(cluster_id: i64, ctx: &ContentCtx) -> C
 			};
 
 			if let Err(err) =
-				store_release_dependencies(provider, &release.project_id, &version, ctx).await
+				store_release(provider, &release.project_id, &version, &release.hash, ctx).await
 			{
 				tracing::warn!(
 					project_id = %release.project_id,
@@ -340,7 +344,7 @@ async fn fetch_version(
 	project_id: &str,
 	version_id: &str,
 	ctx: &ContentCtx,
-) -> ContentResult<crate::packages::types::VersionDetail> {
+) -> ContentResult<VersionDetail> {
 	ctx.providers
 		.get(provider)?
 		.get_version(project_id, version_id, ctx)

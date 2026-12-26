@@ -175,7 +175,7 @@ pub async fn download_version_file(
     .await?;
     cached.discard_damaged(&dest, &hash).await;
 
-    record_release(provider, project_id, version, &hash, ctx).await?;
+    store_release(provider, project_id, version, &hash, ctx).await?;
 
     Ok(row)
 }
@@ -189,14 +189,29 @@ pub(super) async fn cached_version_file(
 ) -> ContentResult<CachedCopy> {
     let cached = cached_copy(hash, ctx).await?;
     if let CachedCopy::Intact(_) = cached {
+        // A version without a link was read from its stored release. Storing
+        // that again would mark a release still missing its details as complete
+        let stored = version
+            .primary_file()
+            .is_some_and(|file| file.url.is_empty())
+            && artifact_dao::get_provider_release(
+                &ctx.db,
+                provider as i64,
+                project_id,
+                &version.version_id,
+            )
+            .await?
+            .is_some_and(|release| release.hash == hash);
         // The cached copy may have arrived as a local import, which
         // knows nothing of its provider; this download does
-        record_release(provider, project_id, version, hash, ctx).await?;
+        if !stored {
+            store_release(provider, project_id, version, hash, ctx).await?;
+        }
     }
     Ok(cached)
 }
 
-async fn record_release(
+pub(crate) async fn store_release(
     provider: ProviderId,
     project_id: &str,
     version: &VersionDetail,
@@ -228,7 +243,7 @@ async fn record_release(
     Ok(())
 }
 
-pub(crate) async fn store_release_dependencies(
+async fn store_release_dependencies(
     provider: ProviderId,
     project_id: &str,
     version: &VersionDetail,

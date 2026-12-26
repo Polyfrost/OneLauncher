@@ -127,4 +127,5 @@ pub struct UnsyncedReleaseRow {
 	pub provider: i64,
 	pub project_id: String,
 	pub version_id: String,
+	pub hash: String,
 }

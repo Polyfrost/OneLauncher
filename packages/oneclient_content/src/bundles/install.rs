@@ -26,7 +26,7 @@ use crate::packages::store::{
     CachedCopy, DownloadMeta, LiveSync, OldVersions, PackageStore, cached_copy, drop_unmanaged_mod,
     evict_if_unused, sharing_with, try_unlink_materialized,
 };
-use crate::packages::types::{ExternalFile, LinkedArtifactInfo, VersionDetail, VersionFile};
+use crate::packages::types::{ExternalFile, LinkedArtifactInfo, VersionDetail};
 use oneclient_common::domain::{ContentType, GameLoader, ProviderId};
 use oneclient_events::{GroupedProgressChild, GroupedProgressSession, TaskCategory, TaskPhase};
 use oneclient_net::RequestError;
@@ -376,6 +376,9 @@ pub async fn install_package_from_bundle(
             let version = or_bundle_link(
                 file,
                 resolve_bundle_version(*provider, project_id, version_id, sha1, ctx),
+                Some(&meta),
+                child,
+                ctx,
             )
             .await?;
 
@@ -416,12 +419,17 @@ pub async fn install_package_from_bundle(
 const VERSION_LOOKUP_TIMEOUT: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 15 });
 
 /// A bundle lists the link and checksum of its files, so a provider that is
-/// down or slow only costs the version's details
-async fn or_bundle_link<E: std::fmt::Display>(
+/// down or slow doesn't have to cost the file
+async fn or_bundle_link(
     file: &BundleFile,
-    lookup: impl Future<Output = Result<VersionDetail, E>>,
-) -> Result<VersionDetail, E> {
-    let Some(linked) = linked_version(file) else {
+    lookup: impl Future<Output = ContentResult<VersionDetail>>,
+    meta: Option<&DownloadMeta>,
+    child: Option<&GroupedProgressChild>,
+    ctx: &ContentCtx,
+) -> ContentResult<VersionDetail> {
+    let (Some(url), BundleFileKind::Managed { provider, project_id, version_id, sha1 }) =
+        (&file.url, &file.kind)
+    else {
         return lookup.await;
     };
     let reason = match tokio::time::timeout(VERSION_LOOKUP_TIMEOUT, lookup).await {
@@ -430,41 +438,39 @@ async fn or_bundle_link<E: std::fmt::Display>(
         Err(_) => "the lookup took too long".to_string(),
     };
     tracing::warn!(file = %file.display_name(), error = %reason, "could not look up a bundle file, using the bundle's own link");
-    Ok(linked)
-}
 
-fn linked_version(file: &BundleFile) -> Option<VersionDetail> {
-    let url = file.url.clone()?;
-    let BundleFileKind::Managed {
-        project_id,
-        version_id,
-        sha1,
-        ..
-    } = &file.kind
-    else {
-        return None;
+    let linked = ExternalFile {
+        name: file.display_name(),
+        url: url.clone(),
+        sha1: sha1.clone(),
+        size: file.size,
+        content_type: file.content_type(),
     };
-    let name = file.display_name();
-    Some(VersionDetail {
-        version_id: version_id.clone(),
-        project_id: project_id.clone(),
-        name: name.clone(),
-        version_number: version_id.clone(),
-        changelog: None,
-        game_versions: Vec::new(),
-        loaders: Vec::new(),
-        published: DateTime::UNIX_EPOCH,
-        downloads: 0,
-        files: vec![VersionFile {
-            sha1: sha1.clone(),
-            url,
-            file_name: name,
-            primary: true,
-            size: file.size,
-            fingerprint: None,
-        }],
-        dependencies: Vec::new(),
-    })
+    let artifact =
+        crate::packages::store::download_external(&linked, false, meta, child, ctx).await?;
+    let provider_id = *provider as i64;
+    if artifact_dao::get_provider_release(&ctx.db, provider_id, project_id, version_id)
+        .await?
+        .is_none()
+    {
+        // Left without a date and dependencies, which `ensure_cluster_dependencies` fills in
+        artifact_dao::upsert_provider_release(
+            &ctx.db,
+            provider_id,
+            project_id,
+            version_id,
+            &artifact.hash,
+            &linked.name,
+            version_id,
+            None,
+            "[]",
+            "[]",
+        )
+        .await?;
+    }
+    cached_bundle_version(file, ctx)
+        .await
+        .ok_or(ContentError::InvalidData { reason })
 }
 
 async fn resolve_bundle_version(
@@ -675,11 +681,14 @@ pub(crate) async fn prefetch_bundle_file(
                 file.content_type(),
             )
             .await;
-            let version = or_bundle_link(
-                file,
-                bundle_file_version(*provider, project_id, version_id, sha1, batch, ctx),
-            )
-            .await?;
+            let lookup = async {
+                bundle_file_version(*provider, project_id, version_id, sha1, batch, ctx)
+                    .await
+                    .map_err(|reason| ContentError::InvalidData { reason })
+            };
+            let version = or_bundle_link(file, lookup, meta, child, ctx)
+                .await
+                .map_err(|err| format!("{err:#}"))?;
             PackageStore::download_and_cache(
                 *provider, &project, &version, false, meta, child, ctx,
             )
@@ -3152,6 +3161,45 @@ mod tests {
         assert_eq!(installed.unwrap(), polyio::sha1_bytes(jar.as_bytes()));
         let present = PresentContent::load(cluster_id, &ctx).await.unwrap();
         assert!(present.contains(&file), "the next launch must not redo it");
+
+        let unsynced = artifact_dao::list_releases_missing_dependencies(&ctx.db, cluster_id)
+            .await
+            .unwrap();
+        assert_eq!(unsynced.len(), 1, "its details are still to be fetched");
+        let shipped = cached_bundle_version(&file, &ctx).await.unwrap();
+        assert_eq!(shipped.published, DateTime::UNIX_EPOCH);
+    }
+
+    #[tokio::test]
+    async fn a_link_install_keeps_the_details_already_stored() {
+        let dir = polyio::tempdir().await.unwrap();
+        let (ctx, _) = batch_ctx(dir.dir_path(), Some(503)).await;
+        let file = BundleFile {
+            url: Some(serve("stored").await),
+            ..managed("linkStored", b"stored")
+        };
+        artifact_dao::upsert_provider_release(
+            &ctx.db,
+            ProviderId::Modrinth as i64,
+            "project",
+            "linkStored",
+            &polyio::sha1_bytes(b"stored"),
+            "Real name",
+            "1.2.3",
+            Some("2026-01-01T00:00:00+00:00"),
+            "[]",
+            "[]",
+        )
+        .await
+        .unwrap();
+
+        prefetch_bundle_file(&file, None, None, None, &ctx)
+            .await
+            .unwrap();
+
+        let version = cached_bundle_version(&file, &ctx).await.unwrap();
+        assert_eq!(version.name, "Real name");
+        assert_eq!(version.version_number, "1.2.3");
     }
 
     #[tokio::test]

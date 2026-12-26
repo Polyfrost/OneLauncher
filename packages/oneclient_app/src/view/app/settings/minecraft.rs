@@ -98,6 +98,15 @@ impl Component for SettingsMinecraft {
             move || v
         });
 
+        let sandbox = use_state({
+            let v = profile.sandbox_games();
+            move || v
+        });
+        let sandbox_paths = use_state({
+            let v = profile.sandbox_paths().join("\n");
+            move || v
+        });
+
         let mut first = use_state(|| true);
         use_side_effect(move || {
             let update = build_update(
@@ -123,6 +132,15 @@ impl Component for SettingsMinecraft {
 
             let update = with_os_extra(update, |extra| {
                 extra.gpu = selected_gpu;
+                extra.sandbox_games = Some(*sandbox.read());
+                let paths: Vec<String> = sandbox_paths
+                    .read()
+                    .lines()
+                    .map(str::trim)
+                    .filter(|line| !line.is_empty())
+                    .map(str::to_owned)
+                    .collect();
+                extra.sandbox_paths = (!paths.is_empty()).then_some(paths);
                 #[cfg(target_os = "linux")]
                 {
                     extra.enable_gamemode = Some(use_gamemode);
@@ -277,6 +295,30 @@ impl Component for SettingsMinecraft {
                         .width(Size::px(220.)),
                     post_exit_command,
                     defaults.hook_post.clone().unwrap_or_default(),
+                ),
+            ));
+
+        let page = page
+            .child(section_header(t(
+                "oneclient.settings.minecraft.section.security",
+            )))
+            .child(settings_row(
+                IconType::Lock01,
+                t("oneclient.settings.minecraft.sandbox.title"),
+                t("oneclient.settings.minecraft.sandbox.description"),
+                resettable(toggle(sandbox), sandbox, false),
+            ))
+            .child(settings_row(
+                IconType::Folder,
+                t("oneclient.settings.minecraft.sandbox_paths.title"),
+                t("oneclient.settings.minecraft.sandbox_paths.description"),
+                resettable(
+                    TextInput::new(sandbox_paths)
+                        .placeholder("/home/me/shaderpacks")
+                        .expandable(true)
+                        .width(Size::px(220.)),
+                    sandbox_paths,
+                    String::new(),
                 ),
             ));
 

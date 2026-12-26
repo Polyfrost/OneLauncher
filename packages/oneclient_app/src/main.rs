@@ -182,6 +182,11 @@ impl App for OneClientApp {
 fn main() {
     crash_report::install();
 
+    // The game sandbox relaunches this executable as its helper
+    if oneclient_core::game::sandbox::run_helper() {
+        return;
+    }
+
     let cli = oneclient_cli::parse();
 
     let mut builder = Builder::new_multi_thread();

@@ -18,6 +18,11 @@ pub struct RequestOptions {
     pub use_semaphore: bool,
     pub max_retries: usize,
     pub own_connection: bool,
+    /// Retries after a 429 or 5xx answer
+    pub max_throttle_retries: u32,
+    /// Limit for all attempts and the body together, applied by
+    /// [`RequestClient::send_as`](crate::RequestClient::send_as)
+    pub total_timeout: Option<std::time::Duration>,
 }
 
 impl Default for RequestOptions {
@@ -26,6 +31,8 @@ impl Default for RequestOptions {
             use_semaphore: true,
             max_retries: 1,
             own_connection: false,
+            max_throttle_retries: 6,
+            total_timeout: None,
         }
     }
 }
@@ -43,6 +50,16 @@ impl RequestOptions {
 
     pub fn own_connection(mut self, own: bool) -> Self {
         self.own_connection = own;
+        self
+    }
+
+    pub fn with_throttle_retries(mut self, retries: u32) -> Self {
+        self.max_throttle_retries = retries;
+        self
+    }
+
+    pub fn with_total_timeout(mut self, timeout: std::time::Duration) -> Self {
+        self.total_timeout = Some(timeout);
         self
     }
 }

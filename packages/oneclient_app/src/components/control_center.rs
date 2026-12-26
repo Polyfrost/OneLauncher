@@ -25,13 +25,14 @@ impl Component for ControlCenter {
     fn render(&self) -> impl IntoElement {
         let open = use_control_center_open();
         let dispatch = use_dispatch();
+        let inset = crate::ads::sidebar_inset();
 
         if !open {
             return rect().into_element();
         }
 
         OverlayPopup::new()
-            .position(Position::new_global().top(72.).right(40.))
+            .position(Position::new_global().top(72.).right(40. + inset))
             .on_close(move |()| dispatch.close_control_center())
             .child(ControlPanel)
             .into_element()
@@ -506,14 +507,14 @@ impl Component for PanelFooter {
                         .on_close(move |_| confirming.set(false))
                         .child(
                             rect()
-                                .width(Size::window_percent(100.))
+                                .width(crate::ui::app_width())
                                 .height(Size::window_percent(100.))
                                 .center()
                                 .child(
                                     rect()
                                         .vertical()
                                         .width(Size::px(400.))
-                                        .max_width(Size::window_percent(90.))
+                                        .max_width(crate::ui::app_width_percent(90.))
                                         .spacing(14.)
                                         .padding(Gaps::new_all(20.))
                                         .corner_radius(rounded(14.))

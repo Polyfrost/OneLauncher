@@ -48,7 +48,7 @@ impl Component for ModpackConfirmPopup {
             .on_close(move |_| close.cancel_modpack())
             .child(
                 rect()
-                    .width(Size::window_percent(100.))
+                    .width(crate::ui::app_width())
                     .height(Size::window_percent(100.))
                     .center()
                     .child(ConfirmDialog { confirm }),
@@ -381,7 +381,7 @@ fn dialog(
         .vertical()
         .width(Size::px(DIALOG_W))
         .height(Size::Inner)
-        .max_width(Size::window_percent(95.))
+        .max_width(crate::ui::app_width_percent(95.))
         .max_height(Size::window_percent(85.))
         .overflow(Overflow::Clip)
         .corner_radius(rounded(16.))

@@ -22,7 +22,7 @@ pub fn onedrive_warning(
     let card = rect()
         .vertical()
         .width(Size::px(460.))
-        .max_width(Size::window_percent(90.))
+        .max_width(crate::ui::app_width_percent(90.))
         .spacing(14.)
         .padding(Gaps::new_all(20.))
         .corner_radius(rounded(14.))
@@ -83,7 +83,7 @@ pub fn onedrive_warning(
         .on_close(move |()| close.call(()))
         .child(
             rect()
-                .width(Size::window_percent(100.))
+                .width(crate::ui::app_width())
                 .height(Size::window_percent(100.))
                 .center()
                 .child(card),

@@ -26,7 +26,7 @@ impl Component for OnboardingNavbar {
             .child(
                 rect()
                     .window_drag()
-                    .width(Size::window_percent(100.))
+                    .width(crate::ui::app_width())
                     .height(Size::px(theme::NAVBAR_HEIGHT_PX))
                     .position(Position::new_absolute().top(0.).left(0.).right(0.)),
             )

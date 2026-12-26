@@ -25,7 +25,9 @@ pub struct SettingsAppearance;
 impl Component for SettingsAppearance {
     fn render(&self) -> impl IntoElement {
         let settings = use_settings_snapshot().settings;
-        let dense = Platform::get().current_window().root_size.read().width < 1080.;
+        let dense = Platform::get().current_window().root_size.read().width
+            - crate::ads::sidebar_inset()
+            < 1080.;
         let defaults = LauncherSettings::default();
         let dispatch = use_dispatch();
 

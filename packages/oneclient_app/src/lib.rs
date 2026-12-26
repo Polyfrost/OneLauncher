@@ -4,6 +4,7 @@
 #![recursion_limit = "256"]
 
 mod account_prompt;
+pub mod ads;
 mod assets;
 pub mod chat;
 mod components;

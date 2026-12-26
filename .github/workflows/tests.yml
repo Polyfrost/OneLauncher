@@ -29,4 +29,6 @@ jobs:
 
       - name: Bundle update and pack tests
         if: ${{ !cancelled() }}
+        env:
+          RUST_MIN_STACK: '8388608'
         run: cargo test --locked --no-fail-fast -p oneclient_core --test bundle_updates --test packs_folder --test reinstall

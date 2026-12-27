@@ -336,7 +336,7 @@ impl Component for Tab {
 
         row(self.height)
             .background(if active && lens.is_none() {
-                colors::brand().with_a(if colors::is_light() { 34 } else { 67 })
+                colors::brand().with_a(if colors::is_light() { 62 } else { 67 })
             } else if (active && lens.is_some_and(|(track, _)| !track.indicator_ready()))
                 || (hovered && !highlighted)
             {
@@ -356,7 +356,9 @@ impl Component for Tab {
                 el.on_pointer_enter(move |_| hover.set_if_modified(true))
                     .on_pointer_leave(move |_| hover.set_if_modified(false))
             })
-            .map(lens, |el, (track, index)| track.option(el, index, true))
+            .map(lens, |el, (track, index)| {
+                track.outlined_option(el, index, TAB_INSET, !highlighted)
+            })
             .on_press(move |event: Event<PressEventData>| {
                 // The vertical track only claims mouse drags. Touch and keyboard still
                 // use the button's normal press handling.

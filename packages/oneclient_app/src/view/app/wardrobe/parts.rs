@@ -808,7 +808,7 @@ impl Component for SectionChip {
             .corner_radius(rounded(8.))
             // The tint the side rails use, so only real actions are solid blue
             .background(if self.selected {
-                colors::brand().with_a(if colors::is_light() { 34 } else { 67 })
+                colors::brand().with_a(if colors::is_light() { 62 } else { 67 })
             } else {
                 colors::component_bg()
             })

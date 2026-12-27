@@ -1,7 +1,7 @@
 use std::time::Instant;
 
 use freya::prelude::*;
-use skia_safe::{Color4f, Paint, TileMode, gradient};
+use skia_safe::{Color4f, Paint, PaintStyle, Rect as SkRect, TileMode, gradient};
 
 pub(super) type Cursor = State<Option<(f32, f32)>>;
 
@@ -12,6 +12,10 @@ pub(super) fn cursor_moved((old_x, old_y): (f32, f32), (x, y): (f32, f32)) -> bo
 #[derive(PartialEq)]
 pub(super) struct Reflection {
     pub cursor: Cursor,
+    /// The option's side padding and width, for a light that covers all of it. `None` lights only
+    /// the space inside the padding
+    pub cover: Option<(f32, f32)>,
+    pub outline: bool,
 }
 
 #[derive(Clone, Copy, Default, PartialEq)]
@@ -92,10 +96,14 @@ impl Component for Reflection {
             });
         });
         let light = *pose.read();
+        let outline = self.outline;
+        let (left, width) = self
+            .cover
+            .map_or((0., Size::fill()), |(pad, width)| (-pad, Size::px(width)));
         rect()
             .interactive(false)
-            .position(Position::new_absolute().left(0.).top(0.))
-            .width(Size::fill())
+            .position(Position::new_absolute().left(left).top(0.))
+            .width(width)
             .height(Size::fill())
             .maybe(light.alpha > 0., |el| {
                 el.background(RenderCallback::new(move |ctx: &mut FillRenderContext| {
@@ -135,6 +143,23 @@ impl Component for Reflection {
                     canvas.scale((rx, ry));
                     canvas.draw_circle((0., 0.), 1., &paint);
                     canvas.restore_to_count(saved);
+                    if outline {
+                        let shape = SkRect::from_xywh(0.5, 0.5, w - 1., h - 1.);
+                        let radius = shape.height().min(shape.width()) / 2.;
+                        let ink = |alpha: f32| {
+                            let mut ink = Color4f::from(color);
+                            ink.a = light.alpha * alpha;
+                            Paint::new(ink, None)
+                        };
+                        let mut fill = ink(if light_theme { 0.05 } else { 0.07 });
+                        fill.set_anti_alias(true);
+                        canvas.draw_round_rect(shape, radius, radius, &fill);
+                        let mut ring = ink(if light_theme { 0.30 } else { 0.34 });
+                        ring.set_anti_alias(true)
+                            .set_style(PaintStyle::Stroke)
+                            .set_stroke_width(1.);
+                        canvas.draw_round_rect(shape, radius, radius, &ring);
+                    }
                 }))
             })
     }

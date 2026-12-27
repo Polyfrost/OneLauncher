@@ -660,6 +660,11 @@ impl Component for NavLink {
             Color::TRANSPARENT
         };
 
+        let padding = if self.squeeze {
+            Gaps::new_symmetric(0., 6.)
+        } else {
+            nav_link_padding(self.compact)
+        };
         rect()
             .horizontal()
             .main_align(Alignment::Center)
@@ -670,11 +675,7 @@ impl Component for NavLink {
             } else {
                 Size::auto()
             })
-            .padding(if self.squeeze {
-                Gaps::new_symmetric(0., 6.)
-            } else {
-                nav_link_padding(self.compact)
-            })
+            .padding(padding)
             .corner_radius(if glass {
                 CornerRadius::new_all(NAV_LINK_HEIGHT / 2.)
             } else {
@@ -713,7 +714,7 @@ impl Component for NavLink {
                 target.activate(origin_active, stack, &page, full_page_menu);
             })
             .map(self.pill, |el, (track, index)| {
-                track.option(el, index, true)
+                track.outlined_option(el, index, padding.left(), !active)
             })
             .on_pointer_over(move |_| hovering.set(true))
             .on_pointer_out(move |_| hovering.set(false))

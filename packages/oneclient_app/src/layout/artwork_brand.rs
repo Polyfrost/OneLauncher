@@ -24,7 +24,7 @@ half4 main(half4 src, half4 dst) {
     float lum = dot(pow(rgb, float3(2.2)), float3(0.2126, 0.7152, 0.0722));
     float knee = 0.026;
     float excess = max(lum - knee, 0.0);
-    float shoulder = 0.050;
+    float shoulder = 0.090;
     float target = min(lum, knee) + shoulder * (1.0 - exp(-excess / shoulder));
     float gain = pow(min(target / max(lum, 0.0001), 1.0), 1.0 / 2.2);
     return half4(dst.rgb * mix(1.0, gain, float(src.a)), dst.a);
@@ -38,12 +38,12 @@ pub(super) fn contrast_paint() -> Paint {
         .expect("brand blender");
     let stops = [
         Color4f::new(0., 0., 0., 1.),
-        Color4f::new(0., 0., 0., 1.),
-        Color4f::new(0., 0., 0., 0.5),
+        Color4f::new(0., 0., 0., 0.94),
+        Color4f::new(0., 0., 0., 0.42),
         Color4f::new(0., 0., 0., 0.),
     ];
     let ramp = gradient::Gradient::new(
-        gradient::Colors::new(&stops, Some(&[0., 0.62, 0.8, 1.]), TileMode::Clamp, None),
+        gradient::Colors::new(&stops, Some(&[0., 0.45, 0.72, 1.]), TileMode::Clamp, None),
         gradient::Interpolation::default(),
     );
     let mut paint = Paint::default();
@@ -61,11 +61,11 @@ pub(super) fn draw_contrast(canvas: &Canvas, area: SkRect, paint: &Paint) {
     let saved = canvas.save();
     // Keep the falloff close to the symbol when the wordmark is collapsed.
     let width = if area.width() < 80. {
-        area.right * 1.55 + 18.
+        area.right * 1.9 + 30.
     } else {
-        area.right * 1.85 + 42.
+        area.right * 2.2 + 60.
     };
-    canvas.scale((width, area.bottom * 2.5 + 20.));
+    canvas.scale((width, area.bottom * 3. + 30.));
     canvas.draw_rect(SkRect::from_wh(1., 1.), paint);
     canvas.restore_to_count(saved);
 }

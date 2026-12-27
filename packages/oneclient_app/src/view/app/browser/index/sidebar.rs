@@ -151,7 +151,7 @@ impl Component for RailCategory {
             .cross_align(Alignment::Center)
             .corner_radius(crate::theme::rounded(8.))
             .background(if selected {
-                colors::brand().with_a(if colors::is_light() { 34 } else { 67 })
+                colors::brand().with_a(if colors::is_light() { 62 } else { 67 })
             } else if hover() {
                 colors::ghost_overlay_hover()
             } else {

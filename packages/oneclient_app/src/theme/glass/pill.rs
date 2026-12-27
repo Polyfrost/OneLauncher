@@ -227,6 +227,31 @@ impl PillTrack {
     }
 
     pub fn option(self, rect: Rect, index: usize, enabled: bool) -> Rect {
+        self.lit_option(rect, index, enabled, None, false)
+    }
+
+    /// An option with side padding `pad` that also gets an outline on hover. Leave the outline off
+    /// for the selected one, whose lens already has an edge.
+    pub fn outlined_option(self, rect: Rect, index: usize, pad: f32, outline: bool) -> Rect {
+        // Measured, since an option sized by its label has no width its children could fill
+        let width = self.layout.read().slots.get(index).map_or(0., |slot| {
+            if self.vertical {
+                slot.cross_end - slot.cross_start
+            } else {
+                slot.end - slot.start
+            }
+        });
+        self.lit_option(rect, index, true, Some((pad, width)), outline)
+    }
+
+    fn lit_option(
+        self,
+        rect: Rect,
+        index: usize,
+        enabled: bool,
+        cover: Option<(f32, f32)>,
+        outline: bool,
+    ) -> Rect {
         let vertical = self.vertical;
         let mut drag = self.drag;
         let cursor = if enabled {
@@ -244,37 +269,41 @@ impl PillTrack {
             });
         })
         .map(cursor, |el, mut cursor| {
-            el.child(super::hover::Reflection { cursor })
-                .on_pointer_move(move |event: Event<PointerEventData>| {
-                    if matches!(event.data(), PointerEventData::Mouse(_)) {
-                        let p = event.element_location();
-                        let point = (p.x as f32, p.y as f32);
-                        if cursor
-                            .peek()
-                            .is_none_or(|old| super::hover::cursor_moved(old, point))
-                        {
-                            cursor.set(Some(point));
-                        }
-                    }
-                })
-                .on_pointer_leave(move |_| cursor.set_if_modified(None))
-                .on_pointer_down(move |event: Event<PointerEventData>| {
-                    // Leave touch scrolling to the sidebar's scroll area.
-                    if event.data().is_primary()
-                        && (!vertical || matches!(event.data(), PointerEventData::Mouse(_)))
+            el.child(super::hover::Reflection {
+                cursor,
+                cover,
+                outline,
+            })
+            .on_pointer_move(move |event: Event<PointerEventData>| {
+                if matches!(event.data(), PointerEventData::Mouse(_)) {
+                    let p = event.element_location();
+                    let point = (p.x as f32, p.y as f32);
+                    if cursor
+                        .peek()
+                        .is_none_or(|old| super::hover::cursor_moved(old, point))
                     {
-                        let point = event.global_location();
-                        let (start, pointer_cross) =
-                            axis_coords(vertical, point.x as f32, point.y as f32);
-                        drag.set(Some(Drag {
-                            start,
-                            option: index,
-                            delta: None,
-                            pointer_cross,
-                        }));
-                        event.stop_propagation();
+                        cursor.set(Some(point));
                     }
-                })
+                }
+            })
+            .on_pointer_leave(move |_| cursor.set_if_modified(None))
+            .on_pointer_down(move |event: Event<PointerEventData>| {
+                // Leave touch scrolling to the sidebar's scroll area.
+                if event.data().is_primary()
+                    && (!vertical || matches!(event.data(), PointerEventData::Mouse(_)))
+                {
+                    let point = event.global_location();
+                    let (start, pointer_cross) =
+                        axis_coords(vertical, point.x as f32, point.y as f32);
+                    drag.set(Some(Drag {
+                        start,
+                        option: index,
+                        delta: None,
+                        pointer_cross,
+                    }));
+                    event.stop_propagation();
+                }
+            })
         })
     }
 

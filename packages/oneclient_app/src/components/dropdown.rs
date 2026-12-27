@@ -312,11 +312,11 @@ impl Component for Dropdown {
 }
 
 /// The open list. PolyGlass floats it as real glass over the page, tinted densely enough
-/// that 12px option text stays readable on any backdrop; other themes keep the solid card.
+/// that a control behind it doesn't show between the options; other themes keep the solid card.
 fn menu_surface(solid: bool) -> Rect {
     let theme = colors::active_theme();
     if theme.liquid_glass && !solid {
-        let tint = colors::page_elevated().with_a(if theme.colors.light { 222 } else { 208 });
+        let tint = colors::page_elevated().with_a(if theme.colors.light { 248 } else { 247 });
         glass::panel(rect(), &theme, rounded_px(10.), tint)
     } else {
         rect()

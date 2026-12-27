@@ -717,9 +717,10 @@ half4 main(float2 fragCoord) {
     if (localContrast > 0.5) {
         // Keep the illustration at full color beyond the text and action area.
         float reach = clamp(iResolution.x * 0.72, 870.0, 1250.0);
-        float left = 1.0 - smoothstep(0.34, 1.0, fragCoord.x / reach);
-        float middle = 1.0 - smoothstep(0.12, 0.46, abs(uv.y - 0.44));
-        return half4(0.0, 0.0, 0.0, 0.72 * left * middle);
+        // Long falloffs, so it never reads as a dark patch.
+        float left = 1.0 - smoothstep(0.0, 1.0, fragCoord.x / reach);
+        float middle = 1.0 - smoothstep(0.0, 0.62, abs(uv.y - 0.44));
+        return half4(0.0, 0.0, 0.0, 0.62 * left * middle);
     }
 
     float2 center = float2(0.80, 0.45);

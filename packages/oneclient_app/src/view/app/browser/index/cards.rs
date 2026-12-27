@@ -1,12 +1,17 @@
 use super::super::install_target::{BrowseInstallPicker, InstallRequest};
 use super::*;
 
+use std::cell::RefCell;
 use std::collections::HashMap;
+use std::rc::Rc;
 
+use freya::engine::prelude::{Paint, SamplingOptions, SkData, SkImage, SkRect};
 use freya::router::RouterContext;
 use oneclient_content::packages::types::ProjectSummary;
 use oneclient_content::packages::{ContentType, ProviderId};
 use oneclient_core::clusters::ModpackSource;
+use skia_safe::sampling_options::CubicResampler;
+use skia_safe::{BlendMode, Color4f, Matrix, TileMode, gradient, shaders};
 
 use crate::components::{Button, Icon, IconType};
 use crate::hooks::{
@@ -350,6 +355,15 @@ impl Component for IconWash {
             .filter(|_| !colors::active_theme().liquid_glass);
         let query = use_cached_image(icon_url.clone(), WASH_EDGE);
         let loaded = loaded_image(icon_url.as_deref(), &query);
+        let decoded = use_hook(|| Rc::new(RefCell::new(None::<(String, SkImage)>)));
+        let image = loaded.and_then(|(key, bytes)| {
+            let mut decoded = decoded.borrow_mut();
+            if decoded.as_ref().is_none_or(|(held, _)| *held != key) {
+                *decoded =
+                    SkImage::from_encoded(SkData::new_copy(&bytes)).map(|image| (key, image));
+            }
+            decoded.as_ref().map(|(_, image)| image.clone())
+        });
         let layer = || {
             rect()
                 .position(Position::new_absolute().top(0.).left(0.))
@@ -357,29 +371,49 @@ impl Component for IconWash {
                 .height(Size::px(WASH_H))
                 .interactive(false)
         };
-        layer().maybe_child(loaded.map(|loaded| {
+        let surface = self.surface;
+        layer().maybe_child(image.map(|image| {
             // Inside the card's border, so the outline stays whole
             layer()
                 .margin(Gaps::new(1., 1., 0., 1.))
                 .corner_radius(CornerRadius::new_symmetric(rounded_px(7.), 0.))
-                .overflow(Overflow::Clip)
-                .child(
-                    layer().child(
-                        ImageViewer::new(loaded)
-                            .width(Size::fill())
-                            .height(Size::px(WASH_H))
-                            .aspect_ratio(AspectRatio::Max),
-                    ),
-                )
-                .child(
-                    layer().layer(Layer::Relative(2)).background(
-                        LinearGradient::new()
-                            .stop((self.surface.with_a(WASH_COVER), 0.))
-                            .stop((self.surface, 100.)),
-                    ),
-                )
+                .background(RenderCallback::new(move |ctx: &mut FillRenderContext| {
+                    let RenderTarget::Background { canvas, .. } = &ctx.target else {
+                        return;
+                    };
+                    let (w, h) = (ctx.size.width, ctx.size.height);
+                    if let Some(paint) = wash_paint(&image, surface, w, h) {
+                        canvas.draw_rect(SkRect::from_wh(w, h), &paint);
+                    }
+                }))
         }))
     }
+}
+
+/// The icon scaled to cover the wash and its fade in one fill. As two shapes their edges fall
+/// between pixels at 125% scaling, and a line of the bare icon shows where the fade ends.
+fn wash_paint(image: &SkImage, surface: Color, w: f32, h: f32) -> Option<Paint> {
+    let (iw, ih) = (image.width() as f32, image.height() as f32);
+    let scale = (w / iw).max(h / ih);
+    // From the icon's top edge, whose color is plainer than the logo in its middle
+    let cover = Matrix::scale((scale, scale));
+    let icon = image.to_shader(
+        (TileMode::Clamp, TileMode::Clamp),
+        SamplingOptions::from(CubicResampler::mitchell()),
+        &cover,
+    )?;
+    let stops = [
+        Color4f::from(surface.with_a(WASH_COVER)),
+        Color4f::from(surface),
+    ];
+    let ramp = gradient::Gradient::new(
+        gradient::Colors::new(&stops, None, TileMode::Clamp, None),
+        gradient::Interpolation::default(),
+    );
+    let fade = gradient::shaders::linear_gradient(((0., 0.), (0., h)), &ramp, None)?;
+    let mut paint = Paint::default();
+    paint.set_shader(shaders::blend(BlendMode::SrcOver, icon, fade));
+    Some(paint)
 }
 
 #[allow(clippy::too_many_arguments)]

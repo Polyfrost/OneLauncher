@@ -1,7 +1,7 @@
 use freya::prelude::*;
 use oneclient_core::storage::{ReclaimableEntry, StorageEntry, StorageReport, format_bytes};
 
-use super::{PAGE_GAP, first_section_header, section_header, settings_page, settings_row_surface};
+use super::{PAGE_GAP, section_header, settings_page, settings_row_surface};
 use crate::Route;
 use crate::components::{Button, Icon, IconType, open_folder_button};
 use crate::hooks::{
@@ -60,7 +60,7 @@ impl Component for SettingsStorage {
             ))
             .child(super::focus_anchor(
                 "storage.cleanup",
-                first_section_header(t("oneclient.settings.storage.section.free_up_space")),
+                section_header(t("oneclient.settings.storage.section.free_up_space")),
             ))
             .child(
                 ReclaimRow {
@@ -327,7 +327,8 @@ fn proportion_bar(fraction: f32, fill: Color) -> impl IntoElement {
         .width(Size::fill())
         .height(Size::px(4.))
         .corner_radius(rounded(2.))
-        .background(colors::component_bg())
+        // The card is the same color as the component fill
+        .background(colors::fg_primary().with_a(30))
         .child(
             rect()
                 .width(Size::percent(fraction.clamp(0.0, 1.0) * 100.))

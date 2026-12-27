@@ -42,16 +42,16 @@ impl Component for SkeletonCard {
             .border(border_all_color(1., colors::component_border()))
             .overflow(Overflow::Clip)
             .opacity(pulse)
+            .padding(Gaps::new_all(CARD_PAD))
+            .spacing(10.)
             .child(
                 rect()
                     .horizontal()
                     .width(Size::fill())
-                    .height(Size::px(BANNER_H))
                     .cross_align(Alignment::Center)
                     .content(Content::Flex)
-                    .spacing(10.)
-                    .padding(Gaps::new_symmetric(0., 14.))
-                    .child(skeleton_block(Size::px(CARD_ICON + 4.), CARD_ICON + 4.))
+                    .spacing(12.)
+                    .child(skeleton_block(Size::px(CARD_ICON), CARD_ICON))
                     .child(
                         rect()
                             .vertical()
@@ -66,12 +66,17 @@ impl Component for SkeletonCard {
                     .vertical()
                     .width(Size::fill())
                     .height(Size::flex(1.0))
-                    .content(Content::Flex)
-                    .padding(Gaps::new(10., 14., 12., 14.))
                     .spacing(6.)
                     .child(skeleton_block(Size::fill(), 10.))
-                    .child(skeleton_block(Size::percent(90.), 10.))
-                    .child(rect().width(Size::fill()).height(Size::flex(1.0)))
+                    .child(skeleton_block(Size::percent(90.), 10.)),
+            )
+            .child(
+                rect()
+                    .horizontal()
+                    .width(Size::fill())
+                    .main_align(Alignment::SpaceBetween)
+                    .cross_align(Alignment::Center)
+                    .child(skeleton_block(Size::px(48.), 10.))
                     .child(skeleton_block(Size::px(76.), 28.)),
             )
     }

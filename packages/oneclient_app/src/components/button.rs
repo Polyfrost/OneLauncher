@@ -320,12 +320,12 @@ impl Component for Button {
 
         let border_color = if !enabled() {
             palette.border
+        } else if focus() == Focus::Keyboard {
+            palette.focus_border.or(Some(colors::fg_strong()))
         } else if pressing() {
             palette.pressed_border
         } else if hovering() {
             palette.hover_border
-        } else if focus() == Focus::Keyboard {
-            palette.focus_border.or(Some(colors::fg_strong()))
         } else {
             palette.border
         };
@@ -413,10 +413,10 @@ fn variant_colors(variant: ButtonVariant) -> ButtonColors {
             focus_border: Some(colors::brand()),
         },
         ButtonVariant::Danger => ButtonColors {
-            background: colors::danger(),
+            background: colors::danger_fill(),
             hover_background: colors::danger_hover(),
             pressed_background: colors::danger_pressed(),
-            disabled_background: colors::danger_disabled(),
+            disabled_background: colors::danger_fill(),
             // The same red in every theme, so the same white on it
             foreground: Color::WHITE,
             disabled_foreground: Color::WHITE,
@@ -476,11 +476,7 @@ fn size_layout(size: ButtonSize) -> (Gaps, CornerRadius, f32, Size, Size) {
 pub fn link_button() -> Button {
     Button::new()
         .primary()
-        .child(
-            Icon::new(IconType::LinkExternal01)
-                .size(14.)
-                .color(colors::fg_primary()),
-        )
+        .child(Icon::new(IconType::LinkExternal01).size(14.))
         .child(label().text(t("oneclient.common.open")))
 }
 

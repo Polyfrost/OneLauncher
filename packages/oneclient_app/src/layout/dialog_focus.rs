@@ -12,9 +12,7 @@ use freya_core::{
 };
 use freya_winit::plugins::{FreyaPlugin, PluginEvent, PluginHandle};
 
-use crate::components::{
-    MountedDialog, OVERLAY_MAX_LEVEL, mounted_dialogs, open_levels_revision,
-};
+use crate::components::{MountedDialog, OVERLAY_MAX_LEVEL, mounted_dialogs, open_levels_revision};
 
 #[derive(Default)]
 pub struct DialogFocusPlugin {

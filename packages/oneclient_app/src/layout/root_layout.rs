@@ -6,7 +6,8 @@ use crate::components::{
     FlaggedInstallPopup, GenericPromptOverlay, IncompatibleInstallPopup, InviteJoinPopup,
     JavaPromptOverlay, MicrosoftJavaPromptOverlay, ModpackConfirmPopup, NotificationCenter,
     OptionalModsPopup, PackageUpdatePopup, ReleaseMigrationPopup, SplashCurtain, StatusBar, Toasts,
-    TooltipHost, UnpublishedImportPopup, UpdatePromptOverlay, use_provide_tooltips,
+    TooltipHost, UnpublishedImportPopup, UpdatePromptOverlay, use_provide_home_stack,
+    use_provide_tooltips,
 };
 use crate::hooks::{
     SplashState, use_provide_overlay_claims, use_provide_search_targets, use_provide_splash,
@@ -29,8 +30,10 @@ impl Component for RootLayout {
         use_provide_overlay_claims();
         use_provide_search_targets();
         use_provide_tooltips();
+        use_provide_home_stack();
         use_ipc_commands();
         use_provide_back_trail();
+        super::workspace_dialog::use_provide_toast_lift();
         super::workspace_dialog::use_provide_app_page();
 
         rect()

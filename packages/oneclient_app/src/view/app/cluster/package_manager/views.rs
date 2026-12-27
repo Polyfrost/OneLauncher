@@ -11,9 +11,9 @@ use oneclient_core::settings::ViewLayout;
 
 use crate::components::{
     Button, CardLayout, ChevronToggle, ContextMenu, CopyStatus, FilterMenu, FilterOption, Icon,
-    IconType, LazySection, OVERLAY_BASE_LEVEL, OverlayPopup, PackageEntry, PackageRow, ROW_GAP,
-    ROW_RADIUS, bundled_delete_action, package_context_menu, parse_folder_pack_id, run_guarded,
-    use_shared_delete,
+    IconType, LazySection, OVERLAY_BASE_LEVEL, OverlayPopup, PackageEntry, PackageRow, Pressable,
+    ROW_GAP, ROW_RADIUS, bundled_delete_action, package_context_menu, parse_folder_pack_id,
+    run_guarded, use_shared_delete,
 };
 use crate::hooks::{ClusterAction, PackageCheck, Selection, use_cluster_mutation, use_dispatch};
 use crate::i18n::{t, tf};
@@ -775,39 +775,43 @@ impl Component for SectionHeader {
         let expanded = section.expanded();
         let interactive = !section.forced;
 
-        rect()
-            .horizontal()
-            .width(Size::fill())
-            .height(Size::fill())
-            .cross_align(Alignment::Center)
-            .spacing(8.)
-            .padding(Gaps::new_symmetric(0., 12.))
-            .corner_radius(rounded(ROW_RADIUS))
-            .background(if interactive && *hovered.read() {
-                colors::ghost_overlay_hover()
-            } else {
-                Color::TRANSPARENT
-            })
-            .maybe(interactive, |el| {
-                el.cursor(CursorIcon::Pointer)
-                    .on_pointer_enter(move |_| hovered.set(true))
-                    .on_pointer_leave(move |_| hovered.set(false))
-                    .on_press(move |_| open.toggle())
-            })
-            .child(ChevronToggle { expanded })
-            .child(
-                label()
-                    .text(self.label)
-                    .font_size(text_size(13.))
-                    .font_weight(FontWeight::SEMI_BOLD)
-                    .color(colors::fg_primary()),
-            )
-            .child(
-                label()
-                    .text(self.count.to_string())
-                    .font_size(text_size(12.))
-                    .color(colors::fg_secondary()),
-            )
+        Pressable::new(
+            rect()
+                .horizontal()
+                .width(Size::fill())
+                .height(Size::fill())
+                .cross_align(Alignment::Center)
+                .spacing(8.)
+                .padding(Gaps::new_symmetric(0., 12.))
+                .corner_radius(rounded(ROW_RADIUS))
+                .background(if interactive && *hovered.read() {
+                    colors::ghost_overlay_hover()
+                } else {
+                    Color::TRANSPARENT
+                })
+                .maybe(interactive, |el| {
+                    el.cursor(CursorIcon::Pointer)
+                        .on_pointer_enter(move |_| hovered.set(true))
+                        .on_pointer_leave(move |_| hovered.set(false))
+                        .on_press(move |_| open.toggle())
+                })
+                .child(ChevronToggle { expanded })
+                .child(
+                    label()
+                        .text(self.label)
+                        .font_size(text_size(13.))
+                        .font_weight(FontWeight::SEMI_BOLD)
+                        .color(colors::fg_primary()),
+                )
+                .child(
+                    label()
+                        .text(self.count.to_string())
+                        .font_size(text_size(12.))
+                        .color(colors::fg_secondary()),
+                ),
+        )
+        .enabled(interactive)
+        .into_element()
     }
 }
 
@@ -972,7 +976,8 @@ impl Component for ContentBox {
         let bulk = self.bulk.clone();
         let selection = bulk.selection;
         let active = bulk.active();
-        let selecting = active || selection.modifier_held();
+        let modifier_held = selection.modifier_held();
+        let any_selected = bulk.count > 0;
         let selected: Vec<bool> = items
             .iter()
             .map(|p| selection.is_selected(&p.package_id))
@@ -991,9 +996,13 @@ impl Component for ContentBox {
                 let copies_key = key.clone();
                 PackageRow::new(item, cluster_id, package_type, content_type)
                     .layout(layout)
-                    .selection(is_selected, selecting, move |()| {
-                        selection.click(click_key.clone(), &order)
-                    })
+                    .selection(
+                        is_selected,
+                        active,
+                        modifier_held,
+                        any_selected,
+                        move |()| selection.click(click_key.clone(), &order),
+                    )
                     .on_context(move |(x, y, hidden)| {
                         menu.set(Some((x, y, for_menu.clone(), hidden)))
                     })
@@ -1393,7 +1402,7 @@ impl Component for PackageCategoryTab {
             .padding(Gaps::new_symmetric(0., 12.))
             .corner_radius(rounded(8.))
             .background(if selected {
-                colors::brand().with_a(38)
+                colors::brand().with_a(if colors::is_light() { 34 } else { 67 })
             } else if hovered() {
                 colors::component_bg_hover()
             } else {

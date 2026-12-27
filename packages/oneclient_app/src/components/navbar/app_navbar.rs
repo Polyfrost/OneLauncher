@@ -90,7 +90,7 @@ impl Component for Navbar {
                     .cross_align(Alignment::Center)
                     .padding(Gaps::new(
                         0.,
-                        NAVBAR_SIDE_PADDING_PX,
+                        crate::layout::page_gutter(measured).min(NAVBAR_SIDE_PADDING_PX),
                         0.,
                         theme::HOME_PADDING_PX,
                     ))
@@ -418,6 +418,14 @@ fn navbar_center(is_small: bool, over_art: bool, room: f32, amount: f32) -> impl
     let route = crate::layout::use_app_page();
     let stack = use_home_stack();
     let at_home = route == Route::Home {};
+    // A mod's own page sits under Browse, and pressing Browse there still goes to the list
+    let on_browse_page = matches!(
+        route,
+        Route::BrowserPackage {
+            in_instance: false,
+            ..
+        }
+    );
     let browse_target = browse_target();
     let theme = theme::colors::active_theme();
     let track = theme::glass::use_pill_track(4);
@@ -439,7 +447,7 @@ fn navbar_center(is_small: bool, over_art: bool, room: f32, amount: f32) -> impl
                     pick_cluster: true,
                     ..
                 }
-            ),
+            ) || on_browse_page,
             NavTarget::Route(browse_target),
             t("oneclient.components.navbar.browse"),
         ),
@@ -578,7 +586,7 @@ impl NavTarget {
                     let _ = router.push(Route::Clusters {});
                 }
             },
-            Self::Route(_) if active => {}
+            Self::Route(_) if active && !matches!(page, Route::BrowserPackage { .. }) => {}
             Self::Route(route) => {
                 let _ = router.push(route.clone());
             }

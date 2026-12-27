@@ -8,8 +8,8 @@ use uuid::Uuid;
 use super::{PAGE_GAP, confirm_dialog, first_section_header, settings_page, settings_row_surface};
 use crate::Route;
 use crate::components::{
-    Avatar, Button, Icon, IconType, MicrosoftLogin, OverlayPopup, PlayerModel, ScrollArea,
-    TextInput, use_microsoft_login,
+    Avatar, Button, Icon, IconType, MicrosoftLogin, OverlayPopup, PlayerModel, Pressable,
+    ScrollArea, TextInput, use_microsoft_login,
 };
 use crate::hooks::{
     AddOfflineAccountKeys, RefreshAccountKeys, RemoveAccountKeys, SetDefaultAccountKeys,
@@ -533,129 +533,138 @@ impl Component for AccountRow {
             colors::component_border()
         };
 
-        settings_row_surface(false)
-            .border(border_all_color(1., border_color))
-            .opacity(if is_refreshing {
-                REFRESHING_OPACITY
-            } else {
-                1.
-            })
-            .a11y_role(AccessibilityRole::Button)
-            .maybe(selectable, |el| {
-                el.cursor(CursorIcon::Pointer)
-                    .on_pointer_enter(move |_| hovered.set_if_modified(true))
-                    .on_pointer_leave(move |_| hovered.set_if_modified(false))
-                    .on_press(move |_| set_default.mutate(SetDefaultAccountKeys { id: Some(id) }))
-            })
-            .maybe(hover && !colors::active_theme().liquid_glass, |el| {
-                el.background(colors::interpolate(colors::card(), colors::fg_primary(), 0.05))
-            })
-            .child(
-                rect().opacity(identity_opacity).child(
-                    Avatar::new(id.to_string())
-                        .width(Size::px(AVATAR_SIZE_PX))
-                        .height(Size::px(AVATAR_SIZE_PX)),
-                ),
-            )
-            .child(
-                rect()
-                    .vertical()
-                    .width(Size::flex(1.0))
-                    .spacing(4.)
-                    .opacity(identity_opacity)
-                    .child(
-                        rect()
-                            .horizontal()
-                            .cross_align(Alignment::Center)
-                            .spacing(6.)
-                            .child(
-                                label()
-                                    .text(self.username.clone())
-                                    .font_size(text_size(15.))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .max_lines(1)
-                                    .color(colors::fg_primary()),
-                            )
-                            .maybe_child(is_default.then(default_badge))
-                            .maybe_child(expired.then(expired_badge))
-                            .maybe_child(signed_out.then(signed_out_badge)),
-                    )
-                    // The kind rides with the id a third badge and a full uuid do not both fit
-                    .child(
-                        label()
-                            .text(if signed_out {
-                                t("oneclient.settings.accounts.session_expired").to_string()
-                            } else {
-                                format!("{} · {id}", kind_label(self.kind))
-                            })
-                            .font_size(text_size(11.))
-                            .max_lines(1)
-                            .color(colors::fg_secondary()),
+        Pressable::new(
+            settings_row_surface(false)
+                .border(border_all_color(1., border_color))
+                .opacity(if is_refreshing {
+                    REFRESHING_OPACITY
+                } else {
+                    1.
+                })
+                .a11y_role(AccessibilityRole::Button)
+                .maybe(selectable, |el| {
+                    el.cursor(CursorIcon::Pointer)
+                        .on_pointer_enter(move |_| hovered.set_if_modified(true))
+                        .on_pointer_leave(move |_| hovered.set_if_modified(false))
+                        .on_press(move |_| {
+                            set_default.mutate(SetDefaultAccountKeys { id: Some(id) })
+                        })
+                })
+                .maybe(hover && !colors::active_theme().liquid_glass, |el| {
+                    el.background(colors::interpolate(
+                        colors::card(),
+                        colors::fg_primary(),
+                        0.05,
+                    ))
+                })
+                .child(
+                    rect().opacity(identity_opacity).child(
+                        Avatar::new(id.to_string())
+                            .width(Size::px(AVATAR_SIZE_PX))
+                            .height(Size::px(AVATAR_SIZE_PX)),
                     ),
-            )
-            .maybe_child(signed_out.then(|| {
-                let pending = sign_in.pending;
-                Button::new()
-                    .secondary()
-                    .enabled(!pending)
-                    .tooltip(t("oneclient.settings.accounts.sign_in_again"))
-                    .on_press(move |e: Event<PressEventData>| {
-                        e.stop_propagation();
-                        sign_in.start();
-                    })
-                    .child(Icon::new(IconType::Globe01).size(16.))
-                    .text(if pending {
-                        t("oneclient.settings.accounts.signing_in")
-                    } else {
-                        t("oneclient.settings.accounts.sign_in")
-                    })
-                    .into_element()
-            }))
-            .maybe_child((is_microsoft && !signed_out).then(|| {
-                Button::new()
-                    .ghost()
-                    .icon()
-                    .tooltip(t("oneclient.settings.accounts.refresh"))
-                    .on_press(move |e: Event<PressEventData>| {
-                        e.stop_propagation();
-                        if *refreshing.peek() {
-                            return;
-                        }
-                        refreshing.set(true);
-                        spawn(async move {
-                            refresh.mutate_async(RefreshAccountKeys { id }).await;
-                            refreshing.set(false);
-                        });
-                    })
-                    .child(
-                        rect().rotate(rotation).child(
-                            Icon::new(IconType::RefreshCw01)
-                                .size(18.)
-                                .color(if expired {
-                                    colors::danger()
+                )
+                .child(
+                    rect()
+                        .vertical()
+                        .width(Size::flex(1.0))
+                        .spacing(4.)
+                        .opacity(identity_opacity)
+                        .child(
+                            rect()
+                                .horizontal()
+                                .cross_align(Alignment::Center)
+                                .spacing(6.)
+                                .child(
+                                    label()
+                                        .text(self.username.clone())
+                                        .font_size(text_size(15.))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .max_lines(1)
+                                        .color(colors::fg_primary()),
+                                )
+                                .maybe_child(is_default.then(default_badge))
+                                .maybe_child(expired.then(expired_badge))
+                                .maybe_child(signed_out.then(signed_out_badge)),
+                        )
+                        // The kind rides with the id a third badge and a full uuid do not both fit
+                        .child(
+                            label()
+                                .text(if signed_out {
+                                    t("oneclient.settings.accounts.session_expired").to_string()
                                 } else {
-                                    colors::fg_secondary()
-                                }),
+                                    format!("{} · {id}", kind_label(self.kind))
+                                })
+                                .font_size(text_size(11.))
+                                .max_lines(1)
+                                .color(colors::fg_secondary()),
                         ),
-                    )
-                    .into_element()
-            }))
-            .child(
-                Button::new()
-                    .ghost()
-                    .icon()
-                    .tooltip(t("oneclient.settings.accounts.remove"))
-                    .on_press(move |e: Event<PressEventData>| {
-                        e.stop_propagation();
-                        removing.set(Some((id, username.clone())));
-                    })
-                    .child(
-                        Icon::new(IconType::Trash01)
-                            .size(18.)
-                            .color(colors::fg_secondary()),
-                    ),
-            )
-            .into_element()
+                )
+                .maybe_child(signed_out.then(|| {
+                    let pending = sign_in.pending;
+                    Button::new()
+                        .secondary()
+                        .enabled(!pending)
+                        .tooltip(t("oneclient.settings.accounts.sign_in_again"))
+                        .on_press(move |e: Event<PressEventData>| {
+                            e.stop_propagation();
+                            sign_in.start();
+                        })
+                        .child(Icon::new(IconType::Globe01).size(16.))
+                        .text(if pending {
+                            t("oneclient.settings.accounts.signing_in")
+                        } else {
+                            t("oneclient.settings.accounts.sign_in")
+                        })
+                        .into_element()
+                }))
+                .maybe_child((is_microsoft && !signed_out).then(|| {
+                    Button::new()
+                        .ghost()
+                        .icon()
+                        .tooltip(t("oneclient.settings.accounts.refresh"))
+                        .on_press(move |e: Event<PressEventData>| {
+                            e.stop_propagation();
+                            if *refreshing.peek() {
+                                return;
+                            }
+                            refreshing.set(true);
+                            spawn(async move {
+                                refresh.mutate_async(RefreshAccountKeys { id }).await;
+                                refreshing.set(false);
+                            });
+                        })
+                        .child(
+                            rect().rotate(rotation).child(
+                                Icon::new(IconType::RefreshCw01)
+                                    .size(18.)
+                                    .color(if expired {
+                                        colors::danger()
+                                    } else {
+                                        colors::fg_secondary()
+                                    }),
+                            ),
+                        )
+                        .into_element()
+                }))
+                .child(
+                    Button::new()
+                        .ghost()
+                        .icon()
+                        .tooltip(t("oneclient.settings.accounts.remove"))
+                        .on_press(move |e: Event<PressEventData>| {
+                            e.stop_propagation();
+                            removing.set(Some((id, username.clone())));
+                        })
+                        .child(
+                            Icon::new(IconType::Trash01)
+                                .size(18.)
+                                .color(colors::fg_secondary()),
+                        ),
+                ),
+        )
+        .enabled(selectable)
+        .into_element()
     }
 }
 

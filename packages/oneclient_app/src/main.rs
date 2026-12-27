@@ -357,6 +357,9 @@ fn main() {
     launch(launch_config);
 }
 
+const WINDOW_SIZE: (f64, f64) = (1200., 800.);
+const WINDOW_MIN_SIZE: (f64, f64) = (800., 600.);
+
 fn main_window_config(app: OneClientApp, start_maximized: bool) -> WindowConfig {
     let window_config = WindowConfig::new_app(app)
         .with_title(constants::WINDOW_TITLE)
@@ -365,8 +368,8 @@ fn main_window_config(app: OneClientApp, start_maximized: bool) -> WindowConfig 
         .with_icon(LaunchConfig::window_icon(include_bytes!(
             "../icons/128x128.png"
         )))
-        .with_size(1200., 800.)
-        .with_min_size(800., 600.)
+        .with_size(WINDOW_SIZE.0, WINDOW_SIZE.1)
+        .with_min_size(WINDOW_MIN_SIZE.0, WINDOW_MIN_SIZE.1)
         .with_transparency(false)
         .with_background(Color::BLACK)
         // A half-copied data folder is unrecoverable, so the window refuses to
@@ -399,7 +402,10 @@ fn main_window_config(app: OneClientApp, start_maximized: bool) -> WindowConfig 
     #[cfg(not(target_os = "macos"))]
     let window_config = window_config
         .with_decorations(false)
-        .with_window_attributes(move |attrs, _| attrs.with_maximized(start_maximized));
+        .with_window_attributes(move |attrs, event_loop| {
+            platform::centered_on_screen(attrs, event_loop, WINDOW_SIZE, WINDOW_MIN_SIZE)
+                .with_maximized(start_maximized)
+        });
 
     window_config
 }

@@ -1,10 +1,11 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 
+use accesskit::Toggled;
 use freya::prelude::*;
 use oneclient_content::modpacks::SettingFile;
 
-use crate::components::{Button, Icon, IconType, ScrollArea, TextInput};
+use crate::components::{Button, Icon, IconType, Pressable, ScrollArea, TextInput};
 use crate::i18n::{t, tf};
 use crate::theme::{self, colors, rounded, text_size};
 use crate::ui::border_all_color;
@@ -331,6 +332,16 @@ fn file_list(choice: FileChoice, files: Option<Vec<SettingFile>>, fill: bool) ->
         .into_element()
 }
 
+impl Mark {
+    fn toggled(self) -> Toggled {
+        match self {
+            Mark::Off => Toggled::False,
+            Mark::Some => Toggled::Mixed,
+            Mark::On => Toggled::True,
+        }
+    }
+}
+
 fn tick(mark: Mark) -> Rect {
     let tick = rect()
         .width(Size::px(16.))
@@ -383,54 +394,69 @@ fn group_row(group: &Group, files: &[SettingFile], choice: FileChoice, expanded:
     let key = group.key.clone();
     let mut open = choice.expanded;
 
-    rect()
-        .horizontal()
-        .width(Size::fill())
-        .height(Size::fill())
-        .content(Content::Flex)
-        .cross_align(Alignment::Center)
-        .spacing(8.)
-        .padding(Gaps::new(0., 10., 0., 8.))
-        .corner_radius(rounded(8.))
-        .maybe(expanded, |row| row.background(colors::component_bg()))
-        .cursor(CursorIcon::Pointer)
-        .on_press(move |_| {
-            let mut keys = open.read().clone();
-            if !keys.remove(&key) {
-                keys.insert(key.clone());
-            }
-            open.set(keys);
-        })
-        .child(tick(mark).on_press(move |e: Event<PressEventData>| {
-            e.stop_propagation();
-            choice.set_many(paths.clone(), mark != Mark::On);
-        }))
-        .child(
-            Icon::new(if expanded {
-                IconType::ChevronDown
-            } else {
-                IconType::ChevronRight
+    Pressable::new(
+        rect()
+            .horizontal()
+            .width(Size::fill())
+            .height(Size::fill())
+            .content(Content::Flex)
+            .cross_align(Alignment::Center)
+            .spacing(8.)
+            .padding(Gaps::new(0., 10., 0., 8.))
+            .corner_radius(rounded(8.))
+            .maybe(expanded, |row| row.background(colors::component_bg()))
+            .cursor(CursorIcon::Pointer)
+            .on_press(move |_| {
+                let mut keys = open.read().clone();
+                if !keys.remove(&key) {
+                    keys.insert(key.clone());
+                }
+                open.set(keys);
             })
-            .size(14.)
-            .color(colors::fg_secondary()),
-        )
-        .child(
-            label()
-                .text(group.name.clone())
-                .width(Size::flex(1.))
-                .font_size(text_size(13.5))
-                .font_weight(FontWeight::SEMI_BOLD)
-                .max_lines(1)
-                .text_overflow(TextOverflow::Ellipsis)
-                .color(colors::fg_primary()),
-        )
-        .child(
-            label()
-                .text(count)
-                .font_size(text_size(12.5))
+            .child(
+                Pressable::new(
+                    tick(mark)
+                        .a11y_alt(group.name.clone())
+                        .a11y_builder(move |node| node.set_toggled(mark.toggled()))
+                        .on_press(move |e: Event<PressEventData>| {
+                            e.stop_propagation();
+                            choice.set_many(paths.clone(), mark != Mark::On);
+                        }),
+                )
+                .role(AccessibilityRole::CheckBox)
+                .outline(if mark == Mark::Off {
+                    colors::brand()
+                } else {
+                    colors::on_brand()
+                }),
+            )
+            .child(
+                Icon::new(if expanded {
+                    IconType::ChevronDown
+                } else {
+                    IconType::ChevronRight
+                })
+                .size(14.)
                 .color(colors::fg_secondary()),
-        )
-        .into_element()
+            )
+            .child(
+                label()
+                    .text(group.name.clone())
+                    .width(Size::flex(1.))
+                    .font_size(text_size(13.5))
+                    .font_weight(FontWeight::SEMI_BOLD)
+                    .max_lines(1)
+                    .text_overflow(TextOverflow::Ellipsis)
+                    .color(colors::fg_primary()),
+            )
+            .child(
+                label()
+                    .text(count)
+                    .font_size(text_size(12.5))
+                    .color(colors::fg_secondary()),
+            ),
+    )
+    .into_element()
 }
 
 fn file_row(file: &SettingFile, choice: FileChoice) -> Element {
@@ -441,43 +467,46 @@ fn file_row(file: &SettingFile, choice: FileChoice) -> Element {
     let selected = choice.is_chosen(&file.path);
     let toggled = file.path.clone();
 
-    rect()
-        .horizontal()
-        .width(Size::fill())
-        .height(Size::fill())
-        .content(Content::Flex)
-        .cross_align(Alignment::Center)
-        .spacing(10.)
-        .padding(Gaps::new(0., 10., 0., FILE_INDENT))
-        .corner_radius(rounded(8.))
-        .cursor(CursorIcon::Pointer)
-        .on_press(move |_| choice.toggle(&toggled))
-        .child(tick(if selected { Mark::On } else { Mark::Off }))
-        .child(
-            label()
-                .text(name.to_string())
-                .width(Size::flex(1.))
-                .font_size(text_size(13.))
-                .max_lines(1)
-                .text_overflow(TextOverflow::Ellipsis)
-                .color(if selected {
-                    colors::fg_primary()
-                } else {
-                    colors::fg_secondary()
-                }),
-        )
-        .maybe_child((!dir.is_empty()).then(|| {
-            label()
-                .text(format!("{dir}/"))
-                .max_width(Size::px(DIR_MAX_WIDTH))
-                .font_size(text_size(11.5))
-                .font_family(theme::mono_font())
-                .max_lines(1)
-                .text_overflow(TextOverflow::Ellipsis)
-                .color(colors::fg_secondary())
-                .into_element()
-        }))
-        .into_element()
+    Pressable::new(
+        rect()
+            .horizontal()
+            .width(Size::fill())
+            .height(Size::fill())
+            .content(Content::Flex)
+            .cross_align(Alignment::Center)
+            .spacing(10.)
+            .padding(Gaps::new(0., 10., 0., FILE_INDENT))
+            .corner_radius(rounded(8.))
+            .cursor(CursorIcon::Pointer)
+            .a11y_builder(move |node| node.set_toggled(Toggled::from(selected)))
+            .on_press(move |_| choice.toggle(&toggled))
+            .child(tick(if selected { Mark::On } else { Mark::Off }))
+            .child(
+                label()
+                    .text(name.to_string())
+                    .width(Size::flex(1.))
+                    .font_size(text_size(13.))
+                    .max_lines(1)
+                    .text_overflow(TextOverflow::Ellipsis)
+                    .color(if selected {
+                        colors::fg_primary()
+                    } else {
+                        colors::fg_secondary()
+                    }),
+            )
+            .maybe_child((!dir.is_empty()).then(|| {
+                label()
+                    .text(format!("{dir}/"))
+                    .max_width(Size::px(DIR_MAX_WIDTH))
+                    .font_size(text_size(11.5))
+                    .font_family(theme::mono_font())
+                    .max_lines(1)
+                    .text_overflow(TextOverflow::Ellipsis)
+                    .color(colors::fg_secondary())
+                    .into_element()
+            })),
+    )
+    .into_element()
 }
 
 #[cfg(test)]

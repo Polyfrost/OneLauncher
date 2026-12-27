@@ -22,6 +22,7 @@ pub struct SettingsApis;
 
 impl Component for SettingsApis {
     fn render(&self) -> impl IntoElement {
+        super::use_reset_column();
         let settings = use_settings_snapshot().settings;
         let dispatch = use_dispatch();
 

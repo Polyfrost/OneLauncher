@@ -233,8 +233,9 @@ impl Component for ChoiceRow {
         let a11y_id = use_a11y();
         let focus = use_focus(a11y_id);
         let focused = focus().is_focused();
+        let mut hovering = use_state(|| false);
 
-        let color = if selected {
+        let color = if selected || hovering() {
             colors::fg_primary()
         } else {
             colors::fg_secondary()
@@ -242,7 +243,7 @@ impl Component for ChoiceRow {
 
         let bg = if selected {
             colors::component_bg()
-        } else if focused {
+        } else if focused || hovering() {
             colors::ghost_overlay_hover()
         } else {
             Color::TRANSPARENT
@@ -264,6 +265,8 @@ impl Component for ChoiceRow {
                 el.border(crate::ui::border_all_color(1., colors::brand()))
             })
             .cursor(CursorIcon::Pointer)
+            .on_pointer_enter(move |_| hovering.set(true))
+            .on_pointer_leave(move |_| hovering.set(false))
             .on_press(move |_| on_press.call(()))
             .child(
                 label()
@@ -275,7 +278,7 @@ impl Component for ChoiceRow {
             .maybe_child(selected.then(|| {
                 Icon::new(IconType::Check)
                     .size(14.)
-                    .color(colors::brand())
+                    .color(colors::fg_primary())
                     .into_element()
             }))
     }

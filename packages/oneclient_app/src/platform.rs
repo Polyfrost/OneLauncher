@@ -494,6 +494,77 @@ pub mod tray {
     }
 }
 
+/// Left alone, Windows opens each new window a step lower than the last, which runs off the bottom
+/// of a small screen. Opens in the middle instead, no larger than the screen has room for.
+#[cfg(not(target_os = "macos"))]
+pub fn centered_on_screen(
+    attrs: freya::winit::window::WindowAttributes,
+    event_loop: &freya::winit::event_loop::ActiveEventLoop,
+    size: (f64, f64),
+    min: (f64, f64),
+) -> freya::winit::window::WindowAttributes {
+    use freya::winit::dpi::{LogicalSize, PhysicalPosition};
+
+    let Some(monitor) = opening_monitor(event_loop) else {
+        return attrs;
+    };
+    let scale = monitor.scale_factor();
+    let (origin, room) = usable_area(&monitor);
+    let room = room.to_logical::<f64>(scale);
+    let (width, height, left, top) = placed_window((room.width, room.height), size, min);
+    attrs
+        .with_inner_size(LogicalSize::new(width, height))
+        .with_position(PhysicalPosition::new(
+            origin.x + (left * scale).round() as i32,
+            origin.y + (top * scale).round() as i32,
+        ))
+}
+
+/// The screen the user is working on. Only Windows needs the window placed
+#[cfg(not(target_os = "macos"))]
+fn opening_monitor(
+    event_loop: &freya::winit::event_loop::ActiveEventLoop,
+) -> Option<freya::winit::monitor::MonitorHandle> {
+    #[cfg(target_os = "windows")]
+    return event_loop
+        .available_monitors()
+        .find(frame::holds_pointer)
+        .or_else(|| event_loop.primary_monitor());
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = event_loop;
+        None
+    }
+}
+
+/// The screen without its taskbar, wherever that sits
+#[cfg(not(target_os = "macos"))]
+fn usable_area(
+    monitor: &freya::winit::monitor::MonitorHandle,
+) -> (
+    freya::winit::dpi::PhysicalPosition<i32>,
+    freya::winit::dpi::PhysicalSize<u32>,
+) {
+    #[cfg(target_os = "windows")]
+    if let Some(area) = frame::work_area(monitor) {
+        return area;
+    }
+    (monitor.position(), monitor.size())
+}
+
+/// Width, height, left and top of a window of `size` centered in `room`
+#[cfg(any(not(target_os = "macos"), test))]
+fn placed_window(room: (f64, f64), size: (f64, f64), min: (f64, f64)) -> (f64, f64, f64, f64) {
+    let width = size.0.min(room.0).max(min.0);
+    let height = size.1.min(room.1).max(min.1);
+    (
+        width,
+        height,
+        ((room.0 - width) / 2.).max(0.),
+        ((room.1 - height) / 2.).max(0.),
+    )
+}
+
 /// winit drops a maximize request made while the X11 window is still hidden
 /// (rust-windowing/winit#2360), so the request is repeated once the window exists.
 /// Remove this once the winit pinned by freya contains that fix.
@@ -542,15 +613,16 @@ pub mod frame {
     use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
     use windows::Win32::Graphics::Dwm::DwmExtendFrameIntoClientArea;
     use windows::Win32::Graphics::Gdi::{
-        GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow,
+        GetMonitorInfoW, HMONITOR, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint,
+        MonitorFromWindow,
     };
     use windows::Win32::UI::Controls::MARGINS;
     use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
     use windows::Win32::UI::WindowsAndMessaging::{
-        DefWindowProcW, GWL_STYLE, GetWindowLongPtrW, HTBOTTOMRIGHT, HTLEFT, IsZoomed, MINMAXINFO,
-        STYLESTRUCT, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
-        SetWindowLongPtrW, SetWindowPos, WM_GETMINMAXINFO, WM_NCCALCSIZE, WM_NCDESTROY,
-        WM_NCLBUTTONDOWN, WM_SIZE, WM_STYLECHANGING, WS_CAPTION, WS_THICKFRAME,
+        DefWindowProcW, GWL_STYLE, GetCursorPos, GetWindowLongPtrW, HTBOTTOMRIGHT, HTLEFT,
+        IsZoomed, MINMAXINFO, STYLESTRUCT, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE,
+        SWP_NOSIZE, SWP_NOZORDER, SetWindowLongPtrW, SetWindowPos, WM_GETMINMAXINFO, WM_NCCALCSIZE,
+        WM_NCDESTROY, WM_NCLBUTTONDOWN, WM_SIZE, WM_STYLECHANGING, WS_CAPTION, WS_THICKFRAME,
     };
 
     static RESIZING: AtomicBool = AtomicBool::new(false);
@@ -687,12 +759,44 @@ pub mod frame {
         }
     }
 
+    pub(super) fn holds_pointer(monitor: &freya::winit::monitor::MonitorHandle) -> bool {
+        use freya::winit::platform::windows::MonitorHandleExtWindows;
+
+        let mut at = POINT::default();
+        unsafe { GetCursorPos(&mut at) }.is_ok()
+            && unsafe { MonitorFromPoint(at, MONITOR_DEFAULTTONEAREST) }.0 as isize
+                == monitor.hmonitor()
+    }
+
+    pub(super) fn work_area(
+        monitor: &freya::winit::monitor::MonitorHandle,
+    ) -> Option<(
+        freya::winit::dpi::PhysicalPosition<i32>,
+        freya::winit::dpi::PhysicalSize<u32>,
+    )> {
+        use freya::winit::platform::windows::MonitorHandleExtWindows;
+
+        let work = info_of(HMONITOR(monitor.hmonitor() as *mut _))?.rcWork;
+        Some((
+            (work.left, work.top).into(),
+            (
+                (work.right - work.left).max(0) as u32,
+                (work.bottom - work.top).max(0) as u32,
+            )
+                .into(),
+        ))
+    }
+
     fn monitor_info(hwnd: HWND) -> Option<MONITORINFO> {
+        info_of(unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) })
+    }
+
+    fn info_of(monitor: HMONITOR) -> Option<MONITORINFO> {
         let mut info = MONITORINFO {
             cbSize: size_of::<MONITORINFO>() as u32,
             ..Default::default()
         };
-        unsafe { GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mut info) }
+        unsafe { GetMonitorInfoW(monitor, &mut info) }
             .as_bool()
             .then_some(info)
     }
@@ -835,5 +939,19 @@ pub mod macos {
                 c"c@:@c".as_ptr(),
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::placed_window;
+
+    #[test]
+    fn window_opens_centered_and_fits_the_screen() {
+        let place = |room| placed_window(room, (1200., 800.), (800., 600.));
+        assert_eq!(place((1920., 1032.)), (1200., 800., 360., 116.));
+        assert_eq!(place((1280., 672.)), (1200., 672., 40., 0.));
+        // Never smaller than the layout allows, and then from the corner so the controls show
+        assert_eq!(place((700., 500.)), (800., 600., 0., 0.));
     }
 }

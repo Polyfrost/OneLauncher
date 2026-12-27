@@ -2,4 +2,4 @@
 default: minor
 ---
 
-Play any instance straight from its card on Home and Versions, and open the instance menu from the ellipsis button.
+Play any instance straight from its card on Home and Versions, and open its Overview from the ellipsis button.

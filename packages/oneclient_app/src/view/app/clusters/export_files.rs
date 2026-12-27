@@ -1,10 +1,13 @@
 use std::collections::{HashMap, HashSet};
 
+use accesskit::Toggled;
 use freya::prelude::*;
 use oneclient_content::modpacks::{SettingFile, share_path};
 use oneclient_content::packages::{ContentType, LinkedArtifactInfo, ProviderId};
 
-use crate::components::{FileChoice, LazySection, ScrollArea, file_choice_header, remote_icon};
+use crate::components::{
+    FileChoice, LazySection, Pressable, ScrollArea, file_choice_header, remote_icon,
+};
 use crate::hooks::{cluster_content_items, use_cached_image, use_cluster_content};
 use crate::i18n::t;
 use crate::theme::{colors, rounded, text_size};
@@ -174,60 +177,65 @@ impl Component for EmbeddedRow {
         let selected = self.choice.is_chosen(&self.path);
         let (choice, path) = (self.choice, self.path.clone());
 
-        rect()
-            .horizontal()
-            .width(Size::fill())
-            .height(Size::fill())
-            .content(Content::Flex)
-            .cross_align(Alignment::Center)
-            .spacing(12.)
-            .padding(Gaps::new(8., 12., 8., 10.))
-            .corner_radius(rounded(8.))
-            .background(if selected {
-                colors::component_bg()
-            } else {
-                Color::TRANSPARENT
-            })
-            .opacity(if selected { 1. } else { OFF_OPACITY })
-            .cursor(CursorIcon::Pointer)
-            .on_press(move |_| choice.toggle(&path))
-            .child(remote_icon(
-                self.icon_url.as_deref(),
-                &icon_query,
-                ICON_SIZE,
-            ))
-            .child(
-                rect()
-                    .vertical()
-                    .width(Size::flex(1.))
-                    .spacing(2.)
-                    .child(
-                        label()
-                            .text(self.name.clone())
-                            .font_size(text_size(13.5))
-                            .font_weight(FontWeight::MEDIUM)
-                            .max_lines(1)
-                            .text_overflow(TextOverflow::Ellipsis)
-                            .color(if selected {
-                                colors::fg_primary()
-                            } else {
-                                colors::fg_secondary()
-                            }),
-                    )
-                    .child(
-                        label()
-                            .text(self.description.clone())
-                            .font_size(text_size(12.))
-                            .max_lines(1)
-                            .text_overflow(TextOverflow::Ellipsis)
-                            .color(colors::fg_secondary()),
-                    ),
-            )
-            .child(
-                label()
-                    .text(format_size(self.size))
-                    .font_size(text_size(12.))
-                    .color(colors::fg_secondary()),
-            )
+        Pressable::new(
+            rect()
+                .horizontal()
+                .width(Size::fill())
+                .height(Size::fill())
+                .content(Content::Flex)
+                .cross_align(Alignment::Center)
+                .spacing(12.)
+                .padding(Gaps::new(8., 12., 8., 10.))
+                .corner_radius(rounded(8.))
+                .background(if selected {
+                    colors::component_bg()
+                } else {
+                    Color::TRANSPARENT
+                })
+                .opacity(if selected { 1. } else { OFF_OPACITY })
+                .cursor(CursorIcon::Pointer)
+                .a11y_alt(self.name.clone())
+                .a11y_builder(move |node| node.set_toggled(Toggled::from(selected)))
+                .on_press(move |_| choice.toggle(&path))
+                .child(remote_icon(
+                    self.icon_url.as_deref(),
+                    &icon_query,
+                    ICON_SIZE,
+                ))
+                .child(
+                    rect()
+                        .vertical()
+                        .width(Size::flex(1.))
+                        .spacing(2.)
+                        .child(
+                            label()
+                                .text(self.name.clone())
+                                .font_size(text_size(13.5))
+                                .font_weight(FontWeight::MEDIUM)
+                                .max_lines(1)
+                                .text_overflow(TextOverflow::Ellipsis)
+                                .color(if selected {
+                                    colors::fg_primary()
+                                } else {
+                                    colors::fg_secondary()
+                                }),
+                        )
+                        .child(
+                            label()
+                                .text(self.description.clone())
+                                .font_size(text_size(12.))
+                                .max_lines(1)
+                                .text_overflow(TextOverflow::Ellipsis)
+                                .color(colors::fg_secondary()),
+                        ),
+                )
+                .child(
+                    label()
+                        .text(format_size(self.size))
+                        .font_size(text_size(12.))
+                        .color(colors::fg_secondary()),
+                ),
+        )
+        .role(AccessibilityRole::CheckBox)
     }
 }

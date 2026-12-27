@@ -20,6 +20,7 @@ pub struct SettingsMinecraft;
 
 impl Component for SettingsMinecraft {
     fn render(&self) -> impl IntoElement {
+        super::use_reset_column();
         let settings = use_settings_snapshot().settings;
         let profile = settings.global_game_settings.clone();
         let defaults = GameSettingsProfile::default_global_profile();
@@ -204,7 +205,7 @@ impl Component for SettingsMinecraft {
                 t("oneclient.settings.minecraft.game_args.description"),
                 resettable(
                     TextInput::new(game_args)
-                        .placeholder("--tracy --tracyNoImages")
+                        .placeholder("--tracy")
                         .expandable(true)
                         .width(settings_control_width()),
                     game_args,
@@ -217,7 +218,7 @@ impl Component for SettingsMinecraft {
                 t("oneclient.settings.minecraft.launch_env.description"),
                 resettable(
                     TextInput::new(launch_env)
-                        .placeholder("MESA_GL_VERSION_OVERRIDE=4.6")
+                        .placeholder("MESA_DEBUG=1")
                         .expandable(true)
                         .width(Size::px(220.)),
                     launch_env,

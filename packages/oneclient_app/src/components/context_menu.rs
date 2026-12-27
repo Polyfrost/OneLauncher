@@ -182,6 +182,7 @@ impl Component for ContextMenu {
             }
         });
 
+        let intro = super::overlay_popup::use_popup_intro();
         let placed = measured.width > 0.;
         let menu_width = measured.width + PANEL_INSET;
         let menu_height = measured.height + PANEL_INSET;
@@ -222,7 +223,7 @@ impl Component for ContextMenu {
                     0.,
                     Color::from_argb(110, 0, 0, 0),
                 )))
-                .opacity(if placed { 1. } else { 0. })
+                .opacity(if placed { intro } else { 0. })
                 .a11y_role(AccessibilityRole::Menu)
                 .map(self.title.clone(), |el, title| el.a11y_alt(title))
                 .on_global_key_down({
@@ -259,6 +260,9 @@ impl Component for ContextMenu {
             .backdrop(false)
             .overlay_level(self.overlay_level)
             .position(Position::new_global().top(y).left(x))
+            // Fades in where it opens instead of travelling there. `position` sets its own shift,
+            // so this has to follow it
+            .enter_shift(0.)
             .on_close(move |_| on_close.call(()))
             .child(panel.into_element())
     }

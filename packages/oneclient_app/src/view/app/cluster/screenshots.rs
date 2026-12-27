@@ -2,19 +2,20 @@ use std::collections::HashSet;
 use std::path::PathBuf;
 use std::rc::Rc;
 
+use accesskit::Toggled;
 use freya::prelude::*;
 use oneclient_core::ScreenshotInfo;
 use oneclient_core::settings::ViewLayout;
 
 use crate::components::{
-    CARD_H as ROW_CARD_H, ContextMenu, GRID_GAP, Icon, IconType, LocalImage, ROW_GAP, ROW_ICON,
-    ROW_RADIUS, ScreenshotViewer, copy_screenshot, joined_line, meta_size, reset_key_for, row_line,
-    row_surface, row_title, screenshot_context_menu,
+    CARD_H as ROW_CARD_H, ConfirmScreenshotDelete, ContextMenu, GRID_GAP, Icon, IconType,
+    LocalImage, OVERLAY_BASE_LEVEL, Pressable, ROW_GAP, ROW_ICON, ROW_RADIUS, ScreenshotViewer,
+    copy_screenshot, joined_line, meta_size, reset_key_for, row_line, row_surface, row_title,
+    screenshot_context_menu, selection_mark, unpicked_veil,
 };
 use crate::hooks::{
-    ScreenshotAction, Selection, query_is_loading, try_cluster_screenshots,
-    use_cluster_screenshots, use_dispatch, use_screenshot_action, use_screenshot_folder_watch,
-    use_selection,
+    Selection, query_is_loading, try_cluster_screenshots, use_cluster_screenshots, use_dispatch,
+    use_screenshot_folder_watch, use_selection,
 };
 use crate::i18n::{t, tf};
 use crate::layout::{ClusterShell, cluster_content};
@@ -24,9 +25,9 @@ use crate::utils::{format_res, format_size};
 
 use super::cluster_not_found;
 use super::folder_list::{
-    SELECTION_COUNT_W, confirm_dialog, content_area, content_empty, content_loading,
-    content_scroll, content_toolbar, layout_toggle, matches_search, open_folder_action,
-    selection_action, toolbar_secondary, use_content_view,
+    SELECTION_COUNT_W, content_area, content_empty, content_loading, content_scroll,
+    content_toolbar, layout_toggle, matches_search, open_folder_action, selection_action,
+    toolbar_secondary, use_content_view,
 };
 use crate::hooks::use_cluster;
 
@@ -62,7 +63,6 @@ impl Component for ClusterScreenshots {
         let query = use_cluster_screenshots(self.cluster_id);
         // Otherwise a screenshot taken in game only shows up on the next visit
         use_screenshot_folder_watch(folder.clone(), query);
-        let action = use_screenshot_action();
 
         let all = try_cluster_screenshots(&query).unwrap_or_default();
 
@@ -72,7 +72,7 @@ impl Component for ClusterScreenshots {
 
         let selection = use_selection::<PathBuf>();
         let mut viewing = use_state(|| None::<PathBuf>);
-        let mut confirm_delete = use_state(|| false);
+        let mut confirm_delete = use_state(Vec::<PathBuf>::new);
         let mut grid_width = use_state(|| 0f32);
         let mut menu = use_state(|| None::<(f32, f32, PathBuf)>);
 
@@ -100,7 +100,7 @@ impl Component for ClusterScreenshots {
             order.clone(),
             folder.clone(),
             selection,
-            selected.len(),
+            selected.clone(),
             confirm_delete,
         );
         let toolbar = content_toolbar(Some(search), vec![layout_toggle(view_mode)], actions);
@@ -139,6 +139,7 @@ impl Component for ClusterScreenshots {
             let shots = shots.clone();
             let order = order.clone();
             let selected = selected_set.clone();
+            let any_selected = !selected.is_empty();
             // Only the rows on screen are built, so a handler exists only for those
             let handlers = move |path: PathBuf| {
                 let order = order.clone();
@@ -178,9 +179,10 @@ impl Component for ClusterScreenshots {
                             let (on_activate, on_context) = handlers(info.path.clone());
                             ScreenshotTile {
                                 selected: selected.contains(&info.path),
+                                selecting: editing,
+                                any_selected,
                                 info: info.clone(),
                                 preview_h,
-                                edit_mode: editing,
                                 covered,
                                 on_activate,
                                 on_context,
@@ -195,6 +197,8 @@ impl Component for ClusterScreenshots {
                     let (on_activate, on_context) = handlers(info.path.clone());
                     ScreenshotRow {
                         selected: selected.contains(&info.path),
+                        selecting: editing,
+                        any_selected,
                         info: info.clone(),
                         on_activate,
                         on_context,
@@ -205,40 +209,31 @@ impl Component for ClusterScreenshots {
             list.into_element()
         };
 
-        let confirm_overlay = confirm_delete.read().then(|| {
-            let paths = selected.clone();
-            let count = paths.len();
-            confirm_dialog(
-                tf(
-                    if count == 1 {
-                        "oneclient.cluster.screenshots.delete.title.one"
-                    } else {
-                        "oneclient.cluster.screenshots.delete.title.other"
-                    },
-                    &[&count],
-                ),
-                t("oneclient.cluster.screenshots.delete.body").to_string(),
-                move || confirm_delete.clone().set(false),
-                move || {
-                    for path in paths.iter().cloned() {
-                        action.mutate(ScreenshotAction::Delete { path });
-                    }
+        let doomed = confirm_delete.read().clone();
+        let confirm_overlay = (!doomed.is_empty()).then(|| {
+            ConfirmScreenshotDelete {
+                paths: doomed,
+                level: OVERLAY_BASE_LEVEL,
+                on_cancel: (move |()| confirm_delete.set(Vec::new())).into(),
+                on_deleted: (move |()| {
                     selection.exit();
-                    confirm_delete.clone().set(false);
-                },
-            )
+                    confirm_delete.set(Vec::new());
+                })
+                .into(),
+            }
+            .into_element()
         });
 
         let menu_overlay = menu.read().clone().map(|(x, y, path)| {
             let menu_for = if !editing {
                 let select_path = path.clone();
+                let doomed = path.clone();
                 screenshot_context_menu(
                     x,
                     y,
                     path,
-                    action,
                     menu_dispatch.clone(),
-                    |()| {},
+                    move |()| confirm_delete.set(vec![doomed.clone()]),
                     Some((move |()| selection.toggle(select_path.clone())).into()),
                 )
             } else {
@@ -283,13 +278,14 @@ impl Component for ClusterScreenshots {
                     );
                 }
                 if !selected.is_empty() {
+                    let doomed = selected.clone();
                     multi = multi.separator().danger_action(
                         IconType::Trash01,
                         tf(
                             "oneclient.cluster.package_manager.select.delete_count",
                             &[&selected.len()],
                         ),
-                        move |()| confirm_delete.set(true),
+                        move |()| confirm_delete.set(doomed.clone()),
                     );
                 }
                 multi
@@ -330,9 +326,10 @@ fn toolbar_actions(
     all_paths: Rc<[PathBuf]>,
     folder: Option<PathBuf>,
     selection: Selection<PathBuf>,
-    count: usize,
-    mut confirm_delete: State<bool>,
+    selected: Vec<PathBuf>,
+    mut confirm_delete: State<Vec<PathBuf>>,
 ) -> Vec<Element> {
+    let count = selected.len();
     if !selection.is_active() {
         let mut actions = vec![open_folder_action(
             folder,
@@ -388,7 +385,7 @@ fn toolbar_actions(
         )
         .danger()
         .enabled(count > 0)
-        .on_press(move |_| confirm_delete.set(true))
+        .on_press(move |_| confirm_delete.set(selected.clone()))
         .into_element(),
         selection_action(
             IconType::XClose,
@@ -427,25 +424,11 @@ fn tile_footer_height() -> f32 {
     TILE_FOOTER_PAD * 2. + line(14.) + TILE_FOOTER_GAP + line(12.)
 }
 
-fn thumbnail(path: PathBuf) -> LocalImage {
-    LocalImage::new(path, THUMB_EDGE, true)
+fn thumbnail(info: &ScreenshotInfo) -> LocalImage {
+    LocalImage::new(info.path.clone(), THUMB_EDGE, true)
+        .revision(info.created.timestamp_millis() ^ info.size_bytes as i64)
         .skeleton(true)
         .retained(true)
-}
-
-/// The brand outline a selected screenshot wears, the way selected package rows do
-fn selection_outline(radius: f32) -> Element {
-    rect()
-        .position(Position::new_absolute().top(0.).left(0.))
-        .width(Size::percent(100.))
-        .height(Size::percent(100.))
-        .layer(Layer::Relative(4))
-        // It covers the row, whose presses have to reach the surface beneath
-        .interactive(false)
-        .corner_radius(rounded(radius))
-        .background(colors::brand().with_a(28))
-        .border(border_all_color(2., colors::brand()).alignment(BorderAlignment::Inner))
-        .into_element()
 }
 
 const CHIP_H: f32 = 26.;
@@ -467,7 +450,7 @@ fn action_chip(
     mut hovered: State<bool>,
     mut on_press: impl FnMut() + 'static,
 ) -> Element {
-    rect()
+    let chip = rect()
         .width(Size::px(CHIP_H))
         .height(Size::px(CHIP_H))
         .center()
@@ -479,7 +462,6 @@ fn action_chip(
             0,
         ))
         .cursor(CursorIcon::Pointer)
-        .a11y_role(AccessibilityRole::Button)
         .a11y_alt(alt)
         .on_pointer_enter(move |_| hovered.set(true))
         .on_pointer_leave(move |_| hovered.set(false))
@@ -488,16 +470,17 @@ fn action_chip(
             e.stop_propagation();
             on_press();
         })
-        .child(Icon::new(icon).size(14.).color(Color::WHITE))
-        .into_element()
+        .child(Icon::new(icon).size(14.).color(Color::WHITE));
+    Pressable::new(chip).outline(Color::WHITE).into_element()
 }
 
 #[derive(PartialEq)]
 struct ScreenshotTile {
     info: ScreenshotInfo,
     selected: bool,
+    selecting: bool,
+    any_selected: bool,
     preview_h: f32,
-    edit_mode: bool,
     /// The viewer or a menu is on top, so the pointer isn't really over the tile
     covered: bool,
     on_activate: EventHandler<()>,
@@ -516,7 +499,7 @@ impl Component for ScreenshotTile {
         let copy_hover = use_state(|| false);
         let folder_hover = use_state(|| false);
         let folder_path = info.path.clone();
-        let can_copy = !self.edit_mode;
+        let can_copy = !self.selecting;
         let copy_path = info.path.clone();
 
         let on_activate = self.on_activate.clone();
@@ -528,9 +511,14 @@ impl Component for ScreenshotTile {
             colors::component_border()
         };
 
-        rect()
+        let selected = self.selected;
+        let tile = rect()
             .vertical()
             .width(Size::flex(1.0))
+            .a11y_alt(info.name.clone())
+            .maybe(self.selecting, |el| {
+                el.a11y_builder(move |node| node.set_toggled(Toggled::from(selected)))
+            })
             .corner_radius(rounded(ROW_RADIUS))
             .background(colors::card())
             .overflow(Overflow::Clip)
@@ -554,47 +542,59 @@ impl Component for ScreenshotTile {
             })
             .child(
                 rect()
-                    .width(Size::fill())
-                    .height(Size::px(self.preview_h))
-                    .overflow(Overflow::Clip)
-                    .background(colors::component_bg())
-                    .child(thumbnail(info.path.clone()))
-                    .maybe_child(res_badge(info.resolution))
-                    .maybe_child((can_copy && show_copy).then(|| {
-                        action_chips(vec![
-                            action_chip(
-                                IconType::Copy01,
-                                t("oneclient.common.copy"),
-                                copy_hover,
-                                move || copy_screenshot(&dispatch, copy_path.clone()),
-                            ),
-                            action_chip(
-                                IconType::Folder,
-                                t("oneclient.components.screenshot_viewer.open_in_folder"),
-                                folder_hover,
-                                move || crate::platform::reveal_file(folder_path.clone()),
-                            ),
-                        ])
-                    })),
-            )
-            .child(
-                rect()
                     .vertical()
                     .width(Size::fill())
-                    .height(Size::px(tile_footer_height()))
-                    .main_align(Alignment::Center)
-                    .padding(Gaps::new_symmetric(TILE_FOOTER_PAD, 12.))
-                    .spacing(TILE_FOOTER_GAP)
-                    .child(row_title(info.name.clone(), colors::fg_primary()))
-                    .child(row_line(
-                        joined_line([
-                            format_size(info.size_bytes).as_str(),
-                            fmt_date(info.created).as_str(),
-                        ]),
-                        colors::fg_secondary(),
-                    )),
+                    .child(
+                        rect()
+                            .width(Size::fill())
+                            .height(Size::px(self.preview_h))
+                            .overflow(Overflow::Clip)
+                            .background(colors::component_bg())
+                            .child(thumbnail(&info))
+                            .maybe_child(res_badge(info.resolution))
+                            .maybe_child((can_copy && show_copy).then(|| {
+                                action_chips(vec![
+                                    action_chip(
+                                        IconType::Copy01,
+                                        t("oneclient.common.copy"),
+                                        copy_hover,
+                                        move || copy_screenshot(&dispatch, copy_path.clone()),
+                                    ),
+                                    action_chip(
+                                        IconType::Folder,
+                                        t("oneclient.components.screenshot_viewer.open_in_folder"),
+                                        folder_hover,
+                                        move || crate::platform::reveal_file(folder_path.clone()),
+                                    ),
+                                ])
+                            })),
+                    )
+                    .child(
+                        rect()
+                            .vertical()
+                            .width(Size::fill())
+                            .height(Size::px(tile_footer_height()))
+                            .main_align(Alignment::Center)
+                            .padding(Gaps::new_symmetric(TILE_FOOTER_PAD, 12.))
+                            .spacing(TILE_FOOTER_GAP)
+                            .child(row_title(info.name.clone(), colors::fg_primary()))
+                            .child(row_line(
+                                joined_line([
+                                    format_size(info.size_bytes).as_str(),
+                                    fmt_date(info.created).as_str(),
+                                ]),
+                                colors::fg_secondary(),
+                            )),
+                    ),
             )
-            .maybe_child(self.selected.then(|| selection_outline(ROW_RADIUS)))
+            .maybe_child(unpicked_veil(
+                self.selected,
+                self.any_selected,
+                ROW_RADIUS,
+                0.,
+            ))
+            .maybe_child(self.selecting.then(|| selection_mark(self.selected)));
+        Pressable::new(tile).over_content(ROW_RADIUS)
     }
 }
 
@@ -602,6 +602,8 @@ impl Component for ScreenshotTile {
 struct ScreenshotRow {
     info: ScreenshotInfo,
     selected: bool,
+    selecting: bool,
+    any_selected: bool,
     on_activate: EventHandler<()>,
     on_context: EventHandler<(f32, f32)>,
 }
@@ -620,13 +622,18 @@ impl Component for ScreenshotRow {
             .corner_radius(rounded(6.))
             .overflow(Overflow::Clip)
             .background(colors::component_bg())
-            .child(thumbnail(info.path.clone()));
+            .child(thumbnail(&info));
         let resolution = info.resolution.map(format_res).unwrap_or_default();
+        let selected = self.selected;
 
         rect()
             .width(Size::fill())
-            .child(
+            .child(Pressable::new(
                 row_surface(hovered)
+                    .a11y_alt(info.name.clone())
+                    .maybe(self.selecting, |el| {
+                        el.a11y_builder(move |node| node.set_toggled(Toggled::from(selected)))
+                    })
                     .cursor(CursorIcon::Pointer)
                     .on_press(move |_| on_activate.call(()))
                     .on_secondary_down(move |e: Event<PressEventData>| {
@@ -648,7 +655,13 @@ impl Component for ScreenshotRow {
                             )),
                     )
                     .child(meta_size(info.size_bytes)),
-            )
-            .maybe_child(self.selected.then(|| selection_outline(ROW_RADIUS)))
+            ))
+            .maybe_child(unpicked_veil(
+                self.selected,
+                self.any_selected,
+                ROW_RADIUS,
+                0.,
+            ))
+            .maybe_child(self.selecting.then(|| selection_mark(self.selected)))
     }
 }

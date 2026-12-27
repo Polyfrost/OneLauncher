@@ -5,7 +5,7 @@ use oneclient_java::{JavaRuntime, JavaVendor, is_launcher_managed};
 
 use super::{first_section_header, settings_page};
 use crate::Route;
-use crate::components::{Button, Icon, IconType, JavaInstallManager, OverlayPopup, ScrollArea};
+use crate::components::{Button, Icon, IconType, JavaInstallManager, ScrollArea};
 use crate::hooks::{Actions, java_runtimes, use_dispatch, use_java_runtimes};
 use crate::i18n::t;
 use crate::invalidate_java_queries;
@@ -334,65 +334,33 @@ fn confirm_remove_modal(
             .text(t("oneclient.settings.java.remove.from_list"))
     };
 
-    OverlayPopup::new()
-        .on_close(move |()| pending.set(None))
-        .child(
-            rect()
-                .width(Size::window_percent(100.))
-                .height(Size::window_percent(100.))
-                .center()
-                .child(
-                    rect()
-                        .vertical()
-                        .width(Size::px(440.))
-                        .max_width(Size::window_percent(90.))
-                        .spacing(14.)
-                        .padding(Gaps::new_all(20.))
-                        .corner_radius(rounded(14.))
-                        .background(colors::page_elevated())
-                        .child(
-                            label()
-                                .text(t("oneclient.settings.java.remove.title"))
-                                .font_size(text_size(16.))
-                                .font_weight(FontWeight::SEMI_BOLD)
-                                .color(colors::fg_primary()),
-                        )
-                        .child(
-                            label()
-                                .text(consequence)
-                                .font_size(text_size(12.))
-                                .max_lines(4)
-                                .width(Size::fill())
-                                .color(colors::fg_secondary()),
-                        )
-                        .child(
-                            label()
-                                .text(path)
-                                .font_size(text_size(12.))
-                                .max_lines(3)
-                                .width(Size::fill())
-                                .color(colors::fg_secondary()),
-                        )
-                        .child(
-                            rect()
-                                .horizontal()
-                                .width(Size::fill())
-                                .main_align(Alignment::End)
-                                .spacing(8.)
-                                .child(
-                                    Button::new()
-                                        .secondary()
-                                        .on_press(move |_| pending.set(None))
-                                        .text(t("oneclient.common.cancel")),
-                                )
-                                .child(confirm.on_press(move |_| {
-                                    dispatch.remove_java_runtime(remove_path.clone());
-                                    pending.set(None);
-                                })),
-                        ),
-                ),
-        )
-        .into_element()
+    crate::view::app::cluster::dialog(
+        t("oneclient.settings.java.remove.title").to_string(),
+        consequence.to_string(),
+        Some(
+            label()
+                .text(path)
+                .font_size(text_size(12.))
+                .max_lines(3)
+                .width(Size::fill())
+                .color(colors::fg_secondary())
+                .into_element(),
+        ),
+        move || pending.set(None),
+        [
+            Button::new()
+                .secondary()
+                .on_press(move |_| pending.set(None))
+                .text(t("oneclient.common.cancel"))
+                .into_element(),
+            confirm
+                .on_press(move |_| {
+                    dispatch.remove_java_runtime(remove_path.clone());
+                    pending.set(None);
+                })
+                .into_element(),
+        ],
+    )
 }
 
 fn remove_button(

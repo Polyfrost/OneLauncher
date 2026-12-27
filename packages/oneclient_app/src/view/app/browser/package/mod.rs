@@ -235,6 +235,7 @@ pub struct BrowserPackage {
 
 impl Component for BrowserPackage {
     fn render(&self) -> impl IntoElement {
+        let fullscreen = crate::hooks::use_fullscreen_workspaces();
         let cluster_id = self.cluster_id;
         let (provider, project_id) = decode_package_id(&self.package_id);
         let content_type = content_type_for_slug(&self.package_type);
@@ -551,8 +552,10 @@ impl Component for BrowserPackage {
         };
 
         // Both columns end in the surface's fade rather than a hard cut; glass has no solid surface
-        let fade = if self.in_instance {
+        let fade = if self.in_instance && !fullscreen {
             (!colors::active_theme().liquid_glass).then(colors::page_elevated)
+        } else if self.in_instance {
+            (!colors::active_theme().liquid_glass).then(colors::page)
         } else {
             Some(colors::page())
         };
@@ -617,9 +620,13 @@ impl Component for BrowserPackage {
             .height(Size::fill())
             .overflow(Overflow::Clip)
             .padding(if self.in_instance {
-                Gaps::new(16., 18., 14., 18.)
+                // Lines up with the instance header above it
+                let side = crate::layout::ClusterShell::workspace_padding();
+                Gaps::new(16., side - SCROLLBAR_GUTTER, side, side)
             } else {
-                Gaps::new(0., 40., 40., 40.)
+                // The same gap under Back as on Versions
+                let side = crate::layout::use_page_gutter();
+                Gaps::new(crate::layout::PAGE_TOP_GAP, side, side, side)
             })
             .child(row)
             .maybe_child(remove_dialog)

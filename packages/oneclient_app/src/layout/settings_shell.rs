@@ -47,10 +47,7 @@ fn settings_layout(width: f32, height: f32, amount: f32) -> WorkspaceLayout {
         row_height: mix(popup.row_height, page.row_height),
         row_gap: mix(popup.row_gap, page.row_gap),
         // The popup divider takes the last pixel above the rail.
-        header_height: mix(
-            popup.header_height,
-            PAGE_BACK_HEIGHT + 2. * PAGE_TOP + SEARCH_HEIGHT - 1.,
-        ),
+        header_height: mix(popup.header_height, PAGE_BACK_HEIGHT + PAGE_TOP - 1.),
     }
 }
 
@@ -220,8 +217,8 @@ impl Component for SettingsShell {
         // before the scroll area has measured its content.
         let scrollbar_inset = layout.padding * amount;
         let right = layout.padding + page_inset * amount - scrollbar_inset;
-        // The rail already leaves PAGE_TOP below Search. Complete the title gap over the pane.
-        let pane_inset = (TITLE_GAP - PAGE_TOP) * amount;
+        // On a page the rail starts beside the title, and the rows start under it
+        let pane_inset = (SEARCH_HEIGHT + TITLE_GAP) * amount + CONTENT_TOP * (1. - amount);
 
         let changelog_unread = has_unread_changelog();
 
@@ -265,12 +262,9 @@ impl Component for SettingsShell {
         )
         .into_element();
         let mut pane = ScrollArea::new();
-        if !colors::active_theme().liquid_glass && amount < 1. {
+        if !colors::active_theme().liquid_glass {
             pane = pane
-                .bottom_fade(colors::with_alpha(
-                    super::workspace_dialog::solid_surface(amount),
-                    (255. * (1. - amount)) as u8,
-                ))
+                .bottom_fade(super::workspace_dialog::solid_surface(amount))
                 .bottom_fade_height(crate::view::app::settings::SCROLL_FADE_HEIGHT);
         }
         if amount > 0. && amount < 1. {
@@ -291,7 +285,10 @@ impl Component for SettingsShell {
 
         let popup = 1. - amount;
         let title_left = layout.padding + layout.rail_width + layout.pane_gap();
-        let title_right = layout.padding + 44. * popup;
+        // On a page it ends where the cards under it do
+        let search_right = layout.padding + 44. * popup + page_inset * amount;
+        let search_width = (layout.pane_width() * 0.36).clamp(SEARCH_MIN_WIDTH, SEARCH_MAX_WIDTH);
+        let title_right = search_right + search_width + 16.;
         let popup_height =
             WorkspaceLayout::for_size(window.width, window.height, false).header_height;
         let title_top = (popup_height - SEARCH_HEIGHT) * 0.5 * popup + PAGE_TOP * amount;
@@ -318,8 +315,8 @@ impl Component for SettingsShell {
             )
             .child(
                 rect()
-                    .position(Position::new_absolute().left(layout.padding))
-                    .width(Size::px(layout.rail_width))
+                    .position(Position::new_absolute().right(search_right))
+                    .width(Size::px(search_width))
                     .child(search_box(search)),
             )
             .maybe_child((header_alpha > 0.).then(|| {
@@ -360,7 +357,7 @@ impl Component for SettingsShell {
                                 left: pane_left,
                                 pane: pane
                                     .height(Size::fill())
-                                    .padding(Gaps::new(CONTENT_TOP * popup, right, 8. * amount, 0.))
+                                    .padding(Gaps::new(0., right, 8. * amount, 0.))
                                     .into_element(),
                             }),
                     ),
@@ -387,6 +384,8 @@ impl Component for SettingsTabPane {
 
 /// The same height and text size as the inputs on the settings rows
 const SEARCH_HEIGHT: f32 = 34.;
+const SEARCH_MIN_WIDTH: f32 = 150.;
+const SEARCH_MAX_WIDTH: f32 = 256.;
 
 fn search_box(search: State<String>) -> impl IntoElement {
     TextInput::new(search)
@@ -698,19 +697,14 @@ fn sidebar(
                         .child(workspace_rail::navigation(layout, &rail_scroll).child(nav)),
                 ),
         )
-        .child(
-            workspace_rail::footer(layout)
-                .child(workspace_rail::divider())
-                .child(SidebarInfo {
-                    height: layout.row_height,
-                }),
-        )
+        .child(workspace_rail::footer(layout).child(SidebarInfo))
 }
 
+/// Four lines of 11 px text
+const INFO_HEIGHT: f32 = 78.;
+
 #[derive(PartialEq)]
-struct SidebarInfo {
-    height: f32,
-}
+struct SidebarInfo;
 
 struct HardwareInfo {
     kernel_version: String,
@@ -784,22 +778,30 @@ impl Component for SidebarInfo {
             }
         };
 
+        // Support asks for these lines, so all of them stay readable without copying
         Button::new()
             .small()
             .ghost()
-            .height(Size::px(self.height))
+            .height(Size::px(INFO_HEIGHT))
             .width(Size::fill())
-            .foreground(crate::view::app::settings::readable_secondary())
+            .foreground(colors::fg_secondary())
             .alt(copy_label)
             .tooltip(copy_label)
             .tooltip_placement(TooltipPlacement::Top)
             .child(
-                label()
-                    .text(oneclient_common::constants::LAUNCHER_LABEL)
+                rect()
+                    .vertical()
                     .width(Size::flex(1.))
-                    .font_size(text_size(11.))
-                    .max_lines(1)
-                    .text_overflow(TextOverflow::Ellipsis),
+                    .spacing(2.)
+                    .children(items.into_iter().map(|item| {
+                        label()
+                            .text(item)
+                            .width(Size::fill())
+                            .font_size(text_size(11.))
+                            .max_lines(1)
+                            .text_overflow(TextOverflow::Ellipsis)
+                            .into_element()
+                    })),
             )
             .child(Icon::new(IconType::Copy01).size(13.))
             .on_press(copy_to_clipboard)

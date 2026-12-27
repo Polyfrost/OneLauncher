@@ -150,7 +150,11 @@ fn hero_tile(caption: &str, value: String, note: String) -> Element {
         .width(Size::fill())
         .height(Size::fill())
         .main_align(Alignment::SpaceBetween)
-        .background(colors::brand().with_a(18))
+        .background(colors::interpolate(
+            colors::page_elevated(),
+            colors::brand(),
+            0.07,
+        ))
         .border(border_all_color(1., colors::brand().with_a(90)))
         .child(
             label()

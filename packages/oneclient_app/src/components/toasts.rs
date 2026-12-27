@@ -71,7 +71,7 @@ impl Component for Toasts {
         let hovering = use_state(|| 0usize);
         let social_open = use_social_open();
         let chat_allowed = use_chat_allowed();
-        let top = crate::layout::use_toast_top();
+        let bottom = crate::layout::use_toast_bottom();
         let account_open = crate::hooks::use_control_center_open();
 
         let entries: Vec<InboxEntry> = snapshot
@@ -80,6 +80,8 @@ impl Component for Toasts {
             .filter_map(|id| snapshot.inbox.iter().find(|e| e.id == *id).cloned())
             // Progress stays up until it finishes and would sit on Switch account
             .filter(|entry| !account_open || Variant::of(entry) != Variant::Progress)
+            // The open notification list already shows it, and the toast would cover that row
+            .filter(|entry| !snapshot.center_open || entry.toast_only)
             .collect();
 
         if entries.is_empty() {
@@ -91,7 +93,7 @@ impl Component for Toasts {
         } else {
             RIGHT_PX
         };
-        let mut stack = toast_stack(top, right);
+        let mut stack = toast_stack(bottom, right);
 
         for entry in entries {
             let id = entry.id;
@@ -109,11 +111,11 @@ impl Component for Toasts {
     }
 }
 
-fn toast_stack(top: f32, right: f32) -> Rect {
+fn toast_stack(bottom: f32, right: f32) -> Rect {
     rect()
         .vertical()
         .spacing(12.)
-        .position(Position::new_global().top(top).right(right))
+        .position(Position::new_global().bottom(bottom).right(right))
         // Toasts must stay readable and clickable over dialog scrims.
         .layer(Layer::OverlayLevel(OVERLAY_MAX_LEVEL))
 }

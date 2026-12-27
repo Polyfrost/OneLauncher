@@ -14,7 +14,6 @@ use crate::hooks::{
 };
 use crate::i18n::t;
 use crate::layout::cluster_content;
-use crate::theme::{colors, text_size};
 use crate::view::app::cluster::logs::{
     Confirm, LevelFilter, ThreadDumpButton, confirm_overlay, viewer_controls,
 };
@@ -318,15 +317,10 @@ mod tests {
 }
 
 fn not_running() -> Element {
-    rect()
-        .width(Size::fill())
-        .height(Size::fill())
-        .center()
-        .child(
-            label()
-                .text(t("oneclient.cluster.process_logs.not_running"))
-                .font_size(text_size(14.))
-                .color(colors::fg_secondary()),
-        )
-        .into_element()
+    super::folder_list::content_empty(
+        crate::components::IconType::Terminal,
+        t("oneclient.cluster.process_logs.not_running"),
+        None,
+        Vec::new(),
+    )
 }

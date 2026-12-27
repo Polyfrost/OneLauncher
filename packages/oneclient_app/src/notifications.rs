@@ -284,8 +284,15 @@ pub struct NotificationSpec {
 }
 
 impl InboxEntry {
+    /// A running Undo stays, so its failure and the retry still have somewhere to show
     pub fn dismissable(&self) -> bool {
-        !self.is_loading
+        !self.is_loading && !self.undo_running()
+    }
+
+    pub fn undo_running(&self) -> bool {
+        self.actions.iter().any(|action| {
+            matches!(&action.kind, NotificationActionKind::UndoInstall(undo, _) if undo.is_claimed())
+        })
     }
 
     pub fn click_dismissable(&self) -> bool {
@@ -1035,20 +1042,26 @@ impl NotificationState {
     }
 
     /// Keeps only the newest Undo offers of an instance, and any that is running, so its
-    /// result can still be shown
+    /// result can still be shown. A retry toast doesn't count and goes with its offer.
     pub fn trim_cluster_undos(&mut self, inbox: &mut Vec<InboxEntry>, cluster_id: i64) {
-        let mut ids: Vec<u64> = inbox
+        let mut offers: Vec<_> = inbox
             .iter()
-            .filter(|entry| {
-                entry.actions.iter().any(
-                    |action| matches!(&action.kind, NotificationActionKind::UndoInstall(undo, _) if undo.cluster_id == cluster_id && !undo.is_claimed()),
-                )
+            .filter(|entry| !entry.toast_only)
+            .filter_map(|entry| {
+                entry.actions.iter().find_map(|action| match &action.kind {
+                    NotificationActionKind::UndoInstall(undo, _)
+                        if undo.cluster_id == cluster_id && !undo.is_claimed() =>
+                    {
+                        Some((entry.created_at, entry.id, undo.clone()))
+                    }
+                    _ => None,
+                })
             })
-            .map(|entry| entry.id)
             .collect();
-        ids.sort_unstable_by(|a, b| b.cmp(a));
-        for id in ids.into_iter().skip(MAX_UNDOS_PER_CLUSTER) {
-            self.forget_entry(inbox, id);
+        // An entry's id dates from the start of its download, so a slow one ranks by its end
+        offers.sort_unstable_by_key(|(finished, id, _)| std::cmp::Reverse((*finished, *id)));
+        for (_, _, undo) in offers.into_iter().skip(MAX_UNDOS_PER_CLUSTER) {
+            self.consume_undo(inbox, &undo);
         }
     }
 

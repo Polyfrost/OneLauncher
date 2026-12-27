@@ -14,7 +14,8 @@ use oneclient_content::packages::{CachedPackageMeta, ProviderId};
 use oneclient_core::clusters::Cluster;
 
 use crate::components::{
-    Button, Dropdown, DynamicArt, Icon, IconType, OverlayPopup, ScrollArea, checkbox_labeled,
+    Button, Dropdown, DynamicArt, Icon, IconType, OverlayPopup, Pressable, ScrollArea,
+    checkbox_labeled,
 };
 use crate::hooks::{
     loaded_image, package_meta_batch, use_cached_image, use_dispatch, use_game_snapshot,
@@ -631,70 +632,76 @@ fn tab_row(
         .child(rect().width(Size::flex(1.)).child(pills))
         .maybe_child(has_packages.then(|| {
             let mut excluded = excluded;
-            rect()
-                .padding(Gaps::new_symmetric(6., 4.))
-                .cursor(CursorIcon::Pointer)
-                .a11y_focusable(true)
-                .a11y_role(AccessibilityRole::Button)
-                .on_press(move |_| {
-                    let mut set = excluded.write();
-                    if any_selected {
-                        set.extend(all_keys.iter().cloned());
-                    } else {
-                        for key in &all_keys {
-                            set.remove(key);
-                        }
-                    }
-                })
-                .child(
-                    label()
-                        .text(if any_selected {
-                            t("oneclient.components.release_migration.clear_all")
+            Pressable::new(
+                rect()
+                    .padding(Gaps::new_symmetric(6., 4.))
+                    .cursor(CursorIcon::Pointer)
+                    .on_press(move |_| {
+                        let mut set = excluded.write();
+                        if any_selected {
+                            set.extend(all_keys.iter().cloned());
                         } else {
-                            t("oneclient.components.release_migration.select_all")
-                        })
-                        .font_size(text_size(13.))
-                        .font_weight(FontWeight::SEMI_BOLD)
-                        .color(colors::fg_primary()),
-                )
+                            for key in &all_keys {
+                                set.remove(key);
+                            }
+                        }
+                    })
+                    .child(
+                        label()
+                            .text(if any_selected {
+                                t("oneclient.components.release_migration.clear_all")
+                            } else {
+                                t("oneclient.components.release_migration.select_all")
+                            })
+                            .font_size(text_size(13.))
+                            .font_weight(FontWeight::SEMI_BOLD)
+                            .color(colors::fg_primary()),
+                    ),
+            )
         }))
 }
 
 fn tab_pill(text: String, active: bool, mut on_press: impl FnMut() + 'static) -> impl IntoElement {
-    rect()
-        .height(Size::px(34.))
-        .padding(Gaps::new_symmetric(0., 13.))
-        .center()
-        .corner_radius(rounded(8.))
-        .background(if active {
-            colors::brand()
-        } else {
-            Color::TRANSPARENT
-        })
-        .border(border_all_color(
-            1.,
-            if active {
+    Pressable::new(
+        rect()
+            .height(Size::px(34.))
+            .padding(Gaps::new_symmetric(0., 13.))
+            .center()
+            .corner_radius(rounded(8.))
+            .background(if active {
                 colors::brand()
             } else {
-                colors::component_border()
-            },
-        ))
-        .cursor(CursorIcon::Pointer)
-        .a11y_focusable(true)
-        .a11y_role(AccessibilityRole::Tab)
-        .a11y_builder(move |node| node.set_selected(active))
-        .on_press(move |_| on_press())
-        .child(
-            label()
-                .text(text)
-                .font_size(text_size(14.))
-                .font_weight(FontWeight::MEDIUM)
-                .color(if active {
-                    colors::on_brand()
+                Color::TRANSPARENT
+            })
+            .border(border_all_color(
+                1.,
+                if active {
+                    colors::brand()
                 } else {
-                    colors::fg_primary()
-                }),
-        )
+                    colors::component_border()
+                },
+            ))
+            .cursor(CursorIcon::Pointer)
+            .a11y_builder(move |node| node.set_selected(active))
+            .on_press(move |_| on_press())
+            .child(
+                label()
+                    .text(text)
+                    .font_size(text_size(14.))
+                    .font_weight(FontWeight::MEDIUM)
+                    .color(if active {
+                        colors::on_brand()
+                    } else {
+                        colors::fg_primary()
+                    }),
+            ),
+    )
+    .role(AccessibilityRole::Tab)
+    .outline(if active {
+        colors::on_brand()
+    } else {
+        colors::brand()
+    })
 }
 
 fn package_list(
@@ -994,45 +1001,49 @@ fn section_header(
     mut state: State<bool>,
     after_content: bool,
 ) -> impl IntoElement {
-    rect()
-        .horizontal()
-        .width(Size::fill())
-        .height(Size::px(44.))
-        .content(Content::Flex)
-        .cross_align(Alignment::Center)
-        .spacing(10.)
-        .margin(Gaps::new(if after_content { 10. } else { 0. }, 0., 6., 0.))
-        .padding(Gaps::new_symmetric(0., 12.))
-        .corner_radius(rounded(8.))
-        .background(colors::ghost_overlay())
-        .border(border_all_color(1., colors::component_border()).alignment(BorderAlignment::Inner))
-        .cursor(CursorIcon::Pointer)
-        .on_press(move |_| state.toggle())
-        .child(Icon::new(icon).size(16.).color(colors::fg_secondary()))
-        .child(
-            label()
-                .text(title)
-                .font_size(text_size(13.))
-                .font_weight(FontWeight::SEMI_BOLD)
-                .color(colors::fg_primary()),
-        )
-        .child(
-            label()
-                .text(subtitle.unwrap_or_default())
-                .font_size(text_size(12.))
-                .width(Size::flex(1.))
-                .max_lines(1)
+    Pressable::new(
+        rect()
+            .horizontal()
+            .width(Size::fill())
+            .height(Size::px(44.))
+            .content(Content::Flex)
+            .cross_align(Alignment::Center)
+            .spacing(10.)
+            .margin(Gaps::new(if after_content { 10. } else { 0. }, 0., 6., 0.))
+            .padding(Gaps::new_symmetric(0., 12.))
+            .corner_radius(rounded(8.))
+            .background(colors::ghost_overlay())
+            .border(
+                border_all_color(1., colors::component_border()).alignment(BorderAlignment::Inner),
+            )
+            .cursor(CursorIcon::Pointer)
+            .on_press(move |_| state.toggle())
+            .child(Icon::new(icon).size(16.).color(colors::fg_secondary()))
+            .child(
+                label()
+                    .text(title)
+                    .font_size(text_size(13.))
+                    .font_weight(FontWeight::SEMI_BOLD)
+                    .color(colors::fg_primary()),
+            )
+            .child(
+                label()
+                    .text(subtitle.unwrap_or_default())
+                    .font_size(text_size(12.))
+                    .width(Size::flex(1.))
+                    .max_lines(1)
+                    .color(colors::fg_secondary()),
+            )
+            .child(
+                Icon::new(if open {
+                    IconType::ChevronDown
+                } else {
+                    IconType::ChevronRight
+                })
+                .size(16.)
                 .color(colors::fg_secondary()),
-        )
-        .child(
-            Icon::new(if open {
-                IconType::ChevronDown
-            } else {
-                IconType::ChevronRight
-            })
-            .size(16.)
-            .color(colors::fg_secondary()),
-        )
+            ),
+    )
 }
 
 #[derive(PartialEq)]
@@ -1363,73 +1374,74 @@ impl Component for MigrationRow {
 
         let provider = provider_label(self.package.provider);
 
-        rect()
-            .horizontal()
-            .width(Size::fill())
-            .height(Size::px(56.))
-            .content(Content::Flex)
-            .cross_align(Alignment::Center)
-            .spacing(14.)
-            .padding(Gaps::new_symmetric(0., 12.))
-            .corner_radius(rounded(10.))
-            .background(if *hovered.read() {
-                colors::ghost_overlay()
-            } else {
-                Color::TRANSPARENT
-            })
-            .cursor(CursorIcon::Pointer)
-            .on_pointer_enter(move |_| hovered.set(true))
-            .on_pointer_leave(move |_| hovered.set(false))
-            .a11y_focusable(true)
-            .a11y_role(AccessibilityRole::CheckBox)
-            .a11y_alt(self.name.clone())
-            .a11y_builder(move |node| node.set_toggled(Toggled::from(selected)))
-            .on_press(move |_| {
-                let mut set = excluded.write();
-                if selected {
-                    set.insert(selection.clone());
+        Pressable::new(
+            rect()
+                .horizontal()
+                .width(Size::fill())
+                .height(Size::px(56.))
+                .content(Content::Flex)
+                .cross_align(Alignment::Center)
+                .spacing(14.)
+                .padding(Gaps::new_symmetric(0., 12.))
+                .corner_radius(rounded(10.))
+                .background(if *hovered.read() {
+                    colors::ghost_overlay()
                 } else {
-                    set.remove(&selection);
-                }
-            })
-            .child(icon)
-            .child(
-                rect()
-                    .vertical()
-                    .width(Size::flex(1.))
-                    .spacing(2.)
-                    .child(
-                        label()
-                            .text(self.name.clone())
-                            .font_size(text_size(14.))
-                            .font_weight(FontWeight::MEDIUM)
-                            .max_lines(1)
-                            .width(Size::fill())
-                            .color(colors::fg_primary()),
-                    )
-                    .child(
-                        label()
-                            .text(if self.package.enabled {
-                                format!("{provider} · {}", self.package.version_name)
-                            } else {
-                                tf(
-                                    "oneclient.components.release_migration.disabled",
-                                    &[&provider, &self.package.version_name],
-                                )
-                            })
-                            .font_size(text_size(12.))
-                            .max_lines(1)
-                            .width(Size::fill())
-                            .color(colors::fg_secondary()),
-                    ),
-            )
-            .maybe_child((self.package.size > 0).then(|| {
-                label()
-                    .text(format_size(self.package.size))
-                    .font_size(text_size(12.))
-                    .color(colors::fg_secondary())
-            }))
-            .child(check_box(selected))
+                    Color::TRANSPARENT
+                })
+                .cursor(CursorIcon::Pointer)
+                .on_pointer_enter(move |_| hovered.set(true))
+                .on_pointer_leave(move |_| hovered.set(false))
+                .a11y_alt(self.name.clone())
+                .a11y_builder(move |node| node.set_toggled(Toggled::from(selected)))
+                .on_press(move |_| {
+                    let mut set = excluded.write();
+                    if selected {
+                        set.insert(selection.clone());
+                    } else {
+                        set.remove(&selection);
+                    }
+                })
+                .child(icon)
+                .child(
+                    rect()
+                        .vertical()
+                        .width(Size::flex(1.))
+                        .spacing(2.)
+                        .child(
+                            label()
+                                .text(self.name.clone())
+                                .font_size(text_size(14.))
+                                .font_weight(FontWeight::MEDIUM)
+                                .max_lines(1)
+                                .width(Size::fill())
+                                .color(colors::fg_primary()),
+                        )
+                        .child(
+                            label()
+                                .text(if self.package.enabled {
+                                    format!("{provider} · {}", self.package.version_name)
+                                } else {
+                                    tf(
+                                        "oneclient.components.release_migration.disabled",
+                                        &[&provider, &self.package.version_name],
+                                    )
+                                })
+                                .font_size(text_size(12.))
+                                .max_lines(1)
+                                .width(Size::fill())
+                                .color(colors::fg_secondary()),
+                        ),
+                )
+                .maybe_child((self.package.size > 0).then(|| {
+                    label()
+                        .text(format_size(self.package.size))
+                        .font_size(text_size(12.))
+                        .color(colors::fg_secondary())
+                }))
+                .child(check_box(selected)),
+        )
+        .role(AccessibilityRole::CheckBox)
     }
 }
 

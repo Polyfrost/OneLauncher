@@ -984,11 +984,12 @@ impl Component for Wardrobe {
 
 /// Says which account the wardrobe needs, with a way to the page that adds or switches one
 fn account_needed(text: &'static str) -> Element {
+    let gutter = crate::layout::use_page_gutter();
     rect()
         .width(Size::fill())
         .height(Size::fill())
         .center()
-        .padding(Gaps::new(8., 40., 32., 40.))
+        .padding(Gaps::new(4., gutter, 32., gutter))
         .child(crate::view::app::settings::status_card(
             IconType::Users01,
             colors::brand(),
@@ -1323,12 +1324,13 @@ impl Component for WardrobeBody {
             )
         });
 
+        let gutter = crate::layout::use_page_gutter();
         rect()
             .width(Size::fill())
             .height(Size::fill())
             .horizontal()
             .main_align(Alignment::Center)
-            .padding(Gaps::new(8., 40., 32., 40.))
+            .padding(Gaps::new(4., gutter, 32., gutter))
             .opacity(reveal.get().value())
             .child(
                 rect()

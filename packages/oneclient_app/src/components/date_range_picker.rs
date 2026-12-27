@@ -1,7 +1,7 @@
 use chrono::{Datelike, Days, Months, NaiveDate};
 use freya::prelude::*;
 
-use crate::components::{Icon, IconType, OverlayPopup};
+use crate::components::{Icon, IconType, OverlayPopup, Pressable};
 use crate::i18n::{t, tf};
 use crate::theme::{colors, rounded, text_size};
 use crate::ui::{border_all_color, clamp_to_window};
@@ -78,7 +78,7 @@ impl Component for DateRangePicker {
         };
 
         rect()
-            .child(
+            .child(Pressable::new(
                 rect()
                     .horizontal()
                     .width(Size::px(TRIGGER_WIDTH))
@@ -128,7 +128,7 @@ impl Component for DateRangePicker {
                             .text_overflow(TextOverflow::Ellipsis)
                             .color(colors::fg_primary()),
                     ),
-            )
+            ))
             .maybe_child(is_open.then(|| {
                 let area = *trigger.read();
                 let height = *panel_height.read();
@@ -221,22 +221,30 @@ fn arrow(
     mut step: impl FnMut(i32) + 'static,
     delta: i32,
 ) -> Element {
-    rect()
-        .width(Size::px(24.))
-        .height(Size::px(24.))
-        .center()
-        .corner_radius(rounded(6.))
-        .background(colors::component_bg())
-        .maybe(enabled, |el| {
-            el.cursor(CursorIcon::Pointer)
-                .on_press(move |_| step(delta))
-        })
-        .child(Icon::new(icon).size(12.).color(if enabled {
-            colors::fg_secondary()
-        } else {
-            colors::fg_secondary().with_a(70)
-        }))
-        .into_element()
+    Pressable::new(
+        rect()
+            .a11y_alt(if delta < 0 {
+                t("oneclient.common.previous")
+            } else {
+                t("oneclient.common.next")
+            })
+            .width(Size::px(24.))
+            .height(Size::px(24.))
+            .center()
+            .corner_radius(rounded(6.))
+            .background(colors::component_bg())
+            .maybe(enabled, |el| {
+                el.cursor(CursorIcon::Pointer)
+                    .on_press(move |_| step(delta))
+            })
+            .child(Icon::new(icon).size(12.).color(if enabled {
+                colors::fg_secondary()
+            } else {
+                colors::fg_secondary().with_a(70)
+            })),
+    )
+    .enabled(enabled)
+    .into_element()
 }
 
 fn weekday_header() -> Element {
@@ -342,27 +350,36 @@ impl<F: FnMut(NaiveDate) + Clone + 'static> Component for DayCell<F> {
             colors::fg_primary()
         };
 
-        rect()
-            .width(Size::px(CELL))
-            .height(Size::px(CELL - 2.))
-            .center()
-            .corner_radius(rounded(6.))
-            .background(background)
-            .maybe(enabled, |el| {
-                el.cursor(CursorIcon::Pointer)
-                    .on_pointer_enter(move |_| hovering.set(true))
-                    .on_pointer_leave(move |_| hovering.set(false))
-                    .on_press(move |e: Event<PressEventData>| {
-                        e.stop_propagation();
-                        pick(day);
-                    })
-            })
-            .child(
-                label()
-                    .text(day.day().to_string())
-                    .font_size(text_size(11.))
-                    .color(color),
-            )
+        Pressable::new(
+            rect()
+                .width(Size::px(CELL))
+                .height(Size::px(CELL - 2.))
+                .center()
+                .corner_radius(rounded(6.))
+                .background(background)
+                .maybe(enabled, |el| {
+                    el.cursor(CursorIcon::Pointer)
+                        .on_pointer_enter(move |_| hovering.set(true))
+                        .on_pointer_leave(move |_| hovering.set(false))
+                        .on_press(move |e: Event<PressEventData>| {
+                            e.stop_propagation();
+                            pick(day);
+                        })
+                })
+                .child(
+                    label()
+                        .text(day.day().to_string())
+                        .font_size(text_size(11.))
+                        .color(color),
+                ),
+        )
+        .enabled(enabled)
+        .outline(if self.edge {
+            colors::on_brand()
+        } else {
+            colors::brand()
+        })
+        .into_element()
     }
 }
 
@@ -394,23 +411,25 @@ fn footer(
                 .color(colors::fg_secondary()),
         )
         .maybe_child(has_range.then(|| {
-            rect()
-                .padding(Gaps::new_symmetric(4., 8.))
-                .corner_radius(rounded(6.))
-                .background(colors::component_bg())
-                .cursor(CursorIcon::Pointer)
-                .a11y_role(AccessibilityRole::Button)
-                .on_press(move |e: Event<PressEventData>| {
-                    e.stop_propagation();
-                    clear();
-                })
-                .child(
-                    label()
-                        .text(t("oneclient.common.reset"))
-                        .font_size(text_size(11.))
-                        .color(colors::fg_secondary()),
-                )
-                .into_element()
+            Pressable::new(
+                rect()
+                    .padding(Gaps::new_symmetric(4., 8.))
+                    .corner_radius(rounded(6.))
+                    .background(colors::component_bg())
+                    .cursor(CursorIcon::Pointer)
+                    .a11y_role(AccessibilityRole::Button)
+                    .on_press(move |e: Event<PressEventData>| {
+                        e.stop_propagation();
+                        clear();
+                    })
+                    .child(
+                        label()
+                            .text(t("oneclient.common.reset"))
+                            .font_size(text_size(11.))
+                            .color(colors::fg_secondary()),
+                    ),
+            )
+            .into_element()
         }))
         .into_element()
 }

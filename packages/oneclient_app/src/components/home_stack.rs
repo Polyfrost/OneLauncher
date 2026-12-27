@@ -1,7 +1,7 @@
 use freya::prelude::*;
 
 /// Home renders the home page and the versions page as one vertical stack. This state
-/// lives on `AppShell` so the navbar and the outlet backdrop can follow it too, and so
+/// lives on `RootLayout` so the navbar, the outlet backdrop and toasts can follow it too, and so
 /// coming back to Home (e.g. from a cluster page) returns to whichever page you left.
 #[derive(Clone, Copy)]
 pub struct HomeStack {

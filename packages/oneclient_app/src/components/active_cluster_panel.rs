@@ -194,7 +194,9 @@ fn home_launch_control(text: &'static str, enabled: bool, tooltip: Option<String
     } else {
         0.
     };
-    let tooltip = tooltip.filter(|_| !enabled).unwrap_or_else(|| text.to_string());
+    let tooltip = tooltip
+        .filter(|_| !enabled)
+        .unwrap_or_else(|| text.to_string());
     Button::new()
         .primary()
         .medium()

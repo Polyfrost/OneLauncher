@@ -5,7 +5,7 @@ use freya::prelude::*;
 
 use super::{retry_button, settings_page, status_card};
 use crate::Route;
-use crate::components::{Icon, IconType, Markdown, MarkdownStyle};
+use crate::components::{Icon, IconType, Markdown, MarkdownStyle, Pressable};
 use crate::hooks::{
     changelog_entries, changelog_error, changelog_is_loading, latest_changelog_version,
     use_changelog, use_dispatch, use_settings_snapshot,
@@ -141,7 +141,7 @@ impl Component for ReleaseCard {
             .padding(Gaps::new_symmetric(12., 16.))
             .corner_radius(rounded(12.))
             .background(colors::card())
-            .child(
+            .child(Pressable::new(
                 rect()
                     .horizontal()
                     .width(Size::fill())
@@ -164,7 +164,7 @@ impl Component for ReleaseCard {
                             .size(18.)
                             .rotate(chevron_deg),
                     ),
-            )
+            ))
             .maybe_child(is_open.then(|| {
                 if self.body.trim().is_empty() {
                     label()

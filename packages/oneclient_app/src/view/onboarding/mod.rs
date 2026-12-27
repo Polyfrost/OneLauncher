@@ -351,7 +351,7 @@ pub(crate) fn choice_row_sized(
         colors::component_border()
     };
 
-    rect()
+    let row = rect()
         .horizontal()
         .width(Size::fill())
         .height(height)
@@ -361,7 +361,6 @@ pub(crate) fn choice_row_sized(
         .padding(Gaps::new_symmetric(8., 12.))
         .corner_radius(rounded(8.))
         .border(border_all_color(1., border_color))
-        .a11y_role(AccessibilityRole::Button)
         .cursor(CursorIcon::Pointer)
         .on_press(move |_| on_press(()))
         .child(
@@ -384,7 +383,9 @@ pub(crate) fn choice_row_sized(
                         .into_element()
                 })),
         )
-        .maybe_child(active.then(|| Icon::new(IconType::Check).size(15.).color(fg)))
+        .maybe_child(active.then(|| Icon::new(IconType::Check).size(15.).color(fg)));
+    crate::components::Pressable::new(row)
+        .outline(colors::fg_strong())
         .into_element()
 }
 

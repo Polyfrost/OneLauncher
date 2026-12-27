@@ -10,9 +10,10 @@ use oneclient_core::settings::{INSTANCE_CONTENT_VIEW_KEY, ViewLayout};
 
 use crate::components::{
     Button, CARD_H, CONTENT_GRID_MIN_W, CardLayout, CardTone, GRID_GAP, Icon, IconType,
-    LazySection, LocalImage, OverlayPopup, ROW_GAP, ROW_ICON, ROW_RADIUS, ScrollArea, Segment,
-    SegmentedControl, Spinner, TextInput, card_description, card_surface, content_card_height,
-    icon_box, joined_line, kebab_button, meta_size, on_secondary, row_line, row_surface, row_title,
+    LazySection, LocalImage, OVERLAY_BASE_LEVEL, OverlayPopup, Pressable, ROW_GAP, ROW_ICON,
+    ROW_RADIUS, ScrollArea, Segment, SegmentedControl, Spinner, TextInput, card_description,
+    card_surface, content_card_height, icon_box, joined_line, kebab_button, meta_size,
+    on_secondary, row_line, row_surface, row_title,
 };
 use crate::hooks::{
     PersistedView, loaded_image, settled_or_loading, use_cached_image, use_clusters,
@@ -83,6 +84,10 @@ impl Component for ContentToolbar {
         let (available, _) = ClusterShell::workspace_pane_size();
         // Start at the same width on every tab so there is no layout change after mounting.
         let search_width = (available * 0.30).clamp(SEARCH_MIN_W, SEARCH_MAX_W);
+        let mut row_width = use_state(|| available);
+        let mut buttons_width = use_state(|| 0f32);
+        let buttons = *buttons_width.read();
+        let between = (*row_width.read() - search_width - buttons - 2. * CONTROL_GAP - 1.).max(0.);
         let search = TextInput::new(self.search.unwrap_or(empty_search))
             .search()
             .clearable()
@@ -111,8 +116,24 @@ impl Component for ContentToolbar {
             })
             .spacing(CONTROL_GAP)
             .min_height(Size::px(CONTROL_H))
-            .child(group().child(search).children(self.filters.clone()))
-            .maybe_child((!self.actions.is_empty()).then(|| group().children(self.actions.clone())))
+            .on_sized(move |event: Event<SizedEventData>| {
+                row_width.set_if_modified(event.area.width());
+            })
+            .child(group().child(search))
+            // Pushes the buttons to the right edge, or takes no room once they wrap below
+            .child(rect().width(Size::px(between)).height(Size::px(1.)))
+            .maybe_child(
+                (!self.filters.is_empty() || !self.actions.is_empty()).then(|| {
+                    group()
+                        .on_sized(move |event: Event<SizedEventData>| {
+                            buttons_width.set_if_modified(event.area.width());
+                        })
+                        // Placed on the next frame, once their width is known
+                        .opacity(if buttons > 0. { 1. } else { 0. })
+                        .children(self.filters.clone())
+                        .children(self.actions.clone())
+                }),
+            )
     }
 }
 
@@ -259,7 +280,7 @@ pub(super) fn toolbar_secondary(icon: IconType, text: &str) -> Button {
 }
 
 /// The surface the empty, loading and no-results states share: it takes the list's place and puts
-/// its message about 30% of the way down
+/// its message in the middle
 pub(crate) fn state_panel(body: Rect) -> Element {
     rect()
         .vertical()
@@ -269,15 +290,13 @@ pub(crate) fn state_panel(body: Rect) -> Element {
         .corner_radius(rounded(ROW_RADIUS))
         .background(colors::card())
         .border(border_all_color(1., colors::component_border()).alignment(BorderAlignment::Inner))
-        .content(Content::Flex)
-        .child(rect().width(Size::fill()).height(Size::flex(3.)))
+        .main_align(Alignment::Center)
         .child(
             body.vertical()
                 .width(Size::fill())
                 .cross_align(Alignment::Center)
                 .spacing(8.),
         )
-        .child(rect().width(Size::fill()).height(Size::flex(7.)))
         .into_element()
 }
 
@@ -589,25 +608,30 @@ impl Component for FolderCard {
             .filter(|text| !text.trim().is_empty());
 
         match self.layout {
-            CardLayout::List => row_surface(hovered)
-                .maybe(pressable, |el| el.cursor(CursorIcon::Pointer))
-                .on_press(press)
-                .on_secondary_down(on_secondary(on_context))
-                .child(icon)
-                .child(
-                    rect()
-                        .vertical()
-                        .width(Size::flex(1.0))
-                        .spacing(4.)
-                        .child(row_title(self.title.clone(), colors::fg_primary()))
-                        .child(row_line(
-                            joined_line([self.meta.as_str(), description.as_deref().unwrap_or("")]),
-                            colors::fg_secondary(),
-                        )),
-                )
-                .child(meta_size(self.size))
-                .child(kebab_button(self.on_context.clone()))
-                .into_element(),
+            CardLayout::List => reachable(
+                pressable,
+                row_surface(hovered)
+                    .maybe(pressable, |el| el.cursor(CursorIcon::Pointer))
+                    .on_press(press)
+                    .on_secondary_down(on_secondary(on_context))
+                    .child(icon)
+                    .child(
+                        rect()
+                            .vertical()
+                            .width(Size::flex(1.0))
+                            .spacing(4.)
+                            .child(row_title(self.title.clone(), colors::fg_primary()))
+                            .child(row_line(
+                                joined_line([
+                                    self.meta.as_str(),
+                                    description.as_deref().unwrap_or(""),
+                                ]),
+                                colors::fg_secondary(),
+                            )),
+                    )
+                    .child(meta_size(self.size))
+                    .child(kebab_button(self.on_context.clone())),
+            ),
             CardLayout::Grid => {
                 let size = (self.size > 0).then(|| crate::utils::format_size(self.size));
                 // Cards without a description have space for a separate size line.
@@ -639,23 +663,34 @@ impl Component for FolderCard {
                     )
                     .child(kebab_button(self.on_context.clone()));
 
-                card_surface(hovered, CardTone::Neutral)
-                    .maybe(description.is_none(), |el| el.main_align(Alignment::Center))
-                    .maybe(pressable, |el| el.cursor(CursorIcon::Pointer))
-                    .on_press(press)
-                    .on_secondary_down(on_secondary(on_context))
-                    .child(header)
-                    .maybe_child(description.map(|text| {
-                        rect()
-                            .width(Size::fill())
-                            .height(Size::flex(1.0))
-                            .overflow(Overflow::Clip)
-                            .child(card_description(text, colors::fg_secondary()))
-                            .into_element()
-                    }))
-                    .into_element()
+                reachable(
+                    pressable,
+                    card_surface(hovered, CardTone::Neutral)
+                        .maybe(description.is_none(), |el| el.main_align(Alignment::Center))
+                        .maybe(pressable, |el| el.cursor(CursorIcon::Pointer))
+                        .on_press(press)
+                        .on_secondary_down(on_secondary(on_context))
+                        .child(header)
+                        .maybe_child(description.map(|text| {
+                            rect()
+                                .width(Size::fill())
+                                .height(Size::flex(1.0))
+                                .overflow(Overflow::Clip)
+                                .child(card_description(text, colors::fg_secondary()))
+                                .into_element()
+                        })),
+                )
             }
         }
+    }
+}
+
+/// A card that opens something can be tabbed to. One that only has a menu leaves that to its button
+fn reachable(pressable: bool, card: Rect) -> Element {
+    if pressable {
+        Pressable::new(card).into_element()
+    } else {
+        card.into_element()
     }
 }
 
@@ -717,9 +752,22 @@ pub(crate) fn dialog(
     on_close: impl FnMut() + 'static,
     buttons: [Element; 2],
 ) -> Element {
+    dialog_at(OVERLAY_BASE_LEVEL, title, body, control, on_close, buttons)
+}
+
+/// [`dialog`] raised to `level`, for one opened from something that is an overlay itself
+pub(crate) fn dialog_at(
+    level: u8,
+    title: String,
+    body: String,
+    control: Option<Element>,
+    on_close: impl FnMut() + 'static,
+    buttons: [Element; 2],
+) -> Element {
     let on_close = std::rc::Rc::new(std::cell::RefCell::new(on_close));
     let outside = on_close.clone();
     OverlayPopup::new()
+        .overlay_level(level)
         .on_close(move |_| (on_close.borrow_mut())())
         .child(
             rect()
@@ -734,7 +782,14 @@ pub(crate) fn dialog(
                         .max_width(Size::window_percent(90.))
                         .spacing(14.)
                         .padding(Gaps::new_all(20.))
-                        .border(border_all_color(1., colors::component_border()))
+                        .border(border_all_color(1., colors::component_border_hover()))
+                        .shadow(Shadow::from((
+                            0.,
+                            12.,
+                            36.,
+                            0.,
+                            Color::from_argb(150, 0, 0, 0),
+                        )))
                         .on_all_press(|event: Event<PressEventData>| event.stop_propagation())
                         .child(
                             label()

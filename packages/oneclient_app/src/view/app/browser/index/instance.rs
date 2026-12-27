@@ -22,9 +22,32 @@ const SUMMARY_W: f32 = 190.;
 
 type InstalledMap = HashMap<(ProviderId, String), Installed>;
 
-/// Whether the result count fits beside the page buttons centered in `width`
-fn summary_fits(width: f32, page: usize, pages: usize, window: usize) -> bool {
-    (width - pager_width(page, pages, window)) / 2. >= SUMMARY_W
+/// Room the count alone needs, without the page number the buttons already show
+const COUNT_W: f32 = 84.;
+
+/// What fits beside the page buttons centered in `width`
+fn pager_summary(
+    width: f32,
+    total: usize,
+    page: usize,
+    pages: usize,
+    window: usize,
+) -> Option<String> {
+    let room = (width - pager_width(page, pages, window)) / 2.;
+    if room >= SUMMARY_W {
+        Some(result_summary(total, page, pages))
+    } else if room >= COUNT_W {
+        Some(tf(
+            if total == 1 {
+                "oneclient.browser.index.summary.count.one"
+            } else {
+                "oneclient.browser.index.summary.count"
+            },
+            &[&abbreviate_number(total as u64)],
+        ))
+    } else {
+        None
+    }
 }
 
 pub(super) struct InstanceBrowse {
@@ -78,10 +101,19 @@ impl InstanceBrowse {
         let ownership_ready = self.ownership_ready;
         let packages = self.packages;
 
+        let surface = if crate::hooks::use_fullscreen_workspaces() {
+            colors::page()
+        } else {
+            colors::page_elevated()
+        };
         let list = ScrollArea::new()
             .width(Size::fill())
             .height(Size::fill())
-            .auto_hide_scrollbar()
+            .scrollbar_gutter(true)
+            // Glass dialogs have no solid surface to fade into
+            .maybe(!colors::active_theme().liquid_glass, |el| {
+                el.bottom_fade(surface)
+            })
             .reset_key(self.scroll_key);
         let results = if !packages.is_empty() {
             list.lazy(packages.len(), ROW_H, ROW_GAP, move |i| {
@@ -115,7 +147,7 @@ impl InstanceBrowse {
 
         let pager = self
             .pages
-            .map(|pages| pager(self.page, pages, self.total, self.pending, width));
+            .map(|pages| pager(self.page, pages, self.total, self.pending, width, true));
 
         let toolbar = Toolbar {
             placeholder: tf(
@@ -148,11 +180,7 @@ impl InstanceBrowse {
                 gap: ClusterShell::workspace_rail_gap(),
                 row_height,
                 row_gap,
-                fade_surface: if crate::hooks::use_fullscreen_workspaces() {
-                    colors::page()
-                } else {
-                    colors::page_elevated()
-                },
+                fade_surface: surface,
             })
             .child(
                 rect()
@@ -188,26 +216,16 @@ pub(super) fn pager(
     total: usize,
     pending: bool,
     width: f32,
+    with_summary: bool,
 ) -> Element {
     let window = if width > 0. && width < COMPACT_W {
         3
     } else {
         5
     };
-    let summary = (!pending && summary_fits(width, *page.read(), pages, window)).then(|| {
-        tf(
-            if total == 1 {
-                "oneclient.browser.index.summary.one"
-            } else {
-                "oneclient.browser.index.summary"
-            },
-            &[
-                &abbreviate_number(total as u64),
-                &(*page.read() + 1),
-                &pages,
-            ],
-        )
-    });
+    let summary = (with_summary && !pending)
+        .then(|| pager_summary(width, total, *page.read(), pages, window))
+        .flatten();
     rect()
         .width(Size::fill())
         .height(Size::px(32.))
@@ -230,6 +248,18 @@ pub(super) fn pager(
                 )
         }))
         .into_element()
+}
+
+/// "81K results, page 1 of 3,390"
+pub(super) fn result_summary(total: usize, page: usize, pages: usize) -> String {
+    tf(
+        if total == 1 {
+            "oneclient.browser.index.summary.one"
+        } else {
+            "oneclient.browser.index.summary"
+        },
+        &[&abbreviate_number(total as u64), &(page + 1), &pages],
+    )
 }
 
 pub(super) fn empty_panel() -> Element {
@@ -274,15 +304,10 @@ impl Component for CategoryRail {
             .auto_hide_scrollbar()
             // Glass dialogs have no solid surface to fade into
             .maybe(!colors::active_theme().liquid_glass, |el| {
-                el.bottom_fade(self.fade_surface)
+                el.bottom_fade(self.fade_surface).top_fade()
             })
-            // Provider category counts differ. Reserve the same track even when the list fits.
-            .padding(Gaps::new(
-                0.,
-                super::sidebar::CATEGORY_SCROLLBAR_GUTTER + 4.,
-                4.,
-                0.,
-            ))
+            // The thumb sits in the gap beside the rows, so they stay as wide as the rail's
+            .padding(Gaps::new(0., self.gap, 4., 0.))
             .spacing(self.row_gap)
             .append_children(sidebar::category_rows(
                 self.selected,
@@ -295,7 +320,6 @@ impl Component for CategoryRail {
             .content(Content::Flex)
             .width(Size::px(self.width + self.gap))
             .height(Size::fill())
-            .padding(Gaps::new(0., self.gap, 0., 0.))
             .spacing(CONTROL_GAP)
             .child(sidebar::category_heading())
             .child(scroll)

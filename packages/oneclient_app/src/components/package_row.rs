@@ -1,5 +1,6 @@
 use std::collections::BTreeMap;
 
+use accesskit::Toggled;
 use freya::prelude::*;
 use freya::router::RouterContext;
 use freya::text_edit::Clipboard;
@@ -7,7 +8,7 @@ use oneclient_content::packages::{ContentType, ProviderId};
 use oneclient_core::{BisectRole, SeenStatus};
 
 use crate::components::{
-    ContextMenu, Icon, IconType, TooltipPlacement, toggle_controlled, use_tooltip_anchor,
+    ContextMenu, Icon, IconType, Pressable, TooltipPlacement, toggle_controlled, use_tooltip_anchor,
 };
 use crate::disable::{self, BundlePackage, DisableRequest, DisableRoot};
 use crate::essential::EssentialPackage;
@@ -44,14 +45,92 @@ pub(crate) const CONTENT_GRID_MIN_W: f32 = 280.;
 const GRID_CARD_PADDING: f32 = ROW_PAD;
 const BADGE_STRIP_H: f32 = 20.;
 const BADGE_STRIP_LIFT: f32 = 2.;
-/// Tint and outline of a selected card
+/// The checkbox of a card being picked
 const SELECTION_LAYER: i16 = 16;
 /// The grid card's floating badges straddle its bottom edge, so they paint over
-/// the selection outline and cover it the way they cover the card's own border
+/// the card's own border
 const BADGE_STRIP_LAYER: i16 = SELECTION_LAYER + 1;
 /// Catches clicks while selecting, above the badges and everything nested in them,
 /// so clicking a badge still selects the card instead of toggling it
 const SELECTION_INPUT_LAYER: i16 = BADGE_STRIP_LAYER + 16;
+
+/// Over a card and its badges, under the checkbox
+const VEIL_LAYER: i16 = BADGE_STRIP_LAYER + 14;
+
+/// How much of the page covers a card that isn't picked once another one is
+const VEIL_ALPHA: f32 = 0.62;
+
+/// A card keeps its own look when picked, on or off, and the ones left out step back. One veil in
+/// the page's color looks like a faded card, without a layer for each thing drawn on it.
+/// `overhang` is how far the card's badges reach below it.
+pub(crate) fn unpicked_veil(
+    selected: bool,
+    any_selected: bool,
+    radius: f32,
+    overhang: f32,
+) -> Option<Element> {
+    (any_selected && !selected).then(|| UnpickedVeil { radius, overhang }.into_element())
+}
+
+#[derive(PartialEq)]
+struct UnpickedVeil {
+    radius: f32,
+    overhang: f32,
+}
+
+impl Component for UnpickedVeil {
+    fn render(&self) -> impl IntoElement {
+        let page = if crate::hooks::use_fullscreen_workspaces() {
+            colors::page()
+        } else {
+            colors::page_elevated()
+        };
+        let veil = rect()
+            .width(Size::percent(100.))
+            .interactive(false)
+            .background(page.with_a((255. * VEIL_ALPHA) as u8));
+        veil.clone()
+            .position(Position::new_absolute().top(0.).left(0.))
+            .height(Size::percent(100.))
+            .layer(Layer::Relative(VEIL_LAYER))
+            .corner_radius(rounded(self.radius))
+            .maybe(self.overhang > 0., |el| {
+                el.child(
+                    veil.position(Position::new_absolute().left(0.).bottom(-self.overhang))
+                        .height(Size::px(self.overhang)),
+                )
+            })
+    }
+}
+
+/// The checkbox on a card while picking several
+pub(crate) fn selection_mark(selected: bool) -> Element {
+    let edge = if selected {
+        colors::brand()
+    } else {
+        colors::fg_secondary()
+    };
+    rect()
+        .position(Position::new_absolute().top(5.).left(5.))
+        .width(Size::px(20.))
+        .height(Size::px(20.))
+        .layer(Layer::Relative(VEIL_LAYER + 1))
+        .interactive(false)
+        .center()
+        .corner_radius(rounded(6.))
+        .background(if selected {
+            colors::brand()
+        } else {
+            colors::page()
+        })
+        .border(border_all_color(1.5, edge).alignment(BorderAlignment::Inner))
+        .maybe_child(selected.then(|| {
+            Icon::new(IconType::Check)
+                .size(14.)
+                .color(colors::on_brand())
+        }))
+        .into_element()
+}
 
 #[derive(Clone, Copy, PartialEq)]
 pub enum CardLayout {
@@ -352,7 +431,10 @@ pub struct PackageRow {
     layout: CardLayout,
     on_context: EventHandler<(f32, f32, Vec<String>)>,
     selected: bool,
+    /// Picking several, rather than just holding a modifier over the list
+    picking: bool,
     selecting: bool,
+    any_selected: bool,
     on_select: EventHandler<()>,
     on_copies: Option<EventHandler<()>>,
     key: DiffKey,
@@ -373,7 +455,9 @@ impl PackageRow {
             layout: CardLayout::List,
             on_context: (|_| {}).into(),
             selected: false,
+            picking: false,
             selecting: false,
+            any_selected: false,
             on_select: (|()| {}).into(),
             on_copies: None,
             key: DiffKey::None,
@@ -398,11 +482,15 @@ impl PackageRow {
     pub fn selection(
         mut self,
         selected: bool,
-        selecting: bool,
+        picking: bool,
+        modifier_held: bool,
+        any_selected: bool,
         on_select: impl Into<EventHandler<()>>,
     ) -> Self {
+        self.picking = picking;
+        self.any_selected = any_selected;
         self.selected = selected;
-        self.selecting = selecting;
+        self.selecting = picking || modifier_held;
         self.on_select = on_select.into();
         self
     }
@@ -496,19 +584,9 @@ impl Component for PackageRow {
         };
 
         let on_select = self.on_select.clone();
-        let highlight = (self.selecting && self.selected).then(|| {
-            rect()
-                .position(Position::new_absolute().top(0.).left(0.))
-                .width(Size::percent(100.))
-                .height(Size::percent(100.))
-                .layer(Layer::Relative(SELECTION_LAYER))
-                .corner_radius(rounded(radius))
-                .background(colors::brand().with_a(28))
-                .border(border_all_color(2., colors::brand()).alignment(BorderAlignment::Inner))
-                .into_element()
-        });
+        let mark = self.selecting.then(|| selection_mark(self.selected));
         let overlay = self.selecting.then(|| {
-            rect()
+            let target = rect()
                 .position(Position::new_absolute().top(0.).left(0.))
                 .width(Size::percent(100.))
                 .height(Size::percent(100.))
@@ -516,15 +594,44 @@ impl Component for PackageRow {
                 .corner_radius(rounded(radius))
                 .cursor(CursorIcon::Pointer)
                 .on_press(move |_| on_select.call(()))
-                .on_secondary_down(on_secondary(on_context))
+                .on_secondary_down(on_secondary(on_context));
+            // Shift is held for Shift+Tab too, so only picking takes the keyboard from the card
+            if self.picking {
+                let selected = self.selected;
+                Pressable::new(
+                    target
+                        .a11y_alt(item.name.clone())
+                        .a11y_builder(move |node| node.set_toggled(Toggled::from(selected))),
+                )
                 .into_element()
+            } else {
+                target.into_element()
+            }
         });
 
         rect()
             .width(Size::fill())
             .height(Size::fill())
-            .child(card)
-            .maybe_child(highlight)
+            .child(
+                rect()
+                    .width(Size::fill())
+                    .height(Size::fill())
+                    .maybe(self.picking, |el| {
+                        el.interactive(false).a11y_builder(|node| node.set_hidden())
+                    })
+                    .child(card),
+            )
+            .maybe_child(unpicked_veil(
+                self.selected,
+                self.any_selected,
+                radius,
+                if layout == CardLayout::Grid && has_floating_badges(item) {
+                    BADGE_STRIP_H / 2.
+                } else {
+                    0.
+                },
+            ))
+            .maybe_child(mark)
             .maybe_child(overlay)
     }
 }
@@ -964,14 +1071,8 @@ fn render_grid_card(
         color: colors::fg_primary().with_a(scale_a(alpha, 0.72)),
     });
 
-    let badged = item.is_outdated()
-        || item.copy_status.is_some()
-        || item.bisect_role.is_some()
-        || item.modpack.is_some()
-        || item.recency_badge().is_some()
-        || on_copies.is_some();
     let copies = item.copies.len();
-    let floating = badged.then(|| {
+    let floating = has_floating_badges(item).then(|| {
         rect()
             .horizontal()
             .width(Size::fill())
@@ -994,7 +1095,10 @@ fn render_grid_card(
     });
 
     PackageSurface {
-        style: PackageSurfaceStyle::Grid { tone, on_toggle },
+        style: PackageSurfaceStyle::Grid {
+            tone,
+            on_toggle: (!item.locked).then_some(on_toggle),
+        },
         on_context,
         children: Vec::new(),
     }
@@ -1010,7 +1114,8 @@ enum PackageSurfaceStyle {
     },
     Grid {
         tone: CardTone,
-        on_toggle: EventHandler<()>,
+        /// None while the package can't be switched
+        on_toggle: Option<EventHandler<()>>,
     },
 }
 
@@ -1030,20 +1135,28 @@ impl ChildrenExt for PackageSurface {
 impl Component for PackageSurface {
     fn render(&self) -> impl IntoElement {
         let hovered = use_state(|| false);
-        let surface = match &self.style {
+        let finish = |row: Rect| {
+            row.on_secondary_down(on_secondary(self.on_context.clone()))
+                .children(self.children.iter().cloned())
+        };
+        match &self.style {
             PackageSurfaceStyle::List { skipped } => {
-                row_surface(hovered).maybe(*skipped, |row| row.opacity(0.5))
+                finish(row_surface(hovered).maybe(*skipped, |row| row.opacity(0.5))).into_element()
             }
             PackageSurfaceStyle::Grid { tone, on_toggle } => {
                 let on_toggle = on_toggle.clone();
-                card_surface(hovered, *tone)
-                    .cursor(CursorIcon::Pointer)
-                    .on_press(move |_| on_toggle.call(()))
+                let enabled = on_toggle.is_some();
+                Pressable::new(finish(card_surface(hovered, *tone).map(
+                    on_toggle,
+                    |card, on_toggle| {
+                        card.cursor(CursorIcon::Pointer)
+                            .on_press(move |_| on_toggle.call(()))
+                    },
+                )))
+                .enabled(enabled)
+                .into_element()
             }
-        };
-        surface
-            .on_secondary_down(on_secondary(self.on_context.clone()))
-            .children(self.children.iter().cloned())
+        }
     }
 }
 
@@ -1075,6 +1188,16 @@ impl Component for GridDescription {
 
 fn scale_a(alpha: u8, factor: f32) -> u8 {
     (alpha as f32 * factor) as u8
+}
+
+/// The badges that straddle a grid card's bottom edge
+fn has_floating_badges(item: &PackageEntry) -> bool {
+    item.is_outdated()
+        || item.copy_status.is_some()
+        || item.bisect_role.is_some()
+        || item.modpack.is_some()
+        || item.recency_badge().is_some()
+        || !item.copies.is_empty()
 }
 
 fn grid_meta(
@@ -1183,20 +1306,22 @@ impl Component for SourceLink {
 
         let on_press = self.on_press.clone();
 
-        rect()
-            .cursor(CursorIcon::Pointer)
-            .on_pointer_enter(move |_| hovered.set(true))
-            .on_pointer_leave(move |_| {
-                hovered.set(false);
-                pressed.set(false);
-            })
-            .on_pointer_down(move |_| pressed.set(true))
-            .on_press(move |e: Event<PressEventData>| {
-                e.stop_propagation();
-                pressed.set(false);
-                on_press.call(());
-            })
-            .child(meta_text(self.text.clone(), color))
+        Pressable::new(
+            rect()
+                .cursor(CursorIcon::Pointer)
+                .on_pointer_enter(move |_| hovered.set(true))
+                .on_pointer_leave(move |_| {
+                    hovered.set(false);
+                    pressed.set(false);
+                })
+                .on_pointer_down(move |_| pressed.set(true))
+                .on_press(move |e: Event<PressEventData>| {
+                    e.stop_propagation();
+                    pressed.set(false);
+                    on_press.call(());
+                })
+                .child(meta_text(self.text.clone(), color)),
+        )
     }
 }
 
@@ -1221,37 +1346,49 @@ struct KebabButton {
 impl Component for KebabButton {
     fn render(&self) -> impl IntoElement {
         let mut hovered = use_state(|| false);
+        let mut area = use_state(Area::default);
         let on_context = self.on_context.clone();
 
-        rect()
-            .center()
-            .width(Size::px(26.))
-            .height(Size::px(26.))
-            .corner_radius(rounded(6.))
-            .background(if *hovered.read() {
-                colors::ghost_overlay_hover()
-            } else {
-                Color::TRANSPARENT
-            })
-            .cursor(CursorIcon::Pointer)
-            .a11y_role(AccessibilityRole::Button)
-            .on_pointer_enter(move |_| hovered.set(true))
-            .on_pointer_leave(move |_| hovered.set(false))
-            .on_press(move |e: Event<PressEventData>| {
-                e.stop_propagation();
-                if let PressEventData::Mouse(m) = e.data() {
-                    on_context.call((m.global_location.x as f32, m.global_location.y as f32));
-                }
-            })
-            .child(
-                Icon::new(IconType::DotsVertical)
-                    .size(16.)
-                    .color(if *hovered.read() {
-                        colors::fg_primary()
-                    } else {
-                        colors::fg_secondary()
-                    }),
-            )
+        Pressable::new(
+            rect()
+                .center()
+                .width(Size::px(26.))
+                .height(Size::px(26.))
+                .corner_radius(rounded(6.))
+                .background(if *hovered.read() {
+                    colors::ghost_overlay_hover()
+                } else {
+                    Color::TRANSPARENT
+                })
+                .cursor(CursorIcon::Pointer)
+                .a11y_alt(t("oneclient.common.more"))
+                .on_sized(move |e: Event<SizedEventData>| area.set_if_modified(e.area))
+                .on_pointer_enter(move |_| hovered.set(true))
+                .on_pointer_leave(move |_| hovered.set(false))
+                .on_press(move |e: Event<PressEventData>| {
+                    e.stop_propagation();
+                    // From the keyboard there is no pointer, so the menu opens under the button
+                    let at = match e.data() {
+                        PressEventData::Mouse(m) => {
+                            (m.global_location.x as f32, m.global_location.y as f32)
+                        }
+                        _ => {
+                            let area = *area.peek();
+                            (area.min_x(), area.max_y())
+                        }
+                    };
+                    on_context.call(at);
+                })
+                .child(
+                    Icon::new(IconType::DotsVertical)
+                        .size(16.)
+                        .color(if *hovered.read() {
+                            colors::fg_primary()
+                        } else {
+                            colors::fg_secondary()
+                        }),
+                ),
+        )
     }
 }
 
@@ -1484,14 +1621,16 @@ impl Component for PackageTitle {
                 |(index, (badge, visible))| {
                     visible.then(|| {
                         if let Some(url) = item.github_url.clone().filter(|_| index == 0) {
-                            rect()
-                                .cursor(CursorIcon::Pointer)
-                                .on_press(move |e: Event<PressEventData>| {
-                                    e.stop_propagation();
-                                    crate::platform::open_url(&url);
-                                })
-                                .child(badge.element)
-                                .into_element()
+                            Pressable::new(
+                                rect()
+                                    .cursor(CursorIcon::Pointer)
+                                    .on_press(move |e: Event<PressEventData>| {
+                                        e.stop_propagation();
+                                        crate::platform::open_url(&url);
+                                    })
+                                    .child(badge.element),
+                            )
+                            .into_element()
                         } else {
                             badge.element
                         }
@@ -1534,11 +1673,12 @@ fn package_info(
         line = item.file_name.clone();
     }
 
-    rect()
+    let info = rect()
         .horizontal()
         .width(Size::flex(1.0))
         .cross_align(Alignment::Center)
         .spacing(12.)
+        .corner_radius(rounded(8.))
         .content(Content::Flex)
         .maybe(remote, |el| {
             el.cursor(CursorIcon::Pointer).on_press(move |_| {
@@ -1564,8 +1704,12 @@ fn package_info(
                 .maybe(!line.is_empty(), |el| {
                     el.child(row_line(line, colors::fg_secondary()))
                 }),
-        )
-        .into_element()
+        );
+    if remote {
+        Pressable::new(info).into_element()
+    } else {
+        info.into_element()
+    }
 }
 
 pub(crate) fn package_icon(
@@ -1646,21 +1790,23 @@ fn outdated_badge() -> Element {
 }
 
 fn copies_button(ignored: usize, on_press: EventHandler<()>) -> Element {
-    rect()
-        .cursor(CursorIcon::Pointer)
-        .on_press(move |e: Event<PressEventData>| {
-            e.stop_propagation();
-            on_press.call(());
-        })
-        .child(accent_badge(
-            Icon::new(IconType::Copy01)
-                .size(12.)
-                .color(colors::brand())
-                .into_element(),
-            tf("oneclient.components.package_row.copies", &[&(ignored + 1)]),
-            colors::brand(),
-        ))
-        .into_element()
+    Pressable::new(
+        rect()
+            .cursor(CursorIcon::Pointer)
+            .on_press(move |e: Event<PressEventData>| {
+                e.stop_propagation();
+                on_press.call(());
+            })
+            .child(accent_badge(
+                Icon::new(IconType::Copy01)
+                    .size(12.)
+                    .color(colors::brand())
+                    .into_element(),
+                tf("oneclient.components.package_row.copies", &[&(ignored + 1)]),
+                colors::brand(),
+            )),
+    )
+    .into_element()
 }
 
 fn new_badge() -> Element {

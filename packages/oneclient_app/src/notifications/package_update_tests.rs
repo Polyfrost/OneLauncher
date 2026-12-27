@@ -240,13 +240,7 @@ fn a_failed_task_finishes_as_an_error() {
     let id = Uuid::new_v4();
 
     state.handle_progress(&mut inbox, id, "Syncing".into(), 1, 4);
-    state.handle_progress_complete(
-        &mut inbox,
-        id,
-        "Failed".into(),
-        String::new(),
-        Level::Error,
-    );
+    state.handle_progress_complete(&mut inbox, id, "Failed".into(), String::new(), Level::Error);
 
     assert_eq!(inbox.len(), 1, "the progress card turns into the result");
     assert_eq!(inbox[0].level, Level::Error);

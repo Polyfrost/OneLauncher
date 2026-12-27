@@ -2,7 +2,7 @@ use freya::prelude::*;
 
 use oneclient_core::game::Analytics;
 
-use crate::components::{Icon, IconType};
+use crate::components::{Icon, IconType, Pressable};
 use crate::theme::{colors, rounded, text_size};
 use crate::ui::{border_all_color, columns_for};
 
@@ -159,6 +159,8 @@ impl Component for ChartHeader {
             .horizontal()
             .content(Content::Flex)
             .width(Size::fill())
+            // As tall as the month buttons, so cards side by side start their charts level
+            .maybe(inline, |el| el.height(Size::px(NAV_BUTTON_PX)))
             .cross_align(Alignment::Center)
             .spacing(12.)
             .child(title)
@@ -180,6 +182,8 @@ impl Component for ChartHeader {
     }
 }
 
+const NAV_BUTTON_PX: f32 = 30.;
+
 pub(super) fn nav_button(
     icon: IconType,
     enabled: bool,
@@ -190,18 +194,19 @@ pub(super) fn nav_button(
     } else {
         colors::fg_secondary().with_a(70)
     };
-    rect()
-        .width(Size::px(30.))
-        .height(Size::px(30.))
+    let button = rect()
+        .width(Size::px(NAV_BUTTON_PX))
+        .height(Size::px(NAV_BUTTON_PX))
         .center()
         .corner_radius(rounded(8.))
         .background(colors::component_bg())
         .border(border_all_color(1., colors::component_border()))
-        .maybe(enabled, |el| {
-            el.on_press(on_press).cursor(CursorIcon::Pointer)
-        })
-        .child(Icon::new(icon).size(14.).color(color))
-        .into_element()
+        .child(Icon::new(icon).size(14.).color(color));
+    if enabled {
+        Pressable::new(button.on_press(on_press).cursor(CursorIcon::Pointer)).into_element()
+    } else {
+        button.into_element()
+    }
 }
 
 pub(super) fn card() -> Rect {

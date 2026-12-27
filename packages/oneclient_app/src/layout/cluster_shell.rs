@@ -14,9 +14,8 @@ use crate::i18n::t;
 use crate::routes::Route;
 use crate::theme::{colors, glass, rounded, text_size};
 
-use super::workspace_dialog::{CONTENT_TOP, WorkspaceLayout, close_button};
+use super::workspace_dialog::{CONTENT_TOP, WorkspaceLayout, close_button, header_divider};
 use super::workspace_rail;
-use crate::ui::divider;
 use crate::view::app::ExportInstanceModal;
 use crate::view::app::cluster::is_litematica;
 use crate::view::app::{
@@ -228,9 +227,7 @@ impl Component for ClusterShell {
                 cluster_id,
                 show_back: false,
             })
-            .child(divider().maybe(layout.fullscreen, |divider| {
-                divider.margin(Gaps::new_symmetric(0., layout.padding))
-            }))
+            .child(header_divider(layout))
             .child(
                 rect()
                     .horizontal()
@@ -521,30 +518,38 @@ fn cluster_tabs(
     } = visible;
     use ClusterViewShellTab::*;
 
+    // What you add to the instance, then what playing it leaves behind
     let groups = [
-        [Some(Overview), None, None, None, None, None],
-        [
-            show_mod_tabs.then_some(Mods),
-            show_mod_tabs.then_some(Shaders),
-            Some(Textures),
-            show_datapacks.then_some(DataPacks),
-            Some(Worlds),
-            show_litematica.then_some(Litematica),
-        ],
-        [
-            Some(Screenshots),
-            Some(Logs),
-            (show_game_log || active == GameLog).then_some(GameLog),
-            None,
-            None,
-            None,
-        ],
-    ];
+        (None, vec![Some(Overview)]),
+        (
+            Some(t("oneclient.layout.cluster.group.content")),
+            vec![
+                show_mod_tabs.then_some(Mods),
+                show_mod_tabs.then_some(Shaders),
+                Some(Textures),
+                show_datapacks.then_some(DataPacks),
+                show_litematica.then_some(Litematica),
+            ],
+        ),
+        (
+            Some(t("oneclient.layout.cluster.group.files")),
+            vec![
+                Some(Worlds),
+                Some(Screenshots),
+                Some(Logs),
+                (show_game_log || active == GameLog).then_some(GameLog),
+            ],
+        ),
+    ]
+    .map(|(heading, tabs)| (heading, tabs.into_iter().flatten().collect::<Vec<_>>()));
 
     // The scrolling rows and the pinned Settings row each get their own glass track. One track
     // across both would measure overflowed rows below the pinned one, and its release check
     // would reject presses outside the scroll viewport, so pinned Settings could not be picked.
-    let tabs: Vec<_> = groups.iter().flatten().copied().flatten().collect();
+    let tabs: Vec<_> = groups
+        .iter()
+        .flat_map(|(_, tabs)| tabs.iter().copied())
+        .collect();
     let liquid = colors::active_theme().liquid_glass;
     let track = glass::use_vertical_pill_track(tabs.len());
     let pinned_track = glass::use_vertical_pill_track(1);
@@ -567,31 +572,25 @@ fn cluster_tabs(
     };
 
     // Scroll the rail to the active row. Settings is pinned below the scrolling part.
-    let shown: Vec<usize> = groups
-        .iter()
-        .map(|group| group.iter().flatten().count())
-        .filter(|count| *count > 0)
-        .collect();
-    let active_row = groups
-        .iter()
-        .filter(|group| group.iter().any(Option::is_some))
-        .enumerate()
-        .find_map(|(group, tabs)| {
-            let index = tabs.iter().flatten().position(|tab| *tab == active)?;
-            Some(workspace_rail::divided_row_top(
-                &shown,
-                group,
-                index,
-                layout.row_height,
-                layout.row_gap,
-            ))
-        });
+    let mut top = 0.;
+    let active_row = groups.iter().find_map(|(heading, tabs)| {
+        let section = top;
+        if heading.is_some() {
+            top += workspace_rail::heading_height();
+        }
+        let row = |index: usize| index as f32 * (layout.row_height + layout.row_gap);
+        if let Some(index) = tabs.iter().position(|tab| *tab == active) {
+            return Some((section, top + row(index)));
+        }
+        top += row(tabs.len()) - layout.row_gap;
+        None
+    });
     let rail_scroll = workspace_rail::use_rail_scroll();
     let mut viewport = use_state(|| 0f32);
     workspace_rail::use_reveal_active(
         &rail_scroll,
         route,
-        active_row.map(|top| (top, top, layout.row_height)),
+        active_row.map(|(section, top)| (section, top, layout.row_height)),
         *viewport.read(),
     );
 
@@ -619,14 +618,9 @@ fn cluster_tabs(
                             .vertical()
                             .width(Size::fill())
                             .maybe_child(lens.map(|track| track.indicator(selected)));
-                        for group in groups
-                            .iter()
-                            .filter(|group| group.iter().any(Option::is_some))
-                        {
-                            if index != 0 {
-                                content = content.child(workspace_rail::divider());
-                            }
-                            let rows = group.iter().flatten().map(|tab| {
+                        for (heading, group) in &groups {
+                            content = content.maybe_child(heading.map(workspace_rail::heading));
+                            let rows = group.iter().map(|tab| {
                                 let row = make_tab(*tab, lens, index);
                                 index += 1;
                                 row
@@ -652,7 +646,6 @@ fn cluster_tabs(
                     })
                 })
                 .maybe_child(pinned_lens.map(|track| track.indicator(settings_selected)))
-                .child(workspace_rail::divider())
                 .child(
                     rect()
                         .vertical()
@@ -737,11 +730,6 @@ impl Component for ClusterFolderRow {
                     .font_size(text_size(13.))
                     .font_weight(FontWeight::MEDIUM)
                     .color(ink),
-            )
-            .child(
-                Icon::new(IconType::LinkExternal01)
-                    .size(13.)
-                    .color(colors::fg_secondary().with_a(150)),
             )
     }
 }

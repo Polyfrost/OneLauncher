@@ -12,9 +12,10 @@ use crate::ui::border_all_color;
 use super::workspace_dialog::{WorkspaceLayout, solid_surface};
 
 const TAB_INSET: f32 = 10.;
-// Reserve enough space for the rail scrollbar before lending half the remaining gap to the page.
+/// The rest of the gap to the page after the rail scrollbar's share. Together they match the
+/// gap between the rail and the window's edge.
 pub(super) fn pane_slide_space(layout: WorkspaceLayout) -> f32 {
-    ((layout.padding - TAB_INSET) / 2.).max(0.)
+    (layout.padding - TAB_INSET).max(0.)
 }
 
 /// The rail's share of the gap to the page, which holds its scrollbar
@@ -23,14 +24,11 @@ pub(super) fn rail_gap(layout: WorkspaceLayout) -> f32 {
 }
 
 /// Space above a group heading's label
-const HEADING_TOP: f32 = 16.;
+const HEADING_TOP: f32 = 20.;
 /// The heading label's line box
 const HEADING_LABEL: f32 = 16.;
 const HEADING_BOTTOM: f32 = 6.;
 const HEADING_HEIGHT: f32 = HEADING_TOP + HEADING_LABEL + HEADING_BOTTOM;
-const DIVIDER_MARGIN: f32 = 8.;
-/// A divider's line and the margin on either side of it
-const DIVIDER_HEIGHT: f32 = 1. + 2. * DIVIDER_MARGIN;
 /// The fade over the bottom of a rail that scrolls
 pub(super) const FADE_HEIGHT: f32 = crate::view::app::settings::SCROLL_FADE_HEIGHT;
 
@@ -77,6 +75,8 @@ pub(super) fn navigation(layout: WorkspaceLayout, rail: &RailScroll) -> ScrollAr
     } else {
         area.bottom_fade(solid_surface(layout.presentation))
             .bottom_fade_height(FADE_HEIGHT)
+            // A page has artwork up there, and a solid fade would cut a box out of it
+            .maybe(layout.presentation == 0., |el| el.top_fade())
     }
 }
 
@@ -227,21 +227,6 @@ pub(super) fn headed_row_top(
     before + HEADING_HEIGHT + index as f32 * (row_height + row_gap)
 }
 
-/// Where row `index` of `group` starts in a rail whose groups are split by dividers
-pub(super) fn divided_row_top(
-    groups: &[usize],
-    group: usize,
-    index: usize,
-    row_height: f32,
-    row_gap: f32,
-) -> f32 {
-    let before: f32 = groups[..group]
-        .iter()
-        .map(|&count| rows_height(count, row_height, row_gap) + DIVIDER_HEIGHT)
-        .sum();
-    before + index as f32 * (row_height + row_gap)
-}
-
 /// How tall the scrolling part of a headed rail may be within `available`, given each group's
 /// row count, so the visible area never ends on a heading without the first row after it. When it
 /// would, the area stops just above the heading's label instead and leaves the rest blank.
@@ -277,14 +262,6 @@ pub(super) fn row(height: f32) -> Rect {
         .corner_radius(rounded(8.))
 }
 
-pub(super) fn divider() -> Rect {
-    rect()
-        .width(Size::fill())
-        .height(Size::px(1.))
-        .margin(Gaps::new_symmetric(DIVIDER_MARGIN, 0.))
-        .background(colors::component_border())
-}
-
 pub(super) fn heading(label_text: &'static str) -> Rect {
     rect()
         .padding(Gaps::new(HEADING_TOP, 0., HEADING_BOTTOM, TAB_INSET))
@@ -296,8 +273,8 @@ pub(super) fn heading(label_text: &'static str) -> Rect {
                     label()
                         .text(label_text)
                         .font_size(text_size(11.))
-                        .font_weight(FontWeight::SEMI_BOLD)
-                        .color(secondary_ink()),
+                        .font_weight(FontWeight::MEDIUM)
+                        .color(colors::fg_secondary()),
                 ),
         )
 }

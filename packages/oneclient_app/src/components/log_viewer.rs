@@ -224,7 +224,13 @@ impl Component for LogViewer {
             .unwrap_or(count);
         let max_digits = (max_number.max(1) as f32).log10().floor() as usize + 1;
         let num_col_w = max_digits as f32 * (LINE_FONT_SIZE * 0.62) + 6.;
-        let content_w = ROW_PAD_X + num_col_w + NUM_GAP + max_chars as f32 * CHAR_W + ROW_PAD_X;
+        // Ends clear of the scrollbar, so the longest line can be read to its last letter
+        let content_w = ROW_PAD_X
+            + num_col_w
+            + NUM_GAP
+            + max_chars as f32 * CHAR_W
+            + ROW_PAD_X
+            + crate::components::SCROLLBAR_GUTTER;
 
         let scroll = use_scroll_controller(ScrollConfig::default);
         let mut auto_scroll = use_state(|| streaming);
@@ -260,7 +266,25 @@ impl Component for LogViewer {
                 rect()
                     .width(Size::fill())
                     .height(Size::flex(1.))
+                    // Inside the frame's border, which this fill would paint over
+                    .margin(Gaps::new(0., 1., 1., 1.))
+                    .corner_radius(theme::rounded(11.))
+                    .overflow(Overflow::Clip)
                     .background(colors::page())
+                    .maybe_child((streaming && count == 0).then(|| {
+                        rect()
+                            .position(Position::new_absolute().top(0.).left(0.))
+                            .width(Size::percent(100.))
+                            .height(Size::percent(100.))
+                            .center()
+                            .interactive(false)
+                            .child(
+                                label()
+                                    .text(t("oneclient.components.log_viewer.waiting"))
+                                    .font_size(text_size(13.))
+                                    .color(colors::fg_secondary()),
+                            )
+                    }))
                     .child(
                         ScrollArea::new()
                             .scroll_controller(scroll)
@@ -299,7 +323,9 @@ impl Component for LogViewer {
                             }),
                     ),
             )
-            .maybe_child(streaming.then(|| AutoScrollFab { auto_scroll }.into_element()))
+            .maybe_child(
+                (streaming && count > 0).then(|| AutoScrollFab { auto_scroll }.into_element()),
+            )
     }
 }
 

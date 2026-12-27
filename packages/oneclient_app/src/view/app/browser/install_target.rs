@@ -5,10 +5,9 @@ use oneclient_core::clusters::Cluster;
 
 use crate::components::{BundledInstallWarning, Button, PendingBundledInstall, centered_spinner};
 use crate::hooks::{
-    ClusterAction, VERSIONS_PAGE_SIZE, bundle_overrides_map, bundles_with_status_items,
-    cluster_content_items, mutation_error, mutation_is_running, mutation_ok, query_error,
-    settled_or_loading, use_cluster_mutation, use_clusters, use_dispatch, use_installs_snapshot,
-    use_package_versions_when,
+    ClusterAction, ClusterMutation, VERSIONS_PAGE_SIZE, bundle_overrides_map,
+    bundles_with_status_items, cluster_content_items, query_error, run_to_end, settled_or_loading,
+    use_clusters, use_dispatch, use_installs_snapshot, use_package_versions_when,
 };
 use crate::i18n::{t, tf};
 use crate::install::IncompatibleMode;
@@ -212,10 +211,14 @@ fn target_intent(
             else {
                 return Some(TargetIntent::AlreadyInstalled);
             };
-            // With several copies off and none of them the one this instance would get, which to
-            // turn on is a guess. Installing is what was asked for
             if wanted.is_some() || copies.nth(1).is_none() {
                 return Some(TargetIntent::Enable(action));
+            }
+            // With several copies off and none of them the one this instance would get, which to
+            // turn on is a guess. Installing replaces them all, which a card must not do. Until the
+            // releases have loaded, the wanted one may still be among them
+            if request.keep_installed {
+                return version.map(|_| TargetIntent::AlreadyInstalled);
             }
         }
     }
@@ -229,7 +232,8 @@ impl Component for SelectedInstall {
         let kind = self.content_type;
         let project_id = self.install.project_id.clone();
         let dispatch = use_dispatch();
-        let enable = use_cluster_mutation();
+        let mut enabling = use_state(|| false);
+        let mut enable_error = use_state(|| None::<String>);
         let mut pending_world = use_state(|| None::<String>);
         let mut pending_conflict = use_state(|| None::<PendingBundledInstall>);
         let mut followup = use_state(|| false);
@@ -368,10 +372,9 @@ impl Component for SelectedInstall {
         });
         let done =
             followup() && pending_world.read().is_none() && pending_conflict.read().is_none();
-        let enabled = mutation_ok(&enable).is_some();
         let close_followup = on_close.clone();
-        use_side_effect_with_deps(&(done, enabled), move |&(done, enabled)| {
-            if done || enabled {
+        use_side_effect_with_deps(&done, move |&done| {
+            if done {
                 close_followup.call(());
             }
         });
@@ -401,7 +404,8 @@ impl Component for SelectedInstall {
                 .then(|| result.and_then(Result::err))
                 .flatten()
         });
-        let running = mutation_is_running(&enable);
+        let running = enabling();
+        let enable_error_text = enable_error.read().clone();
         let on_back = self.on_back.clone();
         let (body, control, primary) = match intent {
             Some(TargetIntent::Busy) => (
@@ -431,11 +435,7 @@ impl Component for SelectedInstall {
                         );
                         close.call(());
                     });
-                (
-                    mutation_error(&enable).unwrap_or(instance_name),
-                    None,
-                    button,
-                )
+                (enable_error_text.unwrap_or(instance_name), None, button)
             }
             // A failed restore of a labelled pin: the newest release replaces it after the warning
             Some(TargetIntent::BundleConflict(warning)) if waited() => {
@@ -447,16 +447,13 @@ impl Component for SelectedInstall {
                         pending_conflict.set(Some(warning.clone()));
                         followup.set(true);
                     });
-                (
-                    mutation_error(&enable).unwrap_or(instance_name),
-                    None,
-                    button,
-                )
+                (enable_error_text.unwrap_or(instance_name), None, button)
             }
             Some(TargetIntent::Enable(action)) => {
                 let enables_bundled = installed
                     .as_ref()
                     .is_some_and(|installed| installed.enables_bundled(&action, cluster_id));
+                let close = self.on_close.clone();
                 let button = Button::new()
                     .primary()
                     .enabled(!running)
@@ -469,10 +466,20 @@ impl Component for SelectedInstall {
                         started.set(true);
                         // A bundled mod whose download fails comes back as an install to retry
                         waited.set(true);
-                        enable.mutate(action.clone());
+                        enabling.set(true);
+                        enable_error.set(None);
+                        let (action, close) = (action.clone(), close.clone());
+                        // Closing the picker doesn't stop it
+                        run_to_end(ClusterMutation::run_detached(action), move |result| {
+                            enabling.set(false);
+                            match result {
+                                Ok(_) => close.call(()),
+                                Err(error) => enable_error.set(Some(error)),
+                            }
+                        });
                     });
                 (
-                    mutation_error(&enable).unwrap_or_else(|| {
+                    enable_error_text.unwrap_or_else(|| {
                         tf(
                             if enables_bundled {
                                 "oneclient.browser.install.enable_bundled"
@@ -525,7 +532,7 @@ impl Component for SelectedInstall {
                 Button::new()
                     .secondary()
                     // Closing leaves a running install alone, so it must not read as cancelling it
-                    .text(if busy {
+                    .text(if busy || running {
                         t("oneclient.common.close")
                     } else {
                         t("oneclient.common.cancel")

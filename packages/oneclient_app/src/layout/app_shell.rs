@@ -11,8 +11,8 @@ use skia_safe::sampling_options::CubicResampler;
 use crate::Route;
 use crate::components::Button;
 use crate::components::{
-    ART_PREVIEW_EDGE, AppNavbar, CodeBlock, CrashDialog, DynamicArt, FileDropOverlay, Icon,
-    IconType, OverlayPopup, accept_drop, copy_button, use_provide_home_stack, use_provide_lobby,
+    ART_PREVIEW_EDGE, AppNavbar, CodeBlock, CrashDialog, DynamicArt, FileDropOverlay, HomeStack,
+    Icon, IconType, OverlayPopup, accept_drop, copy_button, use_provide_lobby,
 };
 use crate::i18n::{t, tf};
 use crate::layout::AnimatedAppOutlet;
@@ -45,7 +45,7 @@ impl Component for AppShell {
         let active_cluster = use_state(|| None::<ClusterId>);
         use_provide_active_cluster(ActiveClusterState(active_cluster));
         use_provide_lobby();
-        let home_stack = use_provide_home_stack();
+        let home_stack = use_hook(consume_context::<HomeStack>);
         super::ArtworkBrand::provide();
         let list_wheel = crate::components::PageWheelInput::provide();
         let route = use_route::<Route>();
@@ -308,7 +308,7 @@ pub(crate) fn appshell_overlay(alpha: f32, versions: bool) -> Rect {
     overlay
         .child(
             rect()
-                .height(Size::px(200.))
+                .height(Size::px(PAGE_BANNER_PX))
                 .width(Size::fill())
                 .background(
                     LinearGradient::new()
@@ -401,8 +401,9 @@ impl Component for AppHomeBackground {
         // popup that is still growing would otherwise snap to its resting offset.
         let super::DisplayedWorkspace(displayed) = consume_context();
         let page_covers = use_memo(move || *displayed.read() >= 1.);
+        let page_open = *page_covers.read() && workspace.is_some();
         let parallax_enabled = settings.dynamic_background_enabled
-            && home_parallax_visible(on_home, *page_covers.read() && workspace.is_some(), &theme);
+            && home_parallax_visible(on_home, page_open, &theme);
         let clusters_query = use_clusters();
         let active_id = use_active_cluster_id();
         let launcher = use_launcher();
@@ -449,8 +450,66 @@ impl Component for AppHomeBackground {
             shade_brand: on_home && colors::active_theme().liquid_glass,
             fade_opacity,
             parallax_enabled,
+            covered: page_open && !shows_what_is_behind(&theme),
         }
         .into_element()
+    }
+}
+
+/// The height the header art fades out over, the same on every page
+const PAGE_BANNER_PX: f32 = 200.;
+
+/// The header art behind a full page. The page covers the window's own copy, so it brings this one.
+#[derive(PartialEq, Clone, Copy)]
+pub(super) struct PageBanner;
+
+impl PageBanner {
+    /// Light and glass pages have their own backdrop
+    pub(super) fn shown() -> bool {
+        let theme = colors::active_theme();
+        !theme.colors.light && !theme.liquid_glass
+    }
+}
+
+impl Component for PageBanner {
+    fn render(&self) -> impl IntoElement {
+        let clusters_query = use_clusters();
+        let active_id = use_active_cluster_id();
+        let art = {
+            let reader = clusters_query.read();
+            let state = reader.state();
+            let clusters = state.ok().map_or(&[][..], Vec::as_slice);
+            home_art(home_cluster(clusters, *active_id.read()))
+        };
+        let (_, art_bytes) = art.use_bytes();
+
+        rect()
+            .width(Size::window_percent(100.))
+            .height(Size::px(PAGE_BANNER_PX))
+            .overflow(Overflow::Clip)
+            .interactive(false)
+            .child(
+                rect()
+                    .width(Size::window_percent(100.))
+                    .height(Size::window_percent(100.))
+                    .child(ParallaxArt {
+                        art_bytes,
+                        shade_brand: false,
+                        fade_opacity: 1.,
+                        // Following the pointer would redraw the whole page under it
+                        parallax_enabled: false,
+                        covered: false,
+                    })
+                    // Above every layer of the art, whichever of the two mounts first
+                    .child(
+                        rect()
+                            .position(Position::new_absolute().top(0.).left(0.))
+                            .width(Size::fill())
+                            .height(Size::fill())
+                            .layer(Layer::Relative(8))
+                            .child(appshell_overlay(1., false)),
+                    ),
+            )
     }
 }
 
@@ -460,6 +519,8 @@ pub struct ParallaxArt {
     pub art_bytes: Bytes,
     pub fade_opacity: f32,
     pub parallax_enabled: bool,
+    /// An opaque page hides all of it, so there is nothing to draw
+    pub covered: bool,
 }
 
 impl Component for ParallaxArt {
@@ -510,7 +571,7 @@ impl Component for ParallaxArt {
         let image = match cached {
             Some((ptr, img)) if ptr == src_ptr => Some(img),
             _ => {
-                let decoded = decode_background_image(&self.art_bytes);
+                let decoded = background_image(&self.art_bytes);
                 if let Some(img) = &decoded {
                     img_cache.set(Some((src_ptr, img.clone())));
                 }
@@ -565,6 +626,7 @@ impl Component for ParallaxArt {
             }
         });
 
+        let shading = home_art_shading().into_element();
         rect()
             .width(Size::fill())
             .height(Size::fill())
@@ -592,29 +654,52 @@ impl Component for ParallaxArt {
                     }
                 })
             })
-            .child(
-                rect()
-                    .expanded()
-                    .position(Position::new_absolute())
-                    .layer(Layer::Relative(1))
-                    .child(home_art_shading()),
-            )
-            .child(
-                rect()
-                    .width(Size::fill())
-                    .height(Size::fill())
-                    .position(Position::new_absolute())
-                    .layer(Layer::Relative(0))
-                    .opacity(fade_opacity)
-                    .child(
-                        rect()
-                            .key(src_ptr as u64)
-                            .width(Size::fill())
-                            .height(Size::fill())
-                            .background(render_cb),
-                    ),
-            )
+            .maybe(!self.covered, |el| {
+                el.child(
+                    rect()
+                        .expanded()
+                        .position(Position::new_absolute())
+                        .layer(Layer::Relative(1))
+                        .child(shading),
+                )
+                .child(
+                    rect()
+                        .width(Size::fill())
+                        .height(Size::fill())
+                        .position(Position::new_absolute())
+                        .layer(Layer::Relative(0))
+                        .opacity(fade_opacity)
+                        .child(
+                            rect()
+                                .key(src_ptr as u64)
+                                .width(Size::fill())
+                                .height(Size::fill())
+                                .background(render_cb),
+                        ),
+                )
+            })
     }
+}
+
+thread_local! {
+    /// The window and an open full page draw the same art, so they share one decoded copy.
+    /// Holding the bytes keeps their address from being reused for other art.
+    static DECODED_ART: std::cell::RefCell<Option<(Bytes, SkImage)>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+fn background_image(bytes: &Bytes) -> Option<SkImage> {
+    DECODED_ART.with_borrow_mut(|cached| {
+        if let Some((held, image)) = cached
+            && held.as_ptr() == bytes.as_ptr()
+            && held.len() == bytes.len()
+        {
+            return Some(image.clone());
+        }
+        let image = decode_background_image(bytes)?;
+        *cached = Some((bytes.clone(), image.clone()));
+        Some(image)
+    })
 }
 
 fn decode_background_image(bytes: &Bytes) -> Option<SkImage> {

@@ -36,8 +36,9 @@ use crate::view::app::clusters::{
 };
 use crate::view::app::launch_syncing;
 use crate::view::app::settings::{
-    PAGE_GAP, SettingsControl, first_section_header, section_header, settings_control_width,
-    settings_pane, settings_row, settings_row_danger, settings_row_disabled, title_reset,
+    PAGE_GAP, SettingsControl, first_section_header, reset_button, section_header,
+    settings_control_width, settings_pane, settings_row, settings_row_danger,
+    settings_row_disabled,
 };
 use oneclient_core::clusters::{DirTarget, rank_migration_sources, rank_migration_targets};
 
@@ -102,6 +103,9 @@ pub struct ClusterSettings {
 
 impl Component for ClusterSettings {
     fn render(&self) -> impl IntoElement {
+        crate::view::app::settings::use_reset_column();
+        let fullscreen = crate::hooks::use_fullscreen_workspaces();
+        let shared_groups = settled_or_loading(&use_shared_groups()).unwrap_or_default();
         let cluster_id = self.cluster_id;
         let mut category = use_state(|| {
             LAST_CATEGORY
@@ -284,7 +288,10 @@ impl Component for ClusterSettings {
             Vec::new()
         };
 
-        let sync_row: Vec<Element> = if cluster.is_isolated() {
+        // With no other shared folder there is nothing to copy from, and an empty row leaves a gap
+        let nothing_to_sync =
+            shared_groups.is_empty() && cluster.dir_target == DirTarget::Shared(None);
+        let sync_row: Vec<Element> = if cluster.is_isolated() || nothing_to_sync {
             Vec::new()
         } else {
             vec![
@@ -308,7 +315,7 @@ impl Component for ClusterSettings {
         let imported_section = ImportedModpacksSection { cluster_id }.into_element();
 
         let padding = ClusterShell::workspace_padding();
-        let page = settings_pane()
+        let page = settings_pane(fullscreen)
             .reset_key(active as u64)
             .spacing(PAGE_GAP)
             .padding(Gaps::new(0., padding, 0., 0.));
@@ -556,7 +563,7 @@ fn override_cell(
 ) -> SettingsControl {
     SettingsControl::with_reset(
         control,
-        overridden.then(|| title_reset(t("oneclient.cluster.settings.override.reset"), on_reset)),
+        overridden.then(|| reset_button(t("oneclient.cluster.settings.override.reset"), on_reset)),
     )
 }
 

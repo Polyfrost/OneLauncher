@@ -244,6 +244,7 @@ pub struct ScrollArea {
     auto_hide_scrollbar: bool,
     scrollbar_gutter: bool,
     bottom_fade: Option<Color>,
+    top_fade: bool,
     bottom_fade_height: f32,
     viewport_transition: Option<(f32, f32, f32)>,
     horizontal: bool,
@@ -280,6 +281,7 @@ impl ScrollArea {
             auto_hide_scrollbar: false,
             scrollbar_gutter: false,
             bottom_fade: None,
+            top_fade: false,
             bottom_fade_height: DEFAULT_FADE_HEIGHT,
             viewport_transition: None,
             horizontal: false,
@@ -352,6 +354,12 @@ impl ScrollArea {
 
     pub fn bottom_fade(mut self, background: Color) -> Self {
         self.bottom_fade = Some(background);
+        self
+    }
+
+    /// Softens the cut-off row at the top too, once scrolled. Uses the `bottom_fade` surface
+    pub fn top_fade(mut self) -> Self {
+        self.top_fade = true;
         self
     }
 
@@ -686,6 +694,11 @@ impl ScrollArea {
         let window = Platform::get().current_window();
         let app_focused = window.is_app_focused;
         let window_size = window.root_size;
+        // Shift released in another app never reports here
+        use_side_effect(move || {
+            let _ = app_focused.read();
+            shift_held.set_if_modified(false);
+        });
 
         let reset_key = self.reset_key;
         let mut last_reset = use_state(|| reset_key);
@@ -1274,6 +1287,27 @@ impl ScrollArea {
                         }
                         .into_element()
                     }))
+                    .map(self.bottom_fade.filter(|_| self.top_fade), |el, surface| {
+                        el.child(
+                            rect()
+                                .position(
+                                    Position::new_absolute().top(0.).left(0.).right(if show_v {
+                                        SCROLLBAR_GUTTER
+                                    } else {
+                                        0.
+                                    }),
+                                )
+                                .height(Size::px(self.bottom_fade_height.min(-corrected_y).max(0.)))
+                                .width(Size::fill())
+                                .interactive(false)
+                                .layer(Layer::Relative(9))
+                                .background(
+                                    LinearGradient::new()
+                                        .stop((surface, 0.))
+                                        .stop((surface.with_a(0), 100.)),
+                                ),
+                        )
+                    })
                     .map(self.bottom_fade, |el, surface| {
                         let visible = can_scroll_v && !scrolled_to_bottom(ct_h, vp_h, corrected_y);
                         el.child(
@@ -1317,6 +1351,7 @@ impl PartialEq for ScrollArea {
             && self.auto_hide_scrollbar == other.auto_hide_scrollbar
             && self.scrollbar_gutter == other.scrollbar_gutter
             && self.bottom_fade == other.bottom_fade
+            && self.top_fade == other.top_fade
             && self.viewport_transition == other.viewport_transition
             && self.bottom_fade_height == other.bottom_fade_height
             && self.horizontal == other.horizontal

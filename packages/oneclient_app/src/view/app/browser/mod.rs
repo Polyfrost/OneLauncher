@@ -188,10 +188,9 @@ use oneclient_db::models::OverrideType;
 use crate::components::{Button, Icon, IconType, set_enabled_action};
 use crate::hooks::{
     ALL_VERSIONS, BundleOverridesQuery, BundlesWithStatusQuery, ClusterAction, ClusterContentQuery,
-    SearchOverride, VERSIONS_PAGE_SIZE, loaded_image, mutation_is_running, query_error,
-    query_is_busy, use_browser_compat, use_browser_state_store, use_bundle_overrides,
+    ClusterMutation, SearchOverride, VERSIONS_PAGE_SIZE, loaded_image, query_error, query_is_busy,
+    run_to_end, use_browser_compat, use_browser_state_store, use_bundle_overrides,
     use_bundles_with_status, use_cached_image, use_cluster, use_cluster_content,
-    use_cluster_mutation,
 };
 use crate::i18n::t;
 use crate::install::IncompatibleMode;
@@ -554,13 +553,17 @@ pub(crate) struct EnableButton {
 
 impl Component for EnableButton {
     fn render(&self) -> impl IntoElement {
-        let mutation = use_cluster_mutation();
-        let running = mutation_is_running(&mutation);
+        // Its own progress: every mutation of this kind shares one state
+        let mut enabling = use_state(|| false);
+        let running = enabling();
         let action = self.action.clone();
 
-        let button = Button::new()
-            .enabled(!running)
-            .on_press(move |_| mutation.mutate(action.clone()));
+        let button = Button::new().enabled(!running).on_press(move |_| {
+            enabling.set(true);
+            run_to_end(ClusterMutation::run_detached(action.clone()), move |_| {
+                enabling.set(false);
+            });
+        });
 
         match self.variant {
             EnableVariant::Sidebar => button

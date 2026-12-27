@@ -126,13 +126,14 @@ impl BackTrail {
         }
     }
 
-    /// Whether Back stays inside a workspace instead of closing it
-    pub(super) fn previous_is_workspace(self) -> bool {
+    /// The page Back returns to when that stays inside the workspace instead of closing it
+    pub(super) fn previous_workspace_page(self) -> Option<Route> {
         self.history
             .peek()
             .trail
             .last()
-            .is_some_and(|route| WorkspaceDialog::for_route(route).is_some())
+            .filter(|route| WorkspaceDialog::for_route(route).is_some())
+            .cloned()
     }
 
     /// The instance Settings or Stats was opened over, which closing them returns to
@@ -468,15 +469,14 @@ impl Component for AnimatedAppOutlet {
             })
         };
 
+        let gutter = super::use_page_gutter();
         let back = (!is_home).then(|| {
-            rect()
+            super::workspace_dialog::back_row(gutter)
+                .height(Size::px(super::workspace_dialog::PAGE_BACK_HEIGHT))
                 .maybe(!fullscreen && !liquid_glass, |el| {
                     el.opacity(chrome_opacity)
                 })
-                .child(
-                    back_button(&back_title, || navigate_back(false))
-                        .margin(Gaps::new(0., 0., 0., 32.)),
-                )
+                .child(back_button(&back_title, || navigate_back(false)))
         });
 
         // Freya still draws nodes under a solid page. Out of its clip this one is skipped, but

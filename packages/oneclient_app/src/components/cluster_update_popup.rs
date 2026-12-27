@@ -4,8 +4,8 @@ use freya::{prelude::*, router::RouterContext};
 use oneclient_content::packages::{CachedPackageMeta, ProviderId};
 
 use crate::components::{
-    Button, Icon, IconType, OVERLAY_BASE_LEVEL, OVERLAY_MAX_LEVEL, OverlayPopup, ScrollArea,
-    TabBar, TabItem,
+    Button, Icon, IconType, OVERLAY_BASE_LEVEL, OVERLAY_MAX_LEVEL, OverlayPopup, Pressable,
+    ScrollArea, TabBar, TabItem,
 };
 use crate::hooks::{
     package_meta_batch, use_dispatch, use_notifications_snapshot, use_package_meta_batch,
@@ -379,36 +379,38 @@ fn cluster_header(group: &ClusterGroup, first: bool, dispatch: crate::Actions) -
     let cluster_id = group.cluster_id;
     let count = group.names.len();
 
-    rect()
-        .horizontal()
-        .width(Size::fill())
-        .content(Content::Flex)
-        .cross_align(Alignment::Center)
-        .spacing(8.)
-        .padding(Gaps::new_symmetric(6., 8.))
-        .margin(Gaps::new(if first { 0. } else { 8. }, 0., 3., 0.))
-        .corner_radius(rounded(8.))
-        .background(colors::component_bg())
-        .cursor(CursorIcon::Pointer)
-        .on_press(move |_| open_cluster(&dispatch, cluster_id))
-        .child(
-            label()
-                .text(group.cluster_name.clone())
-                .font_size(text_size(12.))
-                .font_weight(FontWeight::SEMI_BOLD)
-                .max_lines(1)
-                .width(Size::flex(1.0))
-                .color(colors::fg_primary()),
-        )
-        .child(
-            label()
-                .text(count.to_string())
-                .font_size(text_size(11.))
-                .color(colors::fg_secondary()),
-        )
-        .child(
-            Icon::new(IconType::ArrowRight)
-                .size(12.)
-                .color(colors::fg_secondary()),
-        )
+    Pressable::new(
+        rect()
+            .horizontal()
+            .width(Size::fill())
+            .content(Content::Flex)
+            .cross_align(Alignment::Center)
+            .spacing(8.)
+            .padding(Gaps::new_symmetric(6., 8.))
+            .margin(Gaps::new(if first { 0. } else { 8. }, 0., 3., 0.))
+            .corner_radius(rounded(8.))
+            .background(colors::component_bg())
+            .cursor(CursorIcon::Pointer)
+            .on_press(move |_| open_cluster(&dispatch, cluster_id))
+            .child(
+                label()
+                    .text(group.cluster_name.clone())
+                    .font_size(text_size(12.))
+                    .font_weight(FontWeight::SEMI_BOLD)
+                    .max_lines(1)
+                    .width(Size::flex(1.0))
+                    .color(colors::fg_primary()),
+            )
+            .child(
+                label()
+                    .text(count.to_string())
+                    .font_size(text_size(11.))
+                    .color(colors::fg_secondary()),
+            )
+            .child(
+                Icon::new(IconType::ArrowRight)
+                    .size(12.)
+                    .color(colors::fg_secondary()),
+            ),
+    )
 }

@@ -8,7 +8,7 @@ pub(super) const CONTROL_GAP: f32 = 8.;
 /// Between toolbar groups, and between the toolbar and the results
 pub(super) const GROUP_GAP: f32 = 12.;
 const SEARCH_MIN_W: f32 = 160.;
-const SEARCH_MAX_W: f32 = 280.;
+const SEARCH_MAX_W: f32 = 340.;
 const PICKER_W: f32 = 132.;
 const PROVIDER_SEGMENT_W: f32 = 28.;
 const PROVIDER_ICON_SIZE: f32 = 14.;
@@ -209,9 +209,12 @@ impl Toolbar {
                 .child(line().child(find))
                 .child(line().child(controls))
         } else {
-            rect()
-                .width(Size::fill())
-                .child(line().spacing(GROUP_GAP).child(find).child(controls))
+            rect().width(Size::fill()).child(
+                line()
+                    .main_align(Alignment::SpaceBetween)
+                    .child(find)
+                    .child(controls),
+            )
         };
 
         rect()

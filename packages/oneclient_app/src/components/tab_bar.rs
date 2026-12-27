@@ -196,7 +196,7 @@ impl Component for TabButton {
 
         let active = self.active;
         let font_size = self.font_size;
-        let underline_on = active || focus().is_focused();
+        let focused = focus() == Focus::Keyboard;
 
         let mut el = rect()
             .vertical()
@@ -206,7 +206,12 @@ impl Component for TabButton {
             .a11y_id(a11y_id)
             .a11y_focusable(true)
             .a11y_role(AccessibilityRole::Button)
-            .cursor(CursorIcon::Pointer);
+            .cursor(CursorIcon::Pointer)
+            // The underline alone looks the same as the tab that is already open
+            .maybe(focused, |el| {
+                el.corner_radius(rounded(6.))
+                    .border(crate::ui::border_all_color(1., colors::brand()))
+            });
 
         if let Some(handler) = self.on_press.clone() {
             el = el.on_press(move |e| handler.call(e));
@@ -229,7 +234,7 @@ impl Component for TabButton {
                                 .width(Size::fill_minimum())
                                 .margin(Gaps::new_symmetric(0., 4.0))
                                 .corner_radius(rounded(2.))
-                                .background(if underline_on {
+                                .background(if active || focused {
                                     colors::fg_primary()
                                 } else {
                                     Color::TRANSPARENT

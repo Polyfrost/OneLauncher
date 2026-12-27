@@ -30,6 +30,7 @@ pub struct SettingsAppearance;
 
 impl Component for SettingsAppearance {
     fn render(&self) -> impl IntoElement {
+        super::use_reset_column();
         let settings = use_settings_snapshot().settings;
         let dense = Platform::get().current_window().root_size.read().width < 1080.;
         let defaults = LauncherSettings::default();

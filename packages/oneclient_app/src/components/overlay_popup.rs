@@ -312,6 +312,7 @@ pub struct OverlayPopup {
     positioned: bool,
     page: bool,
     navbar_height: f32,
+    panel_top: f32,
     backdrop: bool,
     enter_shift: f32,
     intro_progress: Option<f32>,
@@ -336,6 +337,7 @@ impl OverlayPopup {
             positioned: false,
             page: false,
             navbar_height: 0.,
+            panel_top: 0.,
             backdrop: true,
             enter_shift: 16.,
             intro_progress: None,
@@ -350,8 +352,9 @@ impl OverlayPopup {
         self
     }
 
-    pub(crate) fn under_navbar(mut self, height: f32) -> Self {
+    pub(crate) fn under_navbar(mut self, height: f32, panel_top: f32) -> Self {
         self.navbar_height = height;
+        self.panel_top = panel_top.min(height);
         self
     }
 
@@ -485,13 +488,14 @@ impl Component for OverlayPopup {
         };
         let alpha = ((progress * scrim_alpha) as u8).max(SCRIM_MIN_ALPHA);
 
-        // Dim the whole origin below the panel. A transparent input shield
-        // keeps navbar controls modal without painting over the moving panel.
+        // The navbar's controls sit above the scrim, so the part of it up there is its own strip.
+        // That ends where the panel starts: beside a panel growing over the navbar only a
+        // transparent shield keeps the controls modal, without painting over the moving panel.
         let covered = self.navbar_height > 0.;
-        let scrim = |height, layer, alpha| {
+        let scrim = |top: f32, height, layer, alpha| {
             let close = scrim_close.clone();
             rect()
-                .position(Position::new_global().top(0.).left(0.))
+                .position(Position::new_global().top(top).left(0.))
                 .width(Size::window_percent(100.))
                 .height(height)
                 .layer(layer)
@@ -511,6 +515,7 @@ impl Component for OverlayPopup {
             .width(Size::px(0.))
             .height(Size::px(0.))
             .child(scrim(
+                self.panel_top,
                 Size::window_percent(100.),
                 Layer::Relative(offset - 1),
                 alpha,
@@ -551,8 +556,21 @@ impl Component for OverlayPopup {
                     })
                     .children(self.children.clone()),
             )
-            .maybe_child(
-                covered.then(|| scrim(Size::px(self.navbar_height), Layer::OverlayLevel(level), 0)),
-            )
+            .maybe_child(covered.then(|| {
+                scrim(
+                    0.,
+                    Size::px(self.panel_top),
+                    Layer::OverlayLevel(level),
+                    alpha,
+                )
+            }))
+            .maybe_child((self.panel_top < self.navbar_height).then(|| {
+                scrim(
+                    self.panel_top,
+                    Size::px(self.navbar_height - self.panel_top),
+                    Layer::OverlayLevel(level),
+                    0,
+                )
+            }))
     }
 }

@@ -22,9 +22,13 @@ pub use settings_shell::SettingsShell;
 pub(crate) use settings_shell::{SettingsPaneWidths, settings_content_widths};
 mod dialog_focus;
 mod workspace_dialog;
-pub(crate) use workspace_dialog::{CoveredPage, DisplayedWorkspace, page_gutter};
+pub(crate) use workspace_dialog::{
+    CoveredPage, DisplayedWorkspace, PAGE_TOP_GAP, page_gutter, use_lift_toasts, use_page_gutter,
+};
 mod workspace_rail;
-pub(crate) use workspace_dialog::{dismiss_all as dismiss_workspaces, use_app_page, use_toast_top};
+pub(crate) use workspace_dialog::{
+    dismiss_all as dismiss_workspaces, use_app_page, use_toast_bottom,
+};
 
 pub use dialog_focus::DialogFocusPlugin;
 pub(crate) use dialog_focus::focus_is_within;

@@ -10,12 +10,13 @@ use oneclient_core::clusters::ModpackSource;
 
 use crate::components::{Button, Icon, IconType};
 use crate::hooks::{
-    ClusterAction, SearchOverride, content_type_for_slug, query_is_loading, settled_or_loading,
-    use_cluster, use_dispatch, use_installs_snapshot, use_package_versions_when,
+    ClusterAction, SearchOverride, content_type_for_slug, loaded_image, query_is_loading,
+    settled_or_loading, use_cached_image, use_cluster, use_dispatch, use_installs_snapshot,
+    use_package_versions_when,
 };
 use crate::i18n::{t, tf};
 use crate::routes::Route;
-use crate::theme::{colors, rounded, text_size};
+use crate::theme::{colors, rounded, rounded_px, text_size};
 use crate::ui::border_all_color;
 use crate::view::app::browser::{cluster_version, use_version_filter};
 
@@ -23,8 +24,12 @@ type InstalledMap = HashMap<(ProviderId, String), Installed>;
 
 /// Height of the install control, matched by the installed pill that replaces it
 const INSTALL_BUTTON_H: f32 = 28.;
-/// Opaque rim behind the card icon so a see-through icon never shows the banner art through it
-const ICON_PLATE: f32 = 2.;
+/// How far the icon's color reaches down the card, and how strong it is
+const WASH_H: f32 = 96.;
+/// How much of the icon's colors the card's own fill covers at the top, out of 255
+const WASH_COVER: u8 = 194;
+/// Small enough that scaling the icon back up leaves only its colors
+const WASH_EDGE: u32 = 6;
 
 /// Hover lifts the rim and fill a step so a card reads as pressable without an animation
 fn card_surface(rect: Rect, focused: bool, hovered: bool) -> Rect {
@@ -54,6 +59,9 @@ fn card_surface(rect: Rect, focused: bool, hovered: bool) -> Rect {
             if focused {
                 colors::brand()
             } else if hovered {
+                colors::component_border_hover()
+            } else if colors::is_light() {
+                // The usual rim all but disappears between the pale card and the pale page
                 colors::component_border_hover()
             } else {
                 colors::component_border()
@@ -212,44 +220,19 @@ impl Component for PackageCard {
         let header = rect()
             .horizontal()
             .width(Size::fill())
-            .height(Size::px(BANNER_H))
-            .overflow(Overflow::Clip)
             .cross_align(Alignment::Center)
             .content(Content::Flex)
-            .spacing(10.)
-            .padding(Gaps::new_symmetric(0., 14.))
-            .background(colors::ghost_overlay())
-            .child(
-                rect()
-                    .position(Position::new_absolute().top(BANNER_H - 1.).left(0.))
-                    .layer(Layer::Relative(8))
-                    .width(Size::fill())
-                    .height(Size::px(1.))
-                    .background(colors::component_border()),
-            )
-            .child(
-                // Opaque rim so a see-through icon never shows the artwork through it
-                rect()
-                    .layer(Layer::Relative(7))
-                    .padding(Gaps::new_all(ICON_PLATE))
-                    .corner_radius(rounded(6. + ICON_PLATE))
-                    .background(if hovered && !colors::active_theme().liquid_glass {
-                        colors::component_bg_hover()
-                    } else {
-                        colors::component_bg()
-                    })
-                    .child(Thumbnail::new(icon_url, CARD_ICON).radius(6.)),
-            )
+            .spacing(12.)
+            .child(Thumbnail::new(icon_url.clone(), CARD_ICON).radius(10.))
             .child(
                 rect()
                     .vertical()
                     .width(Size::flex(1.0))
-                    .layer(Layer::Relative(7))
-                    .spacing(4.)
+                    .spacing(3.)
                     .child(
                         label()
                             .text(self.item.name.clone())
-                            .font_size(text_size(14.))
+                            .font_size(text_size(15.))
                             .font_weight(FontWeight::SEMI_BOLD)
                             .width(Size::fill())
                             .max_lines(1)
@@ -267,13 +250,12 @@ impl Component for PackageCard {
                             .child(
                                 label()
                                     .text(self.item.author.clone())
-                                    .font_size(text_size(11.))
+                                    .font_size(text_size(12.))
                                     .width(Size::flex(1.0))
                                     .max_lines(1)
                                     .text_overflow(TextOverflow::Ellipsis)
                                     .color(colors::fg_secondary()),
-                            )
-                            .child(downloads_row(self.item.downloads)),
+                            ),
                     ),
             );
 
@@ -292,18 +274,27 @@ impl Component for PackageCard {
                 open_package(cluster_id, &package_type, provider, &id, add_to_cluster)
             })
             // No installed badge, the control at the foot of the card already states it
-            .child(header)
+            .child(IconWash {
+                icon_url,
+                surface: if hovered {
+                    colors::component_bg_hover()
+                } else {
+                    colors::component_bg()
+                },
+            })
             .child(
                 rect()
                     .vertical()
                     .width(Size::fill())
-                    .height(Size::flex(1.0))
-                    .padding(Gaps::new(10., 14., 12., 14.))
-                    .spacing(8.)
+                    .height(Size::fill())
+                    .layer(Layer::Relative(4))
+                    .padding(Gaps::new_all(CARD_PAD))
+                    .spacing(10.)
                     .content(Content::Flex)
+                    .child(header)
                     .child(
-                        // Takes what the install control leaves and clips, so a tall font or a
-                        // narrow card can never run the summary into the button
+                        // Takes what the footer leaves and clips, so a tall font or a narrow
+                        // card can never run the summary into the button
                         rect()
                             .width(Size::fill())
                             .height(Size::flex(1.0))
@@ -311,20 +302,22 @@ impl Component for PackageCard {
                             .child(
                                 label()
                                     .text(self.item.summary.clone())
-                                    .font_size(text_size(11.))
-                                    .line_height(1.45)
+                                    .font_size(text_size(12.))
+                                    .line_height(1.35)
                                     .max_lines(2)
                                     .text_overflow(TextOverflow::Ellipsis)
                                     .width(Size::fill())
                                     .color(colors::fg_primary().with_a(190)),
                             ),
                     )
-                    // Right edge, where list rows put it too
                     .child(
                         rect()
                             .horizontal()
                             .width(Size::fill())
-                            .main_align(Alignment::End)
+                            .height(Size::px(INSTALL_BUTTON_H))
+                            .main_align(Alignment::SpaceBetween)
+                            .cross_align(Alignment::Center)
+                            .child(downloads_row(self.item.downloads))
                             .child(InstallButton::new(
                                 &self.item,
                                 self.cluster_id,
@@ -336,6 +329,56 @@ impl Component for PackageCard {
                             )),
                     ),
             )
+    }
+}
+
+/// The project's own colors behind the top of its card, taken from its icon and faded into the
+/// card. Projects without an icon keep a plain card.
+#[derive(PartialEq)]
+struct IconWash {
+    icon_url: Option<String>,
+    /// The card's fill, which the colors fade into
+    surface: Color,
+}
+
+impl Component for IconWash {
+    fn render(&self) -> impl IntoElement {
+        // Glass cards already take color from what's behind them
+        let icon_url = self
+            .icon_url
+            .clone()
+            .filter(|_| !colors::active_theme().liquid_glass);
+        let query = use_cached_image(icon_url.clone(), WASH_EDGE);
+        let loaded = loaded_image(icon_url.as_deref(), &query);
+        let layer = || {
+            rect()
+                .position(Position::new_absolute().top(0.).left(0.))
+                .width(Size::fill())
+                .height(Size::px(WASH_H))
+                .interactive(false)
+        };
+        layer().maybe_child(loaded.map(|loaded| {
+            // Inside the card's border, so the outline stays whole
+            layer()
+                .margin(Gaps::new(1., 1., 0., 1.))
+                .corner_radius(CornerRadius::new_symmetric(rounded_px(7.), 0.))
+                .overflow(Overflow::Clip)
+                .child(
+                    layer().child(
+                        ImageViewer::new(loaded)
+                            .width(Size::fill())
+                            .height(Size::px(WASH_H))
+                            .aspect_ratio(AspectRatio::Max),
+                    ),
+                )
+                .child(
+                    layer().layer(Layer::Relative(2)).background(
+                        LinearGradient::new()
+                            .stop((self.surface.with_a(WASH_COVER), 0.))
+                            .stop((self.surface, 100.)),
+                    ),
+                )
+        }))
     }
 }
 

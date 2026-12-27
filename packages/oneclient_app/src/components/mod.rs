@@ -47,7 +47,7 @@ mod navbar;
 mod notifications;
 mod onedrive_warning;
 mod optional_mods_popup;
-mod overlay_popup;
+pub(crate) mod overlay_popup;
 pub(crate) use overlay_popup::{
     MountedDialog, mounted_dialogs, open_levels_revision, use_transient_escape,
 };
@@ -57,10 +57,11 @@ mod package_update_popup;
 mod pagination;
 mod pill_switch;
 mod player_model;
+mod pressable;
 mod progress_track;
 mod recents_row;
 mod release_migration_popup;
-mod screenshot_viewer;
+pub(crate) mod screenshot_viewer;
 mod scrollview;
 mod segmented_control;
 mod settings_files;
@@ -145,7 +146,7 @@ pub(crate) use package_row::{
     ROW_RADIUS, bundled_delete_action, card_description, card_surface, content_card_height,
     disable_request, grid_card, guard_disable, icon_box, joined_line, kebab_button, meta_size,
     on_secondary, package_icon, pill, remote_icon, row_line, row_surface, row_title, run_guarded,
-    set_enabled_action, toggle_action,
+    selection_mark, set_enabled_action, toggle_action, unpicked_veil,
 };
 pub use package_row::{
     CardLayout, CopyStatus, PackageEntry, PackageRow, github_badge, package_context_menu,
@@ -155,10 +156,13 @@ pub use package_update_popup::PackageUpdatePopup;
 pub use pagination::{Pagination, pager_width};
 pub use pill_switch::{SwitchSide, inset_border, pill_switch};
 pub use player_model::PlayerModel;
+pub use pressable::Pressable;
 pub use progress_track::progress_track;
 pub use recents_row::RecentsRow;
 pub use release_migration_popup::ReleaseMigrationPopup;
-pub use screenshot_viewer::{ScreenshotViewer, copy_screenshot, screenshot_context_menu};
+pub use screenshot_viewer::{
+    ConfirmScreenshotDelete, ScreenshotViewer, copy_screenshot, screenshot_context_menu,
+};
 pub(crate) use scrollview::SCROLLBAR_GUTTER;
 pub use scrollview::{LazySection, PageWheelInput, PrimaryList, ScrollArea, ScrollAreaCtx};
 pub(crate) use scrollview::{corrected_scroll, normalize_wheel_delta, reset_key_for};

@@ -6,7 +6,7 @@ use oneclient_events::Level;
 
 use crate::{
     components::{
-        Button, ButtonVariant, Icon, IconType, OverlayPopup, ScrollArea, popup_surface,
+        Button, ButtonVariant, Icon, IconType, OverlayPopup, Pressable, ScrollArea, popup_surface,
         progress_track,
     },
     hooks::{LinkConfirmState, use_dispatch, use_link_confirm, use_notifications_snapshot},
@@ -97,6 +97,8 @@ impl Component for NotificationPanel {
 #[derive(PartialEq)]
 struct NotifEntryRow {
     entry: InboxEntry,
+    /// Kept apart from the entry, which looks the same while its Undo runs
+    undo_running: bool,
     show_divider: bool,
     key: DiffKey,
 }
@@ -110,6 +112,7 @@ impl KeyExt for NotifEntryRow {
 impl NotifEntryRow {
     fn new(entry: InboxEntry, show_divider: bool) -> Self {
         Self {
+            undo_running: entry.undo_running(),
             entry,
             show_divider,
             key: DiffKey::None,
@@ -131,37 +134,40 @@ impl Component for NotifEntryRow {
         let mut hovered = use_state(|| false);
         let expanded = use_state(|| false);
 
-        let content = rect()
-            .horizontal()
-            .width(Size::fill())
-            .spacing(13.)
-            .cross_align(Alignment::Start)
-            .padding(Gaps::new_all(8.))
-            .corner_radius(rounded(8.))
-            .maybe(*hovered.read() && !has_actions, |el| {
-                el.background(colors::ghost_overlay_hover())
-            })
-            .on_pointer_enter(move |_| {
-                hovered.set(true);
-                enter_dispatch.mark_notification_read(id);
-            })
-            .on_pointer_leave(move |_| hovered.set(false))
-            .maybe(click_dismissable, |el| {
-                el.on_press(move |_| dispatch.dismiss_notification(id))
-            })
-            .child(
-                rect()
-                    .width(Size::px(32.))
-                    .height(Size::px(32.))
-                    .corner_radius(rounded(6.))
-                    .center()
-                    .child(
-                        Icon::new(icon_for(&entry))
-                            .size(24.)
-                            .color(level_color(&entry.level)),
-                    ),
-            )
-            .child(row_body(&entry, body_dispatch, confirm_link));
+        let content = Pressable::new(
+            rect()
+                .horizontal()
+                .width(Size::fill())
+                .spacing(13.)
+                .cross_align(Alignment::Start)
+                .padding(Gaps::new_all(8.))
+                .corner_radius(rounded(8.))
+                .maybe(*hovered.read() && !has_actions, |el| {
+                    el.background(colors::ghost_overlay_hover())
+                })
+                .on_pointer_enter(move |_| {
+                    hovered.set(true);
+                    enter_dispatch.mark_notification_read(id);
+                })
+                .on_pointer_leave(move |_| hovered.set(false))
+                .maybe(click_dismissable, |el| {
+                    el.on_press(move |_| dispatch.dismiss_notification(id))
+                })
+                .child(
+                    rect()
+                        .width(Size::px(32.))
+                        .height(Size::px(32.))
+                        .corner_radius(rounded(6.))
+                        .center()
+                        .child(
+                            Icon::new(icon_for(&entry))
+                                .size(24.)
+                                .color(level_color(&entry.level)),
+                        ),
+                )
+                .child(row_body(&entry, body_dispatch, confirm_link)),
+        )
+        .enabled(click_dismissable);
 
         rect()
             .vertical()
@@ -186,11 +192,14 @@ fn tasks_section(entry: &InboxEntry, mut expanded: State<bool>) -> impl IntoElem
         .width(Size::fill())
         .spacing(6.)
         .margin(Gaps::new(2., 0., 0., 44.))
-        .child(
+        .child(Pressable::new(
             rect()
                 .horizontal()
                 .cross_align(Alignment::Center)
                 .spacing(6.)
+                .padding(Gaps::new_symmetric(2., 4.))
+                .margin(Gaps::new(-2., 0., -2., -4.))
+                .corner_radius(rounded(6.))
                 .cursor(CursorIcon::Pointer)
                 .on_press(move |_| {
                     let now = !*expanded.peek();
@@ -209,7 +218,7 @@ fn tasks_section(entry: &InboxEntry, mut expanded: State<bool>) -> impl IntoElem
                         .font_size(text_size(11.))
                         .color(colors::fg_secondary()),
                 ),
-        );
+        ));
 
     if is_expanded {
         let mut list = rect().vertical().width(Size::fill()).spacing(4.);
@@ -395,6 +404,7 @@ fn row_extra(
 
     if !entry.actions.is_empty() {
         let id = entry.id;
+        let undo_running = entry.undo_running();
         let dismiss_dispatch = dispatch.clone();
 
         let mut row = rect()
@@ -409,6 +419,7 @@ fn row_extra(
                     .small()
                     .secondary()
                     .width(Size::flex(1.0))
+                    .enabled(!undo_running)
                     .text(t("oneclient.common.dismiss"))
                     .on_press(move |_| dismiss_dispatch.dismiss_notification(id)),
             );
@@ -420,7 +431,12 @@ fn row_extra(
                 Button::new()
                     .small()
                     .width(Size::flex(1.0))
-                    .text(action.label.clone())
+                    .enabled(!undo_running)
+                    .text(if undo_running {
+                        t("oneclient.actions.undo.running").to_string()
+                    } else {
+                        action.label.clone()
+                    })
                     .variant(if i == 0 {
                         ButtonVariant::Primary
                     } else {

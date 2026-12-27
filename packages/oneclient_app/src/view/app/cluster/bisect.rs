@@ -6,7 +6,7 @@ use oneclient_core::{
     ConflictReport,
 };
 
-use crate::components::{Button, Icon, IconType, OverlayPopup, ScrollArea, progress_track};
+use crate::components::{Button, Icon, IconType, OverlayPopup, ScrollArea, progress_track, Pressable};
 use freya::query::UseMutation;
 
 use crate::Route;
@@ -1104,7 +1104,7 @@ impl Component for BisectQuestion {
 
             let rows = off.into_iter().map(|(hash, name)| {
                 let selected = chosen.contains(&hash);
-                rect()
+                Pressable::new(rect()
                     .horizontal()
                     .width(Size::fill())
                     .cross_align(Alignment::Center)
@@ -1146,7 +1146,7 @@ impl Component for BisectQuestion {
                             .text_overflow(TextOverflow::Ellipsis)
                             .color(colors::fg_primary()),
                     )
-                    .into_element()
+                    ).into_element()
             });
 
             let keep = chosen.clone();

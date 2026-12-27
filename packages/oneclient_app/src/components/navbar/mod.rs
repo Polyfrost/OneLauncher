@@ -34,12 +34,6 @@ pub fn window_controls_with(foreground: Option<Color>, on_close: fn()) -> impl I
         });
     };
 
-    let maximize = |_| {
-        Platform::get().with_window(Platform::window_id(), |win| {
-            win.set_maximized(!win.is_maximized());
-        });
-    };
-
     let close = move |_| on_close();
 
     rect()
@@ -54,16 +48,51 @@ pub fn window_controls_with(foreground: Option<Color>, on_close: fn()) -> impl I
                 .child(Icon::new(IconType::Minus))
                 .on_press(minimize),
         )
-        .child(
-            navbar_button(foreground)
-                .tooltip(t("oneclient.components.navbar.maximize"))
-                .child(Icon::new(IconType::Maximize01).size(20.))
-                .on_press(maximize),
-        )
+        .child(MaximizeButton { foreground })
         .child(
             navbar_button(foreground)
                 .tooltip(t("oneclient.common.close"))
                 .child(Icon::new(IconType::X))
                 .on_press(close),
         )
+}
+
+/// Shows Restore while the window is maximized
+#[derive(PartialEq)]
+struct MaximizeButton {
+    foreground: Option<Color>,
+}
+
+impl Component for MaximizeButton {
+    fn render(&self) -> impl IntoElement {
+        let mut maximized = use_state(|| false);
+        // Dragging to the top edge or a system shortcut maximizes too, and every way resizes it
+        let size = *Platform::get().current_window().root_size.read();
+        use_side_effect_with_deps(&(size.width, size.height), move |_| {
+            Platform::get().with_window(Platform::window_id(), move |win| {
+                maximized.set_if_modified(win.is_maximized());
+            });
+        });
+
+        let (icon, name) = if maximized() {
+            (
+                IconType::Minimize01,
+                t("oneclient.components.navbar.restore"),
+            )
+        } else {
+            (
+                IconType::Maximize01,
+                t("oneclient.components.navbar.maximize"),
+            )
+        };
+        navbar_button(self.foreground)
+            .alt(name)
+            .tooltip(name)
+            .child(Icon::new(icon).size(20.))
+            .on_press(|_| {
+                Platform::get().with_window(Platform::window_id(), |win| {
+                    win.set_maximized(!win.is_maximized());
+                });
+            })
+    }
 }

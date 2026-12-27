@@ -7,7 +7,6 @@ use crate::components::cluster_menu::{
 use crate::components::{ART_PREVIEW_EDGE, ClusterContextMenu, ClusterMenuTarget, DynamicArt};
 use crate::i18n::{t, tf};
 use crate::theme::{colors, rounded, text_size};
-use crate::ui::border_all_color;
 use crate::utils::{GridSelection, ReleaseLine, line_art_key, line_title};
 
 /// Height used when the caller does not size the card from its column width
@@ -162,7 +161,6 @@ impl Component for VersionCard {
     fn render(&self) -> impl IntoElement {
         let mut hovering = use_state(|| false);
         let menu_at = use_state(|| None);
-        let mut card_width = use_state(|| 0.);
 
         let a11y_id = use_a11y();
         let focus = use_focus(a11y_id);
@@ -170,27 +168,23 @@ impl Component for VersionCard {
         let selected = self.selected;
         let hovered = *hovering.read();
         let keyboard = focus() == Focus::Keyboard;
-        let compact_caption = *card_width.read() < 210.;
-        let caption = if compact_caption && self.caption == "OneClient" && self.show_play {
-            ""
-        } else {
-            &self.caption
-        };
 
         // Selection is a brand ring around the whole card. Keyboard focus is a neutral ring
         // outside it, so a focused selection shows both instead of one hiding the other.
+        // PolyGlass shows the page through the frame, which a filled one would cut a box out of
+        let idle = if colors::active_theme().liquid_glass {
+            Color::TRANSPARENT
+        } else {
+            colors::page()
+        };
         let rim = if selected {
             colors::brand()
         } else if hovered {
             colors::component_border_hover()
         } else {
-            colors::page()
+            idle
         };
-        let outer = if keyboard {
-            colors::fg_strong()
-        } else {
-            colors::page()
-        };
+        let outer = if keyboard { colors::fg_strong() } else { idle };
         use_instance_menu_trigger(menu_at, self.menu.is_some(), self.on_press.clone())
             .key(self.key)
             .vertical()
@@ -234,15 +228,12 @@ impl Component for VersionCard {
                                 rect()
                                     .expanded()
                                     .corner_radius(rounded(COVER_RADIUS_PX - 3.))
-                                    .on_sized(move |e: Event<SizedEventData>| {
-                                        card_width.set_if_modified(e.area.width())
-                                    })
                                     .overflow(Overflow::Clip)
                                     .child(super::art_zoom::ArtZoom {
                                         highlighted: hovered || keyboard,
                                         art: self.art.clone().into_element(),
                                     })
-                                    .child(artwork_caption(&self.title, caption, self.count))
+                                    .child(artwork_caption(&self.title, &self.caption, self.count))
                                     .maybe_child(self.menu.as_ref().map(|target| {
                                         rect()
                                             .position(Position::new_absolute().right(8.).top(7.))
@@ -264,7 +255,7 @@ impl Component for VersionCard {
                                                 uses_bundles: self.uses_bundles,
                                                 name: self.play_name.clone(),
                                                 list: false,
-                                                reveal: true,
+                                                reveal: hovered || keyboard,
                                             })
                                     })),
                             ),
@@ -273,69 +264,73 @@ impl Component for VersionCard {
     }
 }
 
+const SHADE: Color = Color::from_rgb(8, 10, 14);
+const CAPTION_LEFT_PX: f32 = 13.;
+const CAPTION_BOTTOM_PX: f32 = 11.;
+const CORNER_SHADE_PX: f32 = 200.;
+const CORNER_ANGLE: f32 = 45.;
+/// Share of the cover the caption's shade reaches up from the bottom edge
+const SHADE_REACH: f32 = 0.62;
+
+/// Large title with one quiet line under it. Only the art behind the words is shaded.
 pub(super) fn artwork_caption(title: &str, detail: &str, count: usize) -> Rect {
-    let theme = colors::active_theme();
-    let (radius, opacity, line) = if theme.liquid_glass {
-        (13., 213, 1.25)
-    } else {
-        (6., 238, 1.)
-    };
-    let mut caption = paragraph()
-        .max_width(Size::fill())
-        .max_lines(1)
-        .text_overflow(TextOverflow::Ellipsis)
-        .font_size(text_size(14.))
-        .span(
-            Span::new(title.to_owned())
-                .font_weight(FontWeight::SEMI_BOLD)
-                .color(if theme.colors.light {
-                    colors::fg_primary()
-                } else {
-                    Color::WHITE
-                }),
-        );
     let count = (count > 1).then(|| tf("oneclient.components.version_card.instances", &[&count]));
-    for detail in std::iter::once(detail)
+    let detail = std::iter::once(detail)
         .chain(count.as_deref())
         .filter(|detail| !detail.is_empty())
-    {
-        caption = caption.span(
-            Span::new(format!(" \u{b7} {detail}"))
-                .font_size(text_size(12.))
-                .color(if theme.colors.light {
-                    colors::fg_secondary()
-                } else {
-                    Color::from_rgb(229, 232, 238)
-                }),
-        );
-    }
+        .collect::<Vec<_>>()
+        .join(" \u{b7} ");
+    let line = |text: String| {
+        label()
+            .text(text)
+            .width(Size::fill())
+            .max_lines(1)
+            .text_overflow(TextOverflow::Ellipsis)
+    };
 
     rect()
         .position(Position::new_absolute().left(0.).bottom(0.))
         .width(Size::fill())
-        .padding(Gaps::new(0., 48., 10., 9.))
-        .cross_align(Alignment::Start)
+        .height(Size::percent(SHADE_REACH * 100.))
+        .main_align(Alignment::End)
+        .padding(Gaps::new(0., 48., CAPTION_BOTTOM_PX, CAPTION_LEFT_PX))
+        .spacing(1.)
         .interactive(false)
         .layer(Layer::Relative(6))
+        .background(
+            LinearGradient::new()
+                .stop((SHADE.with_a(0), 0.))
+                .stop((SHADE.with_a(112), 48.))
+                .stop((SHADE.with_a(214), 100.)),
+        )
+        // Darkest in the corner the words sit in, so bright art stays bright beside them
         .child(
             rect()
-                .max_width(Size::fill())
-                .height(Size::px(26.))
-                .main_align(Alignment::Center)
-                .padding(Gaps::new_symmetric(0., 10.))
-                .corner_radius(rounded(radius))
-                .background(if theme.colors.light {
-                    colors::component_bg().with_a(opacity)
-                } else {
-                    Color::from_argb(opacity, 22, 24, 28)
-                })
-                .border(
-                    border_all_color(
-                        line,
-                        Color::from_argb(if theme.colors.light { 105 } else { 238 }, 9, 11, 14),
-                    )
-                    .alignment(BorderAlignment::Inner),
+                .position(
+                    Position::new_absolute()
+                        .left(-CAPTION_LEFT_PX)
+                        .bottom(-CAPTION_BOTTOM_PX),
                 )
-                .child(caption),
+                .width(Size::window_percent(100.))
+                .max_width(Size::px(CORNER_SHADE_PX))
+                .height(Size::px(CORNER_SHADE_PX * 0.5))
+                .layer(Layer::Relative(-1))
+                .background(
+                    LinearGradient::new()
+                        .angle(CORNER_ANGLE)
+                        .stop((SHADE.with_a(0), 66.))
+                        .stop((SHADE.with_a(176), 100.)),
+                ),
         )
+        .child(
+            line(title.to_owned())
+                .font_size(text_size(20.))
+                .font_weight(FontWeight::SEMI_BOLD)
+                .color(colors::on_media()),
+        )
+        .maybe_child((!detail.is_empty()).then(|| {
+            line(detail)
+                .font_size(text_size(12.))
+                .color(colors::on_media().with_a(214))
+        }))
 }

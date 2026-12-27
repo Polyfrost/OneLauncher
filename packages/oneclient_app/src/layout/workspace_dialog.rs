@@ -7,6 +7,7 @@ use crate::components::{Button, Icon, IconType, OverlayPopup};
 use crate::i18n::t;
 use crate::theme::{NAVBAR_HEIGHT_PX, colors, glass, rounded, rounded_px, text_size};
 
+use super::app_shell::PageBanner;
 use super::cluster_shell::{InstanceHeader, route_cluster};
 use super::settings_shell::route_tab;
 use crate::ui::{border_all_color, divider};
@@ -17,6 +18,8 @@ const ENTER_SHIFT_PX: f32 = 32.;
 const FRAME_RADIUS: f32 = 16.;
 pub(super) const CONTENT_TOP: f32 = 16.;
 pub(super) const PAGE_BACK_HEIGHT: f32 = 30.;
+/// Under the Back row on Browse, Versions and the mod pages
+pub(crate) const PAGE_TOP_GAP: f32 = 10.;
 /// Statistics centers its body at this width
 const STATISTICS_MAX_WIDTH: f32 = 1060.;
 
@@ -172,13 +175,21 @@ impl WorkspaceFrame {
             .corner_radius(rounded(radius))
             .overflow(Overflow::Clip);
         let surface = if theme.liquid_glass {
-            let page = colors::page().with_a(if theme.colors.light { 188 } else { 180 });
+            let page = colors::page().with_a(if theme.colors.light { 224 } else { 220 });
             let popup = colors::page_elevated().with_a(if theme.colors.light { 198 } else { 188 });
             let fill = colors::interpolate(popup, page, self.fullscreen_amount);
             glass::workspace_panel(surface, &theme, rounded_px(radius), fill)
         } else {
             surface.background(solid_surface(self.fullscreen_amount))
         };
+        // Always in the same slot, so a popup growing into a page never remounts its content
+        let banner = (self.fullscreen_amount > 0. && PageBanner::shown()).then_some(PageBanner);
+        let surface = surface.child(
+            rect()
+                .position(Position::new_absolute().left(-self.left).top(-self.top))
+                .opacity(self.fullscreen_amount)
+                .maybe_child(banner),
+        );
         surface.maybe(popup_amount > 0., |surface| {
             let border = colors::component_border();
             surface
@@ -273,8 +284,29 @@ pub(super) fn use_workspace_presentation_motion(
     (enabled && progress != target).then(|| smoothstep(progress))
 }
 
+/// Under the instance header. A full page has the banner there instead, so the line only keeps
+/// its slot.
+pub(super) fn header_divider(layout: WorkspaceLayout) -> Rect {
+    divider().maybe(layout.fullscreen, |divider| divider.opacity(0.))
+}
+
 pub(crate) fn page_gutter(width: f32) -> f32 {
     (width * 0.03).clamp(24., 40.)
+}
+
+/// The side gutter every full page shares, so Back and the content under it start on one line
+pub(crate) fn use_page_gutter() -> f32 {
+    page_gutter(Platform::get().current_window().root_size.read().width)
+}
+
+/// Back's own slot at the top of a page. The button's padding puts its arrow on the page's left
+/// edge
+pub(super) fn back_row(gutter: f32) -> Rect {
+    rect()
+        .width(Size::fill())
+        .horizontal()
+        .cross_align(Alignment::Center)
+        .padding(Gaps::new(0., 0., 0., gutter - 8.))
 }
 
 pub(super) fn close_button() -> Button {
@@ -382,16 +414,44 @@ pub(super) struct WorkspaceSurface {
     pub(super) content_opacity: f32,
 }
 
-/// Where toasts start: below the open workspace's header, so they never cover Close or Launch
-pub(crate) fn use_toast_top() -> f32 {
-    const GAP: f32 = 12.;
-    let fullscreen = crate::hooks::use_fullscreen_workspaces();
-    if WorkspaceDialog::for_route(&use_route::<Route>()).is_none() {
-        return NAVBAR_HEIGHT_PX + GAP;
-    }
-    let window = *Platform::get().current_window().root_size.read();
-    let layout = WorkspaceLayout::for_size(window.width, window.height, fullscreen);
-    layout.top + layout.header_height + GAP
+/// Raised while something keeps its own buttons in the window's bottom right corner
+#[derive(Clone, Copy)]
+struct ToastLift(State<f32>);
+
+pub(super) fn use_provide_toast_lift() {
+    let lift = use_state(|| 0f32);
+    use_provide_root_context(move || ToastLift(lift));
+}
+
+/// Keeps toasts at least `space` above the bottom for as long as this component is mounted
+pub(crate) fn use_lift_toasts(space: f32) {
+    let lift = use_hook(|| {
+        let lift = try_consume_context::<ToastLift>();
+        if let Some(ToastLift(mut lift)) = lift {
+            lift.set(space);
+        }
+        lift
+    });
+    use_drop(move || {
+        if let Some(ToastLift(mut lift)) = lift {
+            lift.set(0.);
+        }
+    });
+}
+
+/// Space under the toasts, so they never cover Close or Launch: on Versions they sit above the
+/// panel's Launch button, and over an open picture above its row of buttons.
+pub(crate) fn use_toast_bottom() -> f32 {
+    const EDGE: f32 = 24.;
+    const LAUNCH_ACTIONS: f32 = 112.;
+    let stack = crate::components::use_home_stack();
+    let lift = use_hook(try_consume_context::<ToastLift>).map_or(0., |lift| *lift.0.read());
+    let versions = match use_route::<Route>() {
+        Route::Clusters {} => true,
+        Route::Home {} => stack.is_some_and(|stack| *stack.on_versions.read()),
+        _ => false,
+    };
+    if versions { LAUNCH_ACTIONS } else { EDGE }.max(lift)
 }
 
 pub(crate) fn dismiss(origin: &Route) {
@@ -436,6 +496,39 @@ pub(super) struct WorkspacePage {
 #[derive(Clone, Copy)]
 struct WorkspacePresentationMode(State<bool>);
 
+const PAGE_SLIDE_PX: f32 = 40.;
+
+/// How far into an instance a page is: its tabs, adding content, then one project. 0 elsewhere.
+fn instance_depth(route: &Route) -> i8 {
+    match route {
+        Route::Browser {
+            in_instance: true, ..
+        } => 2,
+        Route::BrowserPackage {
+            in_instance: true, ..
+        } => 3,
+        route if route_cluster(route).is_some() => 1,
+        _ => 0,
+    }
+}
+
+/// The page Back returns to while it stays inside the instance, with its name
+fn use_inner_back(route: &Route, fullscreen: bool) -> Option<String> {
+    let previous = (fullscreen && instance_depth(route) > 1 && RouterContext::get().can_go_back())
+        .then(|| super::BackTrail::get().previous_workspace_page())
+        .flatten();
+    let cluster = crate::hooks::use_cluster(match &previous {
+        Some(page) => route_cluster(page).map_or(0, |(id, _)| id),
+        None => 0,
+    });
+    let previous = previous?;
+    Some(match cluster {
+        Some(cluster) => crate::utils::builtin_oneclient_title(&cluster)
+            .unwrap_or_else(|| cluster.display_name()),
+        None => previous.title(),
+    })
+}
+
 impl Component for WorkspacePage {
     fn render(&self) -> impl IntoElement {
         let mut mode = use_state(|| self.fullscreen);
@@ -443,10 +536,23 @@ impl Component for WorkspacePage {
         use_provide_context(|| WorkspacePresentationMode(mode));
         let window = *Platform::get().current_window().root_size.read();
         let layout = WorkspaceLayout::for_size(window.width, window.height, self.fullscreen);
-        let page = RoutedPage {
-            route: self.route.clone(),
-            covered: false,
-        };
+        let depth = instance_depth(&self.route);
+        let slide = crate::motion::use_menu_slide(&depth, |from, to| {
+            if *from == 0 || *to == 0 {
+                0.
+            } else {
+                PAGE_SLIDE_PX * f32::from(to - from).signum()
+            }
+        });
+        let page = crate::ui::entrance_motion_layer(
+            slide,
+            0.,
+            1.,
+            RoutedPage {
+                route: self.route.clone(),
+                covered: false,
+            },
+        );
         match &self.route {
             Route::Browser {
                 cluster_id,
@@ -465,12 +571,9 @@ impl Component for WorkspacePage {
                 .child(InstanceHeader {
                     cluster_id: *cluster_id,
                     // A full page already has a labelled Back that closes it
-                    show_back: RouterContext::get().can_go_back()
-                        && (!self.fullscreen || super::BackTrail::get().previous_is_workspace()),
+                    show_back: RouterContext::get().can_go_back() && !self.fullscreen,
                 })
-                .child(divider().maybe(layout.fullscreen, |divider| {
-                    divider.margin(Gaps::new_symmetric(0., layout.padding))
-                }))
+                .child(header_divider(layout))
                 .child(
                     rect()
                         .width(Size::fill())
@@ -494,6 +597,7 @@ impl Component for WorkspaceSurface {
         let backing = frame.with_navbar();
         let close = self.origin.clone();
         let back = close.clone();
+        let inner_back = use_inner_back(&self.route, self.fullscreen);
         // An ordinary popup plays its entrance once. A page returning to popup
         // mode already has a visible surface and must never replay that entrance.
         // After that the scrim simply follows the frame, lifting as it fills the window.
@@ -515,23 +619,27 @@ impl Component for WorkspaceSurface {
                 .height(Size::px(frame.height))
         };
         let body = body
+            // Clear of the banner's own layers
+            .layer(Layer::Relative(20))
             .vertical()
             .content(Content::Flex)
             .overflow(Overflow::Clip)
             .child(
-                rect()
-                    .width(Size::fill())
+                back_row(page_gutter(window.width))
                     .height(Size::px(PAGE_BACK_HEIGHT * amount))
                     .overflow(Overflow::Clip)
                     .opacity(page_chrome_opacity(amount))
-                    .horizontal()
-                    .cross_align(Alignment::Center)
-                    // The button's own padding puts its arrow on the page's left edge
-                    .padding(Gaps::new(0., 0., 0., page_gutter(window.width) - 8.))
                     // Invisible controls would still take Tab focus
-                    .maybe_child((page_chrome_opacity(amount) > 0.).then(|| {
-                        super::app_shell::back_button(&self.back_title, move || dismiss(&back))
-                    })),
+                    .maybe_child(
+                        (page_chrome_opacity(amount) > 0.).then(|| match &inner_back {
+                            Some(title) => super::app_shell::back_button(title, || {
+                                RouterContext::get().go_back()
+                            }),
+                            None => super::app_shell::back_button(&self.back_title, move || {
+                                dismiss(&back)
+                            }),
+                        }),
+                    ),
             )
             .child(
                 rect()
@@ -554,7 +662,7 @@ impl Component for WorkspaceSurface {
             );
         OverlayPopup::new()
             .page_mode(self.page_mode)
-            .under_navbar(frame.top.min(NAVBAR_HEIGHT_PX))
+            .under_navbar(frame.top.min(NAVBAR_HEIGHT_PX), backing.top)
             .overlay_level(7)
             .position(backing.position())
             .enter_shift(if progress.is_some() {
@@ -573,7 +681,7 @@ impl Component for WorkspaceSurface {
     }
 }
 
-fn statistics(layout: WorkspaceLayout, page: RoutedPage) -> Rect {
+fn statistics(layout: WorkspaceLayout, page: impl IntoElement) -> Rect {
     rect()
         .vertical()
         .content(Content::Flex)

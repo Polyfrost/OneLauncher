@@ -2,10 +2,13 @@ use freya::prelude::*;
 use freya::router::RouterContext;
 use oneclient_content::packages::ResolvedAlternative;
 
+use super::incompatible_install_popup::install_warning_title;
 use crate::components::{
     Button, Icon, IconType, Markdown, MarkdownStyle, OverlayPopup, ScrollArea, remote_icon,
 };
-use crate::hooks::{use_cached_image, use_dispatch, use_installs_snapshot};
+use crate::hooks::{
+    settled_or_loading, use_cached_image, use_clusters, use_dispatch, use_installs_snapshot,
+};
 use crate::i18n::{t, tf};
 use crate::routes::Route;
 use crate::state::FlaggedInstallPrompt;
@@ -28,6 +31,7 @@ impl Component for FlaggedInstallPopup {
     fn render(&self) -> impl IntoElement {
         let installs = use_installs_snapshot();
         let dispatch = use_dispatch();
+        let clusters = settled_or_loading(&use_clusters());
 
         let Some(prompt) = installs.flagged.front().cloned() else {
             return rect().into_element();
@@ -35,20 +39,33 @@ impl Component for FlaggedInstallPopup {
 
         let close = dispatch.clone();
 
+        let title = install_warning_title(
+            t("oneclient.components.flagged_install_popup.title"),
+            clusters.as_deref(),
+            prompt.cluster_id,
+            None,
+        );
+
         OverlayPopup::new()
+            // Its own dialog for each warning, so a held Enter can't also answer the next one
+            .key((prompt.cluster_id, prompt.version_id.clone()))
             .on_close(move |_| close.dismiss_flagged_install())
             .child(
                 rect()
                     .width(Size::window_percent(100.))
                     .height(Size::window_percent(100.))
                     .center()
-                    .child(dialog(prompt, dispatch)),
+                    .child(dialog(prompt, title, dispatch)),
             )
             .into_element()
     }
 }
 
-fn dialog(prompt: FlaggedInstallPrompt, dispatch: crate::Actions) -> impl IntoElement {
+fn dialog(
+    prompt: FlaggedInstallPrompt,
+    title: String,
+    dispatch: crate::Actions,
+) -> impl IntoElement {
     let description = if prompt.alternatives.is_empty() {
         tf(
             "oneclient.components.flagged_install_popup.description",
@@ -88,7 +105,7 @@ fn dialog(prompt: FlaggedInstallPrompt, dispatch: crate::Actions) -> impl IntoEl
                         )
                         .child(
                             label()
-                                .text(t("oneclient.components.flagged_install_popup.title"))
+                                .text(title)
                                 .font_size(text_size(16.))
                                 .font_weight(FontWeight::SEMI_BOLD)
                                 .color(colors::fg_primary()),

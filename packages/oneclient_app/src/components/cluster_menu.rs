@@ -19,6 +19,7 @@ pub struct ClusterMenuTarget {
     pub mod_tabs: bool,
     pub deletable: bool,
     uses_bundles: bool,
+    folder: Option<std::path::PathBuf>,
 }
 
 impl ClusterMenuTarget {
@@ -29,6 +30,7 @@ impl ClusterMenuTarget {
             mod_tabs: !cluster.lacks_mod_loader(),
             deletable: deletable && cluster.user_created,
             uses_bundles: cluster.uses_bundles(),
+            folder: cluster.dir().ok(),
         }
     }
 }
@@ -341,6 +343,17 @@ impl Component for OpenClusterMenu {
                 .separator();
         }
         context = instance_actions(context, cluster_id, target.mod_tabs);
+        if let Some(folder) = target.folder.clone() {
+            context = context.action(
+                IconType::Folder,
+                t("oneclient.components.button.open_folder"),
+                move |()| {
+                    if crate::utils::create_content_dir(&folder).is_ok() {
+                        crate::platform::open_path(&folder.to_string_lossy());
+                    }
+                },
+            );
+        }
         if can_delete {
             context = context.separator().danger_action(
                 IconType::Trash01,

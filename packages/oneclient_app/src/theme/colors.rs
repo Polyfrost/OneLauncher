@@ -261,11 +261,8 @@ pub fn on_art() -> Color {
 }
 
 pub fn on_art_secondary() -> Color {
-    if is_light() {
-        on_media().with_a(190)
-    } else {
-        fg_secondary()
-    }
+    // The muted grey would sink into bright artwork
+    on_art().with_a(if is_light() { 215 } else { 205 })
 }
 
 pub fn art_backdrop() -> Color {
@@ -443,16 +440,17 @@ pub fn danger() -> Color {
     Color::from_rgb(255, 68, 68)
 }
 
+/// Deeper than [`danger`] so white text stays readable on it
+pub fn danger_fill() -> Color {
+    Color::from_rgb(212, 44, 44)
+}
+
 pub fn danger_hover() -> Color {
-    Color::from_rgb(214, 52, 52)
+    Color::from_rgb(190, 36, 36)
 }
 
 pub fn danger_pressed() -> Color {
-    Color::from_rgb(255, 86, 86)
-}
-
-pub fn danger_disabled() -> Color {
-    Color::from_rgb(235, 48, 48)
+    Color::from_rgb(166, 30, 30)
 }
 
 pub fn success() -> Color {
@@ -464,27 +462,27 @@ fn code(dark: Rgb, light: Rgb) -> Color {
 }
 
 pub fn code_info() -> Color {
-    code((97, 175, 239), (30, 100, 200))
+    code((97, 175, 239), (24, 84, 172))
 }
 
 pub fn code_warn() -> Color {
-    code((229, 192, 123), (150, 95, 0))
+    code((229, 192, 123), (122, 76, 0))
 }
 
 pub fn code_error() -> Color {
-    code((224, 108, 117), (200, 45, 55))
+    code((224, 108, 117), (178, 34, 44))
 }
 
 pub fn code_debug() -> Color {
-    code((152, 195, 121), (55, 125, 45))
+    code((152, 195, 121), (38, 98, 32))
 }
 
 pub fn code_chat() -> Color {
-    code((198, 120, 221), (150, 50, 170))
+    code((198, 120, 221), (132, 40, 152))
 }
 
 pub fn code_muted() -> Color {
-    code((120, 128, 140), (95, 104, 118))
+    code((140, 148, 160), (78, 86, 99))
 }
 
 pub fn selection_bg() -> Color {

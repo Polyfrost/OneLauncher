@@ -4,8 +4,9 @@ use super::*;
 
 use oneclient_content::packages::types::GalleryImage;
 
-use crate::components::{Button, Icon, IconType, OverlayPopup};
-use crate::hooks::{loaded_image, query_is_busy, use_cached_image};
+use crate::components::screenshot_viewer as viewer;
+use crate::components::{Icon, IconType, OverlayPopup, Pressable};
+use crate::hooks::{loaded_image, query_error, query_is_busy, use_cached_image};
 use crate::i18n::{t, tf};
 use crate::theme::{colors, rounded, text_size};
 use crate::ui::{ImageFallbackExt, border_all_color, flow_grid, grid_columns_for_width};
@@ -40,6 +41,7 @@ impl Component for Gallery {
                 let key = image.url.clone();
                 GalleryTile {
                     image: image.clone(),
+                    idx,
                     on_open: (move |()| viewing.set(Some(idx))).into(),
                     key: DiffKey::None,
                 }
@@ -68,6 +70,7 @@ impl Component for Gallery {
 #[derive(PartialEq)]
 struct GalleryTile {
     image: GalleryImage,
+    idx: usize,
     on_open: EventHandler<()>,
     key: DiffKey,
 }
@@ -100,7 +103,7 @@ impl Component for GalleryTile {
                     .height(Size::fill())
                     .aspect_ratio(AspectRatio::Max)
                     .image_cover(ImageCover::Center)
-                    .fallback(broken_image(32.))
+                    .fallback(broken_image(32., colors::fg_secondary()))
                     .into_element()
             }))
             .maybe_child(loaded.map(|(url, bytes)| {
@@ -111,11 +114,11 @@ impl Component for GalleryTile {
                     .aspect_ratio(AspectRatio::Max)
                     .image_cover(ImageCover::Center)
                     .loading_placeholder(rect().into_element())
-                    .fallback(broken_image(32.))
+                    .fallback(broken_image(32., colors::fg_secondary()))
                     .into_element()
             }));
 
-        rect()
+        let tile = rect()
             .vertical()
             .width(Size::flex(1.0))
             .max_width(Size::px(MAX_COL_W))
@@ -153,6 +156,8 @@ impl Component for GalleryTile {
                         ),
                 )
             })
+            .a11y_alt(image_name(&self.image, self.idx));
+        Pressable::new(tile).over_content(10.)
     }
 }
 
@@ -174,6 +179,9 @@ impl Component for GalleryViewer {
 
         let idx = (*index.read()).min(len.saturating_sub(1));
         let query = use_cached_image(self.images.get(idx).map(|i| i.url.clone()), FULL_EDGE);
+
+        let shown = crate::components::overlay_popup::use_popup_intro();
+        crate::layout::use_lift_toasts(viewer::FOOTER_SPACE_PX);
 
         if len == 0 {
             return rect().into_element();
@@ -200,26 +208,45 @@ impl Component for GalleryViewer {
                     .child(
                         ImageViewer::new((url, bytes))
                             .aspect_ratio(AspectRatio::Min)
-                            .fallback(broken_image(48.)),
+                            .fallback(broken_image(48., colors::on_media())),
                     )
                     .into_element()
             }))
+            .maybe_child(query_error(&query).map(|_| broken_image(48., colors::on_media())))
             // A full-size fetch separate from the tile's cached copy a failed fetch is not loading
             .maybe_child(query_is_busy(&query).then(|| {
                 label()
                     .text(t("oneclient.browser.package.gallery.loading"))
                     .font_size(text_size(13.))
-                    .color(colors::fg_secondary())
+                    .color(colors::on_media())
                     .into_element()
             }));
 
+        // The same viewer as the instance screenshots: arrows beside the picture, name and Close
+        // under it
         OverlayPopup::new()
+            .enter_shift(0.)
             .on_close(move |_| scrim_close.call(()))
             .child(
                 rect()
+                    .vertical()
+                    .content(Content::Flex)
                     .width(Size::window_percent(100.))
                     .height(Size::window_percent(100.))
-                    .center()
+                    .background(Color::from_argb(
+                        (viewer::BACKDROP_ALPHA * shown) as u8,
+                        0,
+                        0,
+                        0,
+                    ))
+                    .opacity(shown)
+                    .padding(Gaps::new(
+                        viewer::TOP_PX,
+                        viewer::SIDE_PX,
+                        viewer::FOOTER_GAP_PX,
+                        viewer::SIDE_PX,
+                    ))
+                    .spacing(viewer::FOOTER_GAP_PX)
                     .on_press(move |_| backdrop_close.call(()))
                     .on_global_key_down(move |e: Event<KeyboardEventData>| match &e.key {
                         Key::Named(NamedKey::ArrowLeft) if idx > 0 => index.set(idx - 1),
@@ -228,108 +255,70 @@ impl Component for GalleryViewer {
                     })
                     .child(
                         rect()
-                            .vertical()
-                            .width(Size::window_percent(88.))
-                            .height(Size::window_percent(90.))
-                            .spacing(12.)
-                            .padding(Gaps::new_all(16.))
+                            .horizontal()
+                            .width(Size::fill())
+                            .height(Size::flex(1.0))
+                            .cross_align(Alignment::Center)
                             .content(Content::Flex)
-                            .child(header_row(&image, idx, len, move |_| close.call(())))
-                            .child(
-                                rect()
-                                    .width(Size::fill())
-                                    .height(Size::flex(1.0))
-                                    .horizontal()
-                                    .cross_align(Alignment::Center)
-                                    .content(Content::Flex)
-                                    .spacing(12.)
-                                    .overflow(Overflow::Clip)
-                                    .child(chevron_btn(IconType::ArrowLeft, has_prev, move |_| {
-                                        if idx > 0 {
-                                            index.set(idx - 1);
-                                        }
-                                    }))
-                                    .child(preview)
-                                    .child(chevron_btn(
-                                        IconType::ArrowRight,
-                                        has_next,
-                                        move |_| {
-                                            if idx + 1 < len {
-                                                index.set(idx + 1);
-                                            }
-                                        },
-                                    )),
-                            ),
-                    ),
+                            .spacing(viewer::ARROW_GAP_PX)
+                            .child(viewer::arrow_button(
+                                IconType::ArrowLeft,
+                                t("oneclient.common.previous"),
+                                has_prev,
+                                move |_| {
+                                    if idx > 0 {
+                                        index.set(idx - 1);
+                                    }
+                                },
+                            ))
+                            .child(preview)
+                            .child(viewer::arrow_button(
+                                IconType::ArrowRight,
+                                t("oneclient.common.next"),
+                                has_next,
+                                move |_| {
+                                    if idx + 1 < len {
+                                        index.set(idx + 1);
+                                    }
+                                },
+                            )),
+                    )
+                    .child(footer(&image, idx, len, move |_| close.call(()))),
             )
             .into_element()
     }
 }
 
-fn broken_image(size: f32) -> Element {
+fn image_name(image: &GalleryImage, idx: usize) -> String {
+    image
+        .title
+        .clone()
+        .unwrap_or_else(|| tf("oneclient.browser.package.gallery.image", &[&(idx + 1)]))
+}
+
+fn broken_image(size: f32, color: Color) -> Element {
     rect()
         .center()
         .width(Size::fill())
         .height(Size::fill())
-        .child(
-            Icon::new(IconType::FileX02)
-                .size(size)
-                .color(colors::fg_secondary()),
-        )
+        .child(Icon::new(IconType::FileX02).size(size).color(color))
         .into_element()
 }
 
-fn chevron_btn(
-    icon: IconType,
-    enabled: bool,
-    on_press: impl Into<EventHandler<Event<PressEventData>>>,
-) -> impl IntoElement {
-    let base = rect()
-        .width(Size::px(44.))
-        .height(Size::px(44.))
-        .center()
-        .corner_radius(rounded(22.));
-
-    if !enabled {
-        return base
-            .background(Color::from_argb(70, 0, 0, 0))
-            .on_press(|e: Event<PressEventData>| e.stop_propagation())
-            .child(
-                Icon::new(icon)
-                    .size(26.)
-                    .color(colors::on_media().with_a(90)),
-            )
-            .into_element();
-    }
-
-    let on_press: EventHandler<Event<PressEventData>> = on_press.into();
-    base.background(Color::from_argb(140, 0, 0, 0))
-        .cursor(CursorIcon::Pointer)
-        // The backdrop closes the viewer on any press that reaches it
-        .on_press(move |e: Event<PressEventData>| {
-            e.stop_propagation();
-            on_press.call(e);
-        })
-        .child(Icon::new(icon).size(26.).color(colors::on_media()))
-        .into_element()
-}
-
-fn header_row(
+fn footer(
     image: &GalleryImage,
     idx: usize,
     len: usize,
     on_close: impl Into<EventHandler<Event<PressEventData>>>,
 ) -> impl IntoElement {
-    let title = image
-        .title
-        .clone()
-        .unwrap_or_else(|| tf("oneclient.browser.package.gallery.image", &[&(idx + 1)]));
+    let title = image_name(image, idx);
 
     rect()
         .horizontal()
         .width(Size::fill())
         .content(Content::Flex)
         .cross_align(Alignment::Center)
+        .spacing(8.)
         .on_press(|e: Event<PressEventData>| e.stop_propagation())
         .child(
             rect()
@@ -339,10 +328,12 @@ fn header_row(
                 .child(
                     label()
                         .text(title)
+                        .width(Size::fill())
                         .font_size(text_size(15.))
                         .font_weight(FontWeight::SEMI_BOLD)
                         .max_lines(1)
-                        .color(colors::fg_primary()),
+                        .text_overflow(TextOverflow::Ellipsis)
+                        .color(colors::on_media()),
                 )
                 .maybe(len > 1, |el| {
                     el.child(
@@ -351,18 +342,20 @@ fn header_row(
                                 "oneclient.browser.package.gallery.position",
                                 &[&(idx + 1), &len],
                             ))
-                            .font_size(text_size(11.))
-                            .color(colors::fg_secondary()),
+                            .font_size(text_size(12.))
+                            .color(colors::on_media().with_a(190)),
                     )
                 }),
         )
         .child(
-            Button::new()
-                .ghost()
-                .icon()
-                .tooltip(t("oneclient.common.close"))
-                .on_press(on_close)
-                .child(Icon::new(IconType::XClose).size(18.)),
+            viewer::control_surface().child(
+                viewer::tool_button(
+                    IconType::XClose,
+                    t("oneclient.common.close"),
+                    colors::fg_primary(),
+                )
+                .on_press(on_close),
+            ),
         )
         .into_element()
 }

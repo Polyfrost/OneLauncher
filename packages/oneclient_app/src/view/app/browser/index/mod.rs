@@ -57,10 +57,10 @@ use skeletons::{SkeletonListRow, skeleton_grid_row};
 
 const SCROLLBAR_GUTTER: f32 = 18.;
 const CATEGORY_SIDEBAR_W: f32 = 196.;
-const CARD_H: f32 = 164.;
-/// Icon, title and provider band at the top of each card.
-const BANNER_H: f32 = 64.;
-const CARD_ICON: f32 = 44.;
+const CARD_H: f32 = 168.;
+/// Padding inside a card, and the size of its icon
+const CARD_PAD: f32 = 14.;
+const CARD_ICON: f32 = 48.;
 const MAX_CARD_W: f32 = 300.;
 const LIST_ROW_H: f32 = 78.;
 const GRID_SPACING: f32 = 12.;
@@ -70,6 +70,8 @@ const SEARCH_DEBOUNCE_MS: u64 = 250;
 const COMPACT_RESULTS_W: f32 = 620.;
 /// Breathing room under the last row, the lists run to the window edge instead of stopping at a dead band
 const SCROLL_END_INSET: f32 = 20.;
+/// Below this the toolbar has no room for the result count beside three filters
+const SUMMARY_RESULTS_W: f32 = 720.;
 const PAGER_BOTTOM_INSET: f32 = 10.;
 
 /// A picker trigger around its label: padding, the chevron and its gap, and a hair of slack
@@ -132,9 +134,10 @@ fn swap_provider_categories(
     parked.remove(&to).unwrap_or_default()
 }
 
-/// Only names the provider offers reach the search; until its list arrives the picks stand
-fn known_categories(selected: &[String], offered: &[String]) -> Vec<String> {
-    if offered.is_empty() {
+/// Only names the provider offers reach the search; until its list arrives the picks stand. If the
+/// list never does, they don't, as nothing shows them
+fn known_categories(selected: &[String], offered: &[String], loading: bool) -> Vec<String> {
+    if loading && offered.is_empty() {
         return selected.to_vec();
     }
     selected
@@ -409,8 +412,13 @@ impl Component for BrowserBody {
         let categories_query = use_package_categories(provider_id, content_type);
         let all_categories = category_list(&categories_query);
         // Hold the column while the list loads, give its space to the results if it never arrives
-        let category_column = !all_categories.is_empty() || query_is_busy(&categories_query);
-        let cats = known_categories(&selected_categories.read(), &all_categories);
+        let categories_loading = query_is_busy(&categories_query);
+        let category_column = !all_categories.is_empty() || categories_loading;
+        let cats = known_categories(
+            &selected_categories.read(),
+            &all_categories,
+            categories_loading,
+        );
         let side_filterable =
             content_type == ContentType::Mod && provider_id == ProviderId::Modrinth;
         let picked_side = (*side.read()).filter(|_| side_filterable);
@@ -661,13 +669,17 @@ impl Component for BrowserBody {
                 .into_element()
         };
 
+        let gutter = crate::layout::use_page_gutter();
+        // The filters take the whole row on a narrow window, so the count joins the page buttons
+        let summary_in_toolbar = results_width <= 0. || results_width >= SUMMARY_RESULTS_W;
         rect()
             .vertical()
             .width(Size::fill())
             .height(Size::fill())
             .overflow(Overflow::Clip)
-            .padding(Gaps::new(0., 40., 0., 40.))
-            .spacing(18.)
+            .padding(Gaps::new(crate::layout::PAGE_TOP_GAP, gutter, 0., gutter))
+            // A small window needs the height for results
+            .spacing(if summary_in_toolbar { 18. } else { 11. })
             .child(header(
                 &package_type,
                 Toolbar {
@@ -726,6 +738,11 @@ impl Component for BrowserBody {
                                 view_mode,
                                 results_width,
                                 label_widths,
+                                pages
+                                    .filter(|_| !pending && summary_in_toolbar)
+                                    .map(|pages| {
+                                        instance::result_summary(total, current_page, pages)
+                                    }),
                             ))
                             .maybe_child(ownership_failed.then(|| {
                                 rect()
@@ -767,6 +784,7 @@ impl Component for BrowserBody {
                                         total,
                                         pending,
                                         results_width - SCROLLBAR_GUTTER,
+                                        !summary_in_toolbar,
                                     ))
                             })),
                     ),
@@ -882,6 +900,7 @@ fn results_toolbar(
     view_mode: State<ViewLayout>,
     width: f32,
     label_widths: State<[f32; 3]>,
+    summary: Option<String>,
 ) -> impl IntoElement {
     let compact = width > 0. && width < COMPACT_RESULTS_W;
     let filter_w = if compact { 108. } else { 132. };
@@ -894,6 +913,8 @@ fn results_toolbar(
         .horizontal()
         .width(Size::fill())
         .height(Size::px(CONTROL_H))
+        // Ends where the cards do
+        .padding(Gaps::new(0., SCROLLBAR_GUTTER, 0., 0.))
         .cross_align(Alignment::Center)
         .spacing(CONTROL_GAP)
         .content(Content::Flex)
@@ -901,6 +922,36 @@ fn results_toolbar(
         .maybe_child(side.map(|_| label_probe(sides().map(|(_, text)| text), label_widths, 0)))
         .maybe_child(loader.map(|_| label_probe(loaders().map(|(_, text)| text), label_widths, 1)))
         .child(label_probe(sorts().map(|(_, text)| text), label_widths, 2))
+        // What was found on the left, how it's shown on the right
+        .child(
+            rect()
+                .width(Size::flex(1.))
+                .overflow(Overflow::Clip)
+                .maybe_child(summary.map(|summary| {
+                    label()
+                        .text(summary)
+                        .width(Size::fill())
+                        .max_lines(1)
+                        .text_overflow(TextOverflow::Ellipsis)
+                        .font_size(text_size(12.))
+                        .color(colors::fg_secondary())
+                })),
+        )
+        .maybe_child(loader.map(|loader| LoaderPicker {
+            loader,
+            width: loader_w,
+            height: CONTROL_H,
+        }))
+        .child(SortPicker {
+            sort,
+            width: sort_w,
+            height: CONTROL_H,
+        })
+        .maybe_child(side.map(|side| SidePicker {
+            side,
+            width: side_w,
+            height: CONTROL_H,
+        }))
         .child(
             SegmentedControl::new(view_mode)
                 .static_indicator()
@@ -918,21 +969,6 @@ fn results_toolbar(
                         .tooltip(t("oneclient.clusters.page.layout.grid")),
                 ),
         )
-        .maybe_child(loader.map(|loader| LoaderPicker {
-            loader,
-            width: loader_w,
-            height: CONTROL_H,
-        }))
-        .child(SortPicker {
-            sort,
-            width: sort_w,
-            height: CONTROL_H,
-        })
-        .maybe_child(side.map(|side| SidePicker {
-            side,
-            width: side_w,
-            height: CONTROL_H,
-        }))
 }
 
 fn side_label(current: Option<SearchSide>) -> &'static str {

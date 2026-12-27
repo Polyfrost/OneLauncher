@@ -35,11 +35,11 @@ impl Dropdown {
         focused: bool,
     ) -> Rect {
         let compact = matches!(&height, Size::Pixels(height) if height.get() < COMPACT_BELOW);
-        // One style everywhere: an outlined control on the component fill, label on the left
+        // One style everywhere: a filled control a step above the surface it sits on
         let trigger_bg = if hovered {
-            colors::component_bg_hover()
+            colors::component_bg_pressed()
         } else {
-            colors::component_bg()
+            colors::component_bg_hover()
         };
         let trigger_border = if focused {
             colors::brand()
@@ -154,6 +154,14 @@ impl Component for Dropdown {
         let on_select = self.on_select.clone();
         let checked = self.checked.clone();
         let multi = checked.is_some();
+        let checked = checked.unwrap_or_else(|| {
+            // Two Java installs can share a label, and then which one is selected can't be told
+            let unique = options.iter().filter(|o| **o == self.selected).count() == 1;
+            options
+                .iter()
+                .map(|option| unique && *option == self.selected)
+                .collect()
+        });
         let requested_open = open();
         let (is_open, escape) =
             super::overlay_popup::use_transient_escape(super::OVERLAY_MAX_LEVEL, requested_open);
@@ -163,21 +171,25 @@ impl Component for Dropdown {
             open.set(false);
         }
 
-        let intro = use_animation(|_| {
+        let mut unfold = use_animation(|_| {
             AnimNum::new(0., 1.)
-                .time(180)
+                .time(150)
                 .ease(Ease::Out)
                 .function(Function::Cubic)
         });
-        use_side_effect_with_deps(&is_open, move |&open| {
-            if open {
-                intro.run(AnimDirection::Forward);
+        // Started while rendering, so the first frame never shows the list already open
+        let mut was_open = use_state(|| false);
+        if *was_open.peek() != is_open {
+            was_open.set(is_open);
+            if is_open {
+                unfold.start();
             }
-        });
-        let slide = if super::overlay_popup::popup_animations_enabled() {
-            -6. * (1. - intro.read().value())
+        }
+        let animated = super::overlay_popup::popup_animations_enabled();
+        let unfolded = if is_open && animated {
+            unfold.read().value().clamp(0., 1.)
         } else {
-            0.
+            1.
         };
 
         if !is_open && list_area().is_some() {
@@ -189,10 +201,11 @@ impl Component for Dropdown {
             visible as f32 * OPTION_HEIGHT + visible.saturating_sub(1) as f32 * OPTION_SPACING;
 
         let menu_height = list_h + 8.;
+        let shown_height = menu_height * unfolded;
         let top = button_area().map_or(4., |button| {
             let space_below = window_logical_size().height - button.max_y();
             if menu_height + 4. > space_below && menu_height + 4. <= button.min_y() {
-                -(button.height() + menu_height + 4.)
+                -(button.height() + shown_height + 4.)
             } else {
                 4.
             }
@@ -253,8 +266,9 @@ impl Component for Dropdown {
                     rect()
                         .layer(Layer::Overlay)
                         .width(list_width)
-                        .position(Position::new_absolute().top(top + slide).left(0.))
-                        .content(Content::Fit)
+                        .position(Position::new_absolute().top(top).left(0.))
+                        .height(Size::px(shown_height))
+                        .overflow(Overflow::Clip)
                         .on_sized(move |e: Event<SizedEventData>| {
                             list_area.set_if_modified(Some(e.area));
                         })
@@ -270,15 +284,17 @@ impl Component for Dropdown {
                                         .children(options.into_iter().enumerate().map(
                                             |(idx, option)| {
                                                 let on_select = on_select.clone();
-                                                let checked = checked
-                                                    .as_ref()
-                                                    .map(|c| c.get(idx).copied().unwrap_or(false));
-                                                DropdownOption::new(option, checked, move |_| {
+                                                let checked =
+                                                    checked.get(idx).copied().unwrap_or(false);
+                                                DropdownOption::new(option, checked, move |e: Event<PressEventData>| {
                                                     if let Some(handler) = &on_select {
                                                         handler.call(idx);
                                                     }
                                                     if !multi {
                                                         open.set(false);
+                                                        if matches!(e.data(), PressEventData::Keyboard(_)) {
+                                                            a11y_id.request_focus();
+                                                        }
                                                     }
                                                 })
                                                 .into_element()
@@ -312,14 +328,14 @@ fn menu_surface(solid: bool) -> Rect {
 
 struct DropdownOption {
     text: String,
-    checked: Option<bool>,
+    checked: bool,
     on_press: EventHandler<Event<PressEventData>>,
 }
 
 impl DropdownOption {
     pub fn new(
         text: impl Into<String>,
-        checked: Option<bool>,
+        checked: bool,
         on_press: impl Into<EventHandler<Event<PressEventData>>>,
     ) -> Self {
         Self {
@@ -369,16 +385,10 @@ impl Component for DropdownOption {
                     .font_size(text_size(12.))
                     .color(colors::fg_primary()),
             )
-            .maybe_child(self.checked.map(|checked| {
-                rect()
-                    .width(Size::px(14.))
-                    .height(Size::px(14.))
-                    .maybe_child(checked.then(|| {
-                        Icon::new(IconType::Check)
-                            .size(14.)
-                            .color(colors::brand())
-                            .into_element()
-                    }))
+            .maybe_child(self.checked.then(|| {
+                Icon::new(IconType::Check)
+                    .size(14.)
+                    .color(colors::fg_primary())
                     .into_element()
             }))
     }

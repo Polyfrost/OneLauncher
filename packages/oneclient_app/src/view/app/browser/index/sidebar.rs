@@ -10,7 +10,7 @@ pub(super) const CATEGORY_SCROLLBAR_GUTTER: f32 = 14.;
 
 // Match the query even when a restored category is no longer offered by the provider.
 fn all_selected(selected: &[String], offered: &[String]) -> bool {
-    known_categories(selected, offered).is_empty()
+    known_categories(selected, offered, true).is_empty()
 }
 
 fn toggle_category(mut selected: State<Vec<String>>, category: &str) -> EventHandler<()> {
@@ -71,8 +71,8 @@ pub(super) fn category_heading() -> Rect {
             label()
                 .text(t("oneclient.browser.index.categories"))
                 .font_size(text_size(11.))
-                .font_weight(FontWeight::SEMI_BOLD)
-                .color(ClusterShell::workspace_rail_ink()),
+                .font_weight(FontWeight::MEDIUM)
+                .color(colors::fg_secondary()),
         )
 }
 

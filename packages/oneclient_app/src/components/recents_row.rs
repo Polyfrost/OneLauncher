@@ -359,8 +359,11 @@ fn recent_card_title(title: String, modpack: bool, hovered: bool, branded: bool)
                 .text_overflow(TextOverflow::Ellipsis)
                 .maybe(branded, |label| {
                     label
+                        // A narrow window has narrower cards. "1.21.11 OneClient" stays on one line
                         .font_size(text_size(if colors::active_theme().pixel_icons {
                             23.
+                        } else if crate::ui::window_logical_size().width < 1000. {
+                            23.5
                         } else {
                             27.
                         }))

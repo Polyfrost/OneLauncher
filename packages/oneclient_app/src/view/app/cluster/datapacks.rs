@@ -13,15 +13,16 @@ use crate::hooks::{
     use_dispatch, use_world_datapacks,
 };
 use crate::i18n::{t, tf};
-use crate::layout::cluster_content;
+use crate::layout::{ClusterShell, cluster_content};
 use crate::theme::colors;
 use crate::{Actions, Route};
 
 use super::cluster_not_found;
 use super::folder_list::{
-    CONTROL_H, CardIcon, FolderCard, confirm_dialog, content_box, content_empty, content_loading,
-    content_toolbar, layout_toggle, matches_search, notify_in_use, open_folder_action,
-    toolbar_action, toolbar_secondary, use_content_view, use_game_folder_in_use,
+    CONTROL_H, CardIcon, FolderCard, compact_selection, confirm_dialog, content_box, content_empty,
+    content_loading, content_toolbar, layout_toggle, matches_search, notify_in_use,
+    open_folder_action, selection_icon, toolbar_action, toolbar_secondary, use_content_view,
+    use_game_folder_in_use,
 };
 use super::package_manager::copy_list_button;
 
@@ -45,6 +46,9 @@ fn copy_datapack_list(dispatch: crate::Actions, packs: Rc<[DataPackInfo]>) -> El
 }
 
 const WORLD_PICKER_W: f32 = 180.;
+const WORLD_PICKER_WIDE_W: f32 = 240.;
+/// The pane width that fits the wider picker beside every other control
+const WORLD_PICKER_WIDE_PANE: f32 = 1040.;
 
 #[derive(PartialEq)]
 pub struct ClusterDataPacks {
@@ -208,7 +212,13 @@ impl Component for ClusterDataPacks {
         let picker_names = names.clone();
         let picker = Dropdown::new(world.clone(), names)
             .solid_menu()
-            .width(Size::px(WORLD_PICKER_W))
+            .width(Size::px(
+                if ClusterShell::workspace_pane_size().0 < WORLD_PICKER_WIDE_PANE {
+                    WORLD_PICKER_W
+                } else {
+                    WORLD_PICKER_WIDE_W
+                },
+            ))
             .height(Size::px(CONTROL_H))
             .leading(
                 Icon::new(IconType::Globe01)
@@ -230,10 +240,16 @@ impl Component for ClusterDataPacks {
             tf("oneclient.cluster.folder.tip.datapacks", &[&world]),
         ));
         let browse_world = world.clone();
+        let compact = compact_selection();
         controls.push(
-            toolbar_secondary(IconType::SearchMd, t("oneclient.common.browse"))
-                .on_press(move |_| browse(cluster_id, browse_world.clone(), remembered))
-                .into_element(),
+            // Leaves "Add" its label on one line in a narrow window
+            if compact {
+                selection_icon(IconType::SearchMd, t("oneclient.common.browse"))
+            } else {
+                toolbar_secondary(IconType::SearchMd, t("oneclient.common.browse"))
+            }
+            .on_press(move |_| browse(cluster_id, browse_world.clone(), remembered))
+            .into_element(),
         );
         controls.push(
             toolbar_action(IconType::Plus, t("oneclient.cluster.datapacks.add"))

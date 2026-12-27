@@ -1,6 +1,6 @@
 use freya::prelude::*;
 
-use crate::components::{Button, Icon, IconType, OverlayPopup, TextInput};
+use crate::components::{Button, Icon, IconType, OverlayPopup, Pressable, TextInput};
 use crate::i18n::t;
 use crate::theme::{NAVBAR_HEIGHT_PX, colors, rounded, text_size};
 use crate::ui::{EDGE_MARGIN, border_all_color, clamp_to_window, window_logical_size};
@@ -132,34 +132,37 @@ impl Component for ColorPicker {
             }
         };
 
-        let trigger = rect()
-            .horizontal()
-            .cross_align(Alignment::Center)
-            .spacing(12.)
-            .padding(Gaps::new_symmetric(8., 16.))
-            .corner_radius(rounded(8.))
-            .background(current)
-            .border(border_all_color(1., colors::component_border()))
-            .cursor(CursorIcon::Pointer)
-            .a11y_role(AccessibilityRole::Button)
-            .on_sized(move |e: Event<SizedEventData>| trigger_area.set_if_modified(e.area))
-            .on_press({
-                let mut close = close.clone();
-                move |_| {
-                    if open() {
-                        close();
-                    } else {
-                        open.set(true);
+        let trigger = Pressable::new(
+            rect()
+                .horizontal()
+                .cross_align(Alignment::Center)
+                .spacing(12.)
+                .padding(Gaps::new_symmetric(8., 16.))
+                .corner_radius(rounded(8.))
+                .background(current)
+                .border(border_all_color(1., colors::component_border()))
+                .cursor(CursorIcon::Pointer)
+                .a11y_role(AccessibilityRole::Button)
+                .on_sized(move |e: Event<SizedEventData>| trigger_area.set_if_modified(e.area))
+                .on_press({
+                    let mut close = close.clone();
+                    move |_| {
+                        if open() {
+                            close();
+                        } else {
+                            open.set(true);
+                        }
                     }
-                }
-            })
-            .child(Icon::new(IconType::Colors).size(18.).color(on_current))
-            .child(
-                label()
-                    .text(colors::format_hex(current))
-                    .font_size(text_size(12.))
-                    .color(on_current),
-            );
+                })
+                .child(Icon::new(IconType::Colors).size(18.).color(on_current))
+                .child(
+                    label()
+                        .text(colors::format_hex(current))
+                        .font_size(text_size(12.))
+                        .color(on_current),
+                ),
+        )
+        .outline(on_current);
 
         let popup = open().then(|| {
             let window = window_logical_size();

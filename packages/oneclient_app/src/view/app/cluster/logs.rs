@@ -25,6 +25,8 @@ use crate::utils::format_size;
 use super::cluster_not_found;
 use crate::hooks::use_cluster;
 const PICKER_ROW_H: f32 = 48.;
+/// Half of the picker, so the switch is as wide as the search under it
+const LOG_SWITCH_W: f32 = 150.;
 const PICKER_ROW_SPACING: f32 = 2.;
 const PICKER_LIST_MAX_H: f32 = 300.;
 const LOG_ACTION_SIZE: f32 = super::folder_list::CONTROL_H;
@@ -793,7 +795,7 @@ impl Component for LogPicker {
                             .child(
                                 SegmentedControl::new(category)
                                     .no_tint()
-                                    .equal_width(147.)
+                                    .equal_width(LOG_SWITCH_W)
                                     .segments(
                                         [Category::Logs, Category::CrashReports]
                                             .into_iter()

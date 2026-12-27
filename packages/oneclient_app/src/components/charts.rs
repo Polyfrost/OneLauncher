@@ -520,7 +520,7 @@ fn y_axis(max: i64, unit: ValueUnit, height: f32) -> Element {
             .max_lines(1)
             .width(Size::fill())
             .text_align(TextAlign::Right)
-            .color(colors::fg_secondary().with_a(160))
+            .color(crate::view::app::settings::readable_secondary())
     };
 
     rect()

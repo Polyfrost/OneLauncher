@@ -246,6 +246,7 @@ async fn retry_bundle_sync(state: Arc<LauncherState>) {
         .services
         .events
         .signal(oneclient_events::Signal::ClustersChanged);
+    crate::game::prefetch_bundle_updates_for_last_played(&state).await;
 }
 
 pub async fn shutdown(state: &LauncherState) {

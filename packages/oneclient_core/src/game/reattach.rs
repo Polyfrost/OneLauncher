@@ -1,7 +1,7 @@
 //! Games are spawned detached so sessions can outlive the launcher they are
 //! settled on the next start (rows with no `ended_at`)
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -11,7 +11,7 @@ use oneclient_db::models::UnfinishedSession;
 
 use crate::clusters::Cluster;
 use crate::game::launch::{Exit, GRACEFUL_STOP_TIMEOUT, SessionEnd, finalize_session};
-use crate::game::log_replay::{self, ServerSpan};
+use crate::game::log_replay::{self, LogReplay, ServerSpan};
 use crate::game::process::{force_kill, is_process_alive, request_close};
 use crate::game::session::SessionRecorder;
 use crate::game::tail::spawn_log_tail;
@@ -62,9 +62,12 @@ pub async fn recover_sessions(state: &Arc<LauncherState>) {
         readopt(state, cluster, session, started_at, pid).await;
     }
 
-    for (cluster, session, started_at) in dead {
-        reconcile(state, cluster, session, started_at).await;
-    }
+    let state = Arc::clone(state);
+    tokio::spawn(async move {
+        for (cluster, session, started_at) in dead {
+            reconcile(&state, cluster, session, started_at).await;
+        }
+    });
 }
 
 /// `None` means the session was closed out here and needs no further work
@@ -268,11 +271,8 @@ async fn reconcile(
     started_at: DateTime<Utc>,
 ) {
     let cluster_id = cluster.id;
-    let log = read_session_log(&cluster).await;
-
-    let replay = log
-        .as_ref()
-        .map(|log| log_replay::replay(&log.content, started_at))
+    let SessionLog { replay, modified } = read_session_log(&cluster, started_at)
+        .await
         .unwrap_or_default();
 
     let now = Utc::now().max(started_at);
@@ -285,11 +285,7 @@ async fn reconcile(
         .stopped_at
         .and_then(plausible)
         .or_else(|| replay.last_activity.and_then(plausible))
-        .or_else(|| {
-            log.as_ref()
-                .and_then(|log| log.modified)
-                .and_then(plausible)
-        })
+        .or_else(|| modified.and_then(plausible))
         .unwrap_or(started_at);
 
     tracing::info!(
@@ -315,7 +311,8 @@ async fn reconcile(
 
     // A cluster re-adopted moments ago may share this directory clearing it
     // mid-session would pull that game apart underneath it
-    let shared_dir_busy = state.games.dir_in_use_by(&cwd, Some(cluster_id)).is_some();
+    let shared_dir_busy = state.games.is_active(cluster_id)
+        || state.games.dir_in_use_by(&cwd, Some(cluster_id)).is_some();
     if shared_dir_busy {
         tracing::debug!(
             cluster_id,
@@ -418,14 +415,15 @@ async fn open_server_of(state: &Arc<LauncherState>, session_id: &str) -> Option<
         .map(|row| row.joined_at)
 }
 
+#[derive(Default)]
 struct SessionLog {
-    content: String,
+    replay: LogReplay,
     modified: Option<DateTime<Utc>>,
 }
 
 /// `cluster-output.log` is preferred it is truncated at every launch so it
 /// belongs to one session whereas `latest.log` may already have rotated
-async fn read_session_log(cluster: &Cluster) -> Option<SessionLog> {
+async fn read_session_log(cluster: &Cluster, started_at: DateTime<Utc>) -> Option<SessionLog> {
     let mut candidates: Vec<PathBuf> = Vec::new();
     if let Ok(path) = oneclient_cluster::logs::cluster_output_log(cluster) {
         candidates.push(path);
@@ -435,22 +433,24 @@ async fn read_session_log(cluster: &Cluster) -> Option<SessionLog> {
     }
 
     for path in candidates {
-        match read_log(&path).await {
-            Some(log) if !log.content.trim().is_empty() => return Some(log),
-            _ => continue,
+        if let Some(log) = read_log(path, started_at).await {
+            return Some(log);
         }
     }
 
     None
 }
 
-async fn read_log(path: &Path) -> Option<SessionLog> {
-    let content = polyio::read_to_string(path).await.ok()?;
-    let modified = polyio::stat(path)
-        .await
-        .ok()
-        .and_then(|meta| meta.modified().ok())
-        .map(DateTime::<Utc>::from);
-
-    Some(SessionLog { content, modified })
+async fn read_log(path: PathBuf, started_at: DateTime<Utc>) -> Option<SessionLog> {
+    tokio::task::spawn_blocking(move || {
+        let file = std::fs::File::open(&path).ok()?;
+        let meta = file.metadata().ok().filter(|meta| meta.len() > 0)?;
+        Some(SessionLog {
+            replay: log_replay::replay(std::io::BufReader::new(file), started_at),
+            modified: meta.modified().ok().map(DateTime::<Utc>::from),
+        })
+    })
+    .await
+    .ok()
+    .flatten()
 }

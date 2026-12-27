@@ -218,6 +218,22 @@ pub struct LazySection {
     pub count: usize,
 }
 
+/// A row the lazy lists hand back while scrolling. Freya never sees two event handlers as equal, so
+/// it would render every mounted row again on each step. The same row is the same allocation.
+struct ReusedRow(Rc<Element>);
+
+impl PartialEq for ReusedRow {
+    fn eq(&self, other: &Self) -> bool {
+        Rc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl Component for ReusedRow {
+    fn render(&self) -> impl IntoElement {
+        (*self.0).clone()
+    }
+}
+
 enum LazyRow {
     Header(usize),
     Items {
@@ -483,7 +499,7 @@ impl ScrollArea {
                             rect()
                                 .width(Size::fill())
                                 .height(Size::px(item_height))
-                                .child(render(index)),
+                                .child(ReusedRow(Rc::new(render(index)))),
                         )
                         .into_element()
                 });
@@ -615,7 +631,7 @@ impl ScrollArea {
                             rect()
                                 .width(Size::fill())
                                 .height(Size::px(header_height))
-                                .child(render_header(section)),
+                                .child(ReusedRow(Rc::new(render_header(section)))),
                         )
                         .into_element(),
                     LazyRow::Items {
@@ -634,7 +650,7 @@ impl ScrollArea {
                         for idx in start..start + cols {
                             let cell = rect().width(Size::flex(1.0)).height(Size::px(item_height));
                             items = items.child(if idx < end {
-                                cell.child(render(idx))
+                                cell.child(ReusedRow(Rc::new(render(idx))))
                             } else {
                                 cell
                             });

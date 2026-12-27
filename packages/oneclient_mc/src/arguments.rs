@@ -60,14 +60,10 @@ pub fn java_arguments(
         parsed.push(classpaths.to_string());
     }
 
+    drop_unsupported_flags(&mut parsed, java_major);
+
     let mut custom = split_custom_args(&custom_args);
-    custom.retain(|arg| {
-        let supported = flag_supported(arg, java_major);
-        if !supported {
-            tracing::warn!(arg = %arg, java_major, "dropping a JVM argument this Java does not recognise");
-        }
-        supported
-    });
+    drop_unsupported_flags(&mut custom, java_major);
 
     parsed.extend(performance_flags(
         java_major,
@@ -169,13 +165,24 @@ fn is_collector_flag(arg: &str) -> bool {
     arg.starts_with("-XX:") && COLLECTORS.iter().any(|name| arg.contains(name))
 }
 
-const FLAG_JAVA_RANGE: [(&str, RangeInclusive<u32>); 2] = [
+const FLAG_JAVA_RANGE: [(&str, RangeInclusive<u32>); 3] = [
     (
         "UseCompactObjectHeaders",
         COMPACT_HEADERS_MIN_JAVA..=u32::MAX,
     ),
     ("ZGenerational", ZGC_MIN_JAVA..=25),
+    ("UseBASE64Intrinsics", 11..=u32::MAX),
 ];
+
+fn drop_unsupported_flags(args: &mut Vec<String>, java_major: u32) {
+    args.retain(|arg| {
+        let supported = flag_supported(arg, java_major);
+        if !supported {
+            tracing::warn!(arg = %arg, java_major, "dropping a JVM argument this Java does not recognise");
+        }
+        supported
+    });
+}
 
 fn flag_supported(arg: &str, java_major: u32) -> bool {
     let Some(flag) = arg.strip_prefix("-XX:") else {
@@ -1232,6 +1239,40 @@ mod tests {
         )
         .unwrap();
         assert!(!args.contains(&"-XX:+UseCompactObjectHeaders".to_string()));
+    }
+
+    #[test]
+    fn loader_flags_newer_than_the_java_are_dropped() {
+        let loader_jvm: Vec<interfrost::api::minecraft::Argument> = serde_json::from_str(
+            r#"["-Dfabric.gameVersion=1.8.9", "-XX:+UnlockDiagnosticVMOptions", "-XX:-UseBASE64Intrinsics"]"#,
+        )
+        .unwrap();
+        let natives = std::env::temp_dir();
+        let launch = |java_major| {
+            java_arguments(
+                Some(&loader_jvm),
+                &natives,
+                &natives,
+                "/libs/fabric-loader.jar",
+                "1.8.9",
+                2048,
+                String::new(),
+                "amd64",
+                java_major,
+            )
+            .unwrap()
+        };
+        let flag = "-XX:-UseBASE64Intrinsics".to_string();
+
+        for java_major in [8, 10] {
+            let args = launch(java_major);
+            assert!(!args.contains(&flag), "java {java_major}");
+            assert!(args.contains(&"-Dfabric.gameVersion=1.8.9".to_string()));
+            assert!(args.contains(&"-XX:+UnlockDiagnosticVMOptions".to_string()));
+        }
+        for java_major in [11, 25] {
+            assert!(launch(java_major).contains(&flag), "java {java_major}");
+        }
     }
 
     #[test]

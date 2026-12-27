@@ -4,11 +4,9 @@ use oneclient_common::domain::GameLoader;
 use oneclient_core::clusters::{CreateClusterOptions, ResetClaim, ResetReport, reset_cluster};
 use oneclient_db::models::ClusterKind;
 
-/// The data folder and the reset claims are shared by the whole process
 static RESETS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 const COPY: &str = ".oneclient/last_good/config/a.json";
-const UNRESTORED: &str = ".oneclient/unrestored/config/b.json";
 
 fn write(root: &Path, name: &str) {
     let path = root.join(name);
@@ -36,10 +34,9 @@ async fn reset(kind: ClusterKind) -> (std::path::PathBuf, ResetReport) {
         .unwrap();
     assert_eq!(cluster.uses_dedicated_dir(), kind != ClusterKind::OneClient);
     let game_dir = cluster.game_dir().unwrap();
-    for name in ["config/a.json", COPY, UNRESTORED] {
+    for name in ["config/a.json", COPY] {
         write(&game_dir, name);
     }
-    // Every cluster folder has something to move so there is always a backup
     write(&cluster.dir().unwrap(), "leftover.txt");
 
     let claim = ResetClaim::take(cluster.id).unwrap();
@@ -53,11 +50,10 @@ async fn a_dedicated_cluster_takes_its_kept_settings_into_the_backup() {
     let (game_dir, report) = reset(ClusterKind::Modded).await;
     let backup = report.backup_dir.unwrap();
 
-    for name in ["config/a.json", COPY, UNRESTORED] {
+    for name in ["config/a.json", COPY] {
         assert!(holds(&backup, name), "{name}");
     }
     assert!(!game_dir.join(".oneclient/last_good").exists());
-    assert!(!game_dir.join(".oneclient/unrestored").exists());
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -65,7 +61,7 @@ async fn a_shared_game_dir_keeps_its_kept_settings() {
     let (game_dir, report) = reset(ClusterKind::OneClient).await;
     let backup = report.backup_dir.unwrap();
 
-    for name in ["config/a.json", COPY, UNRESTORED] {
+    for name in ["config/a.json", COPY] {
         assert!(holds(&game_dir, name), "{name}");
         assert!(!backup.join(name).exists(), "{name}");
     }

@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 
 use oneclient_common::domain::ContentType;
 
-use super::last_good::{Restore, Restorer};
+use super::last_good::Restorer;
 
 const PROBE_LEN: usize = 4096;
 
@@ -104,21 +104,16 @@ fn sweep_dir(root: &Path, recurse: bool, mut restorer: Option<&mut Restorer>) ->
             continue;
         }
 
-        let restored = restorer
+        if restorer
             .as_deref_mut()
-            .map_or(Restore::NoCopy, |restorer| restorer.restore(&path));
-        match restored {
-            Restore::Restored => {
-                swept.restored += 1;
-                tracing::warn!(
-                    file = %path.display(),
-                    "restored the last good copy of a file zero-filled by an unclean shutdown"
-                );
-                continue;
-            }
-            // Still zero-filled so the next launch tries again
-            Restore::Failed => continue,
-            Restore::NoCopy => {}
+            .is_some_and(|restorer| restorer.restore(&path))
+        {
+            swept.restored += 1;
+            tracing::warn!(
+                file = %path.display(),
+                "restored the last good copy of a file zero-filled by an unclean shutdown"
+            );
+            continue;
         }
 
         match fs::remove_file(&path) {

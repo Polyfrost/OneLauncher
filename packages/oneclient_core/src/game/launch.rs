@@ -1010,13 +1010,11 @@ pub(crate) async fn finalize_session(
             .send();
     }
 
-    // A failed wait does not prove the game is gone so its files may still change
     if !matches!(end.outcome, Exit::Failed(_)) {
         let state = Arc::clone(state);
         let game_dir = cwd.to_path_buf();
         tokio::spawn(async move {
             crate::game::last_good::keep_copies(&game_dir, move |dir| {
-                // Closed on shutdown, and the process stays up until this returns
                 !state.services.db.is_closed()
                     && state.games.dir_in_use_by(dir, None).is_none()
                     && !state.games.is_dir_syncing(dir)

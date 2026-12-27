@@ -1,8 +1,3 @@
-//! Copies of the player's settings taken after each exit
-//!
-//! Windows can bring recently written files back full of zero bytes after a
-//! hard stop, and by then the values only exist here
-
 use std::fs;
 use std::io::{ErrorKind, Read, Write};
 use std::path::{Component, Path, PathBuf};
@@ -16,18 +11,12 @@ use super::heal::probed_files;
 
 pub(crate) const COPIES_DIR: &str = ".oneclient/last_good";
 
-/// An empty file here marks a copy that could not be restored, the next exit
-/// moves the copy over it instead of replacing it
-pub(crate) const UNRESTORED_DIR: &str = ".oneclient/unrestored";
-
 const RETRY_DELAY: Duration = Duration::from_millis(100);
 const RETRIES_PER_FILE: u32 = 5;
-/// Shared by the whole launch so a disk that fails every file costs 2 seconds
 const RETRIES_PER_LAUNCH: u32 = 20;
 
 static COPYING: Mutex<()> = Mutex::new(());
 
-/// `idle` is asked before every file so a new launch stops the copying
 #[tracing::instrument(skip(idle), level = "debug")]
 pub(crate) async fn keep_copies(game_dir: &Path, idle: impl Fn(&Path) -> bool + Send + 'static) {
     let game_dir = game_dir.to_path_buf();
@@ -50,8 +39,7 @@ fn copy_changed(game_dir: &Path, idle: impl Fn() -> bool) -> usize {
     }
 
     let copies = game_dir.join(COPIES_DIR);
-    let unrestored = game_dir.join(UNRESTORED_DIR);
-    drop_orphans(game_dir, &copies, &unrestored);
+    drop_orphans(game_dir, &copies);
 
     let mut copied = 0;
     let mut files = 0;
@@ -78,12 +66,7 @@ fn copy_changed(game_dir: &Path, idle: impl Fn() -> bool) -> usize {
         files += 1;
         bytes += meta.len();
 
-        match copy_if_changed(
-            &source,
-            &copies.join(relative),
-            &unrestored.join(relative),
-            &meta,
-        ) {
+        match copy_if_changed(&source, &copies.join(relative), &meta) {
             Ok(true) => copied += 1,
             Ok(false) => {}
             Err(err) => {
@@ -108,12 +91,7 @@ fn settings_files(game_dir: &Path) -> Vec<PathBuf> {
     files
 }
 
-fn copy_if_changed(
-    source: &Path,
-    copy: &Path,
-    unrestored: &Path,
-    meta: &fs::Metadata,
-) -> std::io::Result<bool> {
+fn copy_if_changed(source: &Path, copy: &Path, meta: &fs::Metadata) -> std::io::Result<bool> {
     let modified = meta.modified()?;
     if fs::metadata(copy).is_ok_and(|kept| {
         kept.len() == meta.len() && kept.modified().is_ok_and(|at| at == modified)
@@ -130,22 +108,11 @@ fn copy_if_changed(
     }
 
     if fs::read(copy).is_ok_and(|kept| kept == bytes) {
-        clear_mark(unrestored);
-        // Mods that save on every exit would otherwise cost a flush each
         fs::File::options()
             .write(true)
             .open(copy)?
             .set_modified(modified)?;
         return Ok(false);
-    }
-
-    if is_marked(unrestored) && copy.exists() {
-        fs::rename(copy, unrestored)?;
-        tracing::warn!(
-            file = %source.display(),
-            kept = %unrestored.display(),
-            "kept the settings that could not be restored"
-        );
     }
 
     if let Some(parent) = copy.parent() {
@@ -157,13 +124,6 @@ fn copy_if_changed(
         let _ = fs::remove_file(&staged);
     }
     placed.map(|()| true)
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum Restore {
-    Restored,
-    NoCopy,
-    Failed,
 }
 
 pub(super) struct Restorer<'a> {
@@ -179,28 +139,19 @@ impl<'a> Restorer<'a> {
         }
     }
 
-    /// `damaged` is left as it was unless this returns [`Restore::Restored`]
-    pub(super) fn restore(&mut self, damaged: &Path) -> Restore {
+    pub(super) fn restore(&mut self, damaged: &Path) -> bool {
         let Ok(relative) = damaged.strip_prefix(self.game_dir) else {
-            return Restore::NoCopy;
+            return false;
         };
         let copy = self.game_dir.join(COPIES_DIR).join(relative);
-        let unrestored = self.game_dir.join(UNRESTORED_DIR).join(relative);
 
         let mut attempts = 0;
         loop {
             match put_back(&copy, damaged) {
-                Ok(true) => {
-                    clear_mark(&unrestored);
-                    return Restore::Restored;
-                }
-                Ok(false) => return Restore::NoCopy,
+                Ok(restored) => return restored,
                 Err(err) if attempts == RETRIES_PER_FILE || self.retries == 0 => {
                     tracing::warn!(file = %damaged.display(), error = %err, "could not restore a kept copy");
-                    if let Err(err) = mark(&unrestored) {
-                        tracing::warn!(file = %unrestored.display(), error = %err, "could not protect a kept copy");
-                    }
-                    return Restore::Failed;
+                    return false;
                 }
                 Err(_) => {
                     attempts += 1;
@@ -212,8 +163,6 @@ impl<'a> Restorer<'a> {
     }
 }
 
-/// `false` when there is no usable copy. Not flushed since the copy stays and
-/// the launch is waiting on this
 fn put_back(copy: &Path, damaged: &Path) -> std::io::Result<bool> {
     let bytes = match fs::read(copy) {
         Ok(bytes) if !is_blank(&bytes) => bytes,
@@ -224,7 +173,6 @@ fn put_back(copy: &Path, damaged: &Path) -> std::io::Result<bool> {
     let permissions = fs::metadata(damaged)?.permissions();
     let staged = stage(damaged, &bytes, fs::metadata(copy)?.modified()?, false)?;
 
-    // Windows refuses to rename over a read-only file
     if cfg!(windows) && permissions.readonly() {
         let mut writable = permissions.clone();
         #[allow(clippy::permissions_set_readonly_false)]
@@ -239,24 +187,6 @@ fn put_back(copy: &Path, damaged: &Path) -> std::io::Result<bool> {
     placed.map(|()| true)
 }
 
-fn mark(unrestored: &Path) -> std::io::Result<()> {
-    if let Some(parent) = unrestored.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    fs::File::create(unrestored).map(drop)
-}
-
-fn is_marked(unrestored: &Path) -> bool {
-    fs::metadata(unrestored).is_ok_and(|meta| meta.is_file() && meta.len() == 0)
-}
-
-fn clear_mark(unrestored: &Path) {
-    if is_marked(unrestored) {
-        let _ = fs::remove_file(unrestored);
-    }
-}
-
-/// The kept timestamp is how the next exit tells that nothing changed
 fn stage(
     target: &Path,
     bytes: &[u8],
@@ -280,9 +210,7 @@ fn is_blank(bytes: &[u8]) -> bool {
     bytes.iter().all(|&b| b == 0)
 }
 
-/// A missing settings folder is not proof that its files were deleted, so their
-/// copies stay
-fn drop_orphans(game_dir: &Path, copies: &Path, unrestored: &Path) {
+fn drop_orphans(game_dir: &Path, copies: &Path) {
     let mut dirs = vec![copies.to_path_buf()];
     let mut seen = Vec::new();
 
@@ -310,7 +238,7 @@ fn drop_orphans(game_dir: &Path, copies: &Path, unrestored: &Path) {
                 Ok(meta) => !meta.is_file(),
                 Err(err) => err.kind() == ErrorKind::NotFound,
             };
-            if gone && !is_marked(&unrestored.join(relative)) {
+            if gone {
                 let _ = fs::remove_file(&copy);
             }
         }
@@ -338,7 +266,6 @@ mod tests {
         fs::write(path, bytes).unwrap();
     }
 
-    /// Every write gets its own timestamp however coarse the file system's are
     fn rewrite(dir: &ScratchDir, name: &str, bytes: &[u8]) {
         let path = dir.join(name);
         let before = fs::metadata(&path).unwrap().modified().unwrap();
@@ -351,7 +278,6 @@ mod tests {
             .unwrap();
     }
 
-    /// What NTFS leaves after a hard stop: the size and time are right, the data is not
     fn zero(dir: &ScratchDir, name: &str) {
         let path = dir.join(name);
         let meta = fs::metadata(&path).unwrap();
@@ -505,56 +431,23 @@ mod tests {
         );
     }
 
-    /// Stands in for a copy that cannot be put back: nothing can be staged in a
-    /// read-only folder
-    #[cfg(unix)]
-    fn lock_dir(dir: &ScratchDir, name: &str, locked: bool) {
-        use std::os::unix::fs::PermissionsExt;
-        let mode = if locked { 0o555 } else { 0o755 };
-        fs::set_permissions(dir.join(name), fs::Permissions::from_mode(mode)).unwrap();
-    }
-
-    #[cfg(unix)]
     #[tokio::test]
-    async fn a_failed_restore_leaves_the_file_and_works_on_the_next_launch() {
+    async fn a_file_that_cannot_be_restored_is_removed() {
         let dir = ScratchDir::new("last-good-failed");
-        write(&dir, "config/a.json", b"good");
-        copy_changed(dir.path(), || true);
-        zero(&dir, "config/a.json");
-
-        lock_dir(&dir, "config", true);
-        assert_eq!(clear_zeroed_files(dir.path()).await, 0);
-        lock_dir(&dir, "config", false);
-        assert_eq!(fs::read(dir.join("config/a.json")).unwrap(), [0; 4]);
-
-        assert_eq!(copy_changed(dir.path(), || true), 0);
-        assert_eq!(clear_zeroed_files(dir.path()).await, 1);
-        assert_eq!(fs::read(dir.join("config/a.json")).unwrap(), b"good");
-        assert!(tree(&dir.join(UNRESTORED_DIR)).is_empty());
-    }
-
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn defaults_written_after_a_failed_restore_do_not_replace_the_good_copy() {
-        let dir = ScratchDir::new("last-good-defaults");
         write(&dir, "config/a.json", b"good");
         write(&dir, "config/b.json", b"good");
         copy_changed(dir.path(), || true);
         zero(&dir, "config/a.json");
         zero(&dir, "config/b.json");
-        lock_dir(&dir, "config", true);
-        clear_zeroed_files(dir.path()).await;
-        lock_dir(&dir, "config", false);
+        let unreadable = dir.join(COPIES_DIR).join("config/a.json");
+        fs::remove_file(&unreadable).unwrap();
+        fs::create_dir(&unreadable).unwrap();
 
-        rewrite(&dir, "config/a.json", b"defaults");
-        fs::remove_file(dir.join("config/b.json")).unwrap();
-        for contents in [&b"defaults"[..], b"played on"] {
-            rewrite(&dir, "config/a.json", contents);
-            assert_eq!(copy_changed(dir.path(), || true), 1);
-            assert_eq!(copies(&dir)["config/a.json"], contents);
-            assert_eq!(copies(&dir)["config/b.json"], b"good");
-            assert_eq!(tree(&dir.join(UNRESTORED_DIR))["config/a.json"], b"good");
-        }
+        assert_eq!(clear_zeroed_files(dir.path()).await, 2);
+        assert_eq!(
+            tree(&dir.join("config")),
+            BTreeMap::from([("b.json".to_string(), b"good".to_vec())])
+        );
     }
 
     #[test]
@@ -568,7 +461,7 @@ mod tests {
         };
 
         for _ in 0..2 {
-            assert_eq!(restorer.restore(&dir.join("options.txt")), Restore::Failed);
+            assert!(!restorer.restore(&dir.join("options.txt")));
             assert_eq!(restorer.retries, 0);
         }
     }

@@ -14,7 +14,7 @@ use oneclient_events::GroupedProgressChild;
 
 use crate::bundles::{BundlesManager, enabled_bundle_projects};
 use crate::ctx::ContentCtx;
-use crate::error::ContentResult;
+use crate::error::{ContentError, ContentResult};
 use crate::packages::dependencies::{
     ResolvedDependency, resolve_one, resolves_dependencies, supports_game_version,
 };
@@ -108,6 +108,8 @@ pub struct ReleaseMigrationPlan {
     pub dependencies: Vec<ReleaseMigrationDependency>,
     pub unavailable: Vec<ReleaseMigrationSkip>,
     pub unreachable: bool,
+    /// The projects the target had when this was planned, which its dependencies leave out
+    pub present: HashSet<String>,
 }
 
 impl ReleaseMigrationPlan {
@@ -452,6 +454,7 @@ async fn plan_release_migration_cached(
         dependencies: evaluation.dependencies,
         unavailable: evaluation.unavailable,
         unreachable: evaluation.unreachable,
+        present,
     };
 
     plan.packages
@@ -553,13 +556,14 @@ async fn evaluate_candidates(
 }
 
 /// What is left to install of a reviewed plan: the chosen packages and the dependencies they
-/// need, without anything the instance gained since. Nothing is resolved again, so the user
-/// gets the builds the dialog listed. The caller holds the instance and package mutation
-/// guards from here through the installs.
+/// need, without anything the instance gained since. Fails if the instance lost something since,
+/// such as to an Undo, as a dependency could be missing from the plan. Nothing is resolved again,
+/// so the user gets the builds the dialog listed. The caller holds the instance guard from here
+/// through the installs, and the package mutation guard for this check and then for each package.
 pub async fn pending_release_migration(
     cluster_id: i64,
     mut packages: Vec<ReleaseMigrationPackage>,
-    planned: &[ReleaseMigrationDependency],
+    plan: Option<&ReleaseMigrationPlan>,
     bundles: &BundlesManager,
     ctx: &ContentCtx,
 ) -> ContentResult<(
@@ -567,8 +571,15 @@ pub async fn pending_release_migration(
     Vec<ReleaseMigrationDependency>,
 )> {
     let present = target_projects(cluster_id, bundles, ctx).await?;
+    if plan.is_some_and(|plan| !plan.present.is_subset(&present)) {
+        return Err(ContentError::InvalidData {
+            reason: "The instance lost a project the plan counted on".into(),
+        });
+    }
     packages.retain(|package| !present.contains(&package.project_id));
-    let dependencies = needed_dependencies(planned, &packages, &present);
+    let dependencies = plan.map_or_else(Vec::new, |plan| {
+        needed_dependencies(&plan.dependencies, &packages, &present)
+    });
     Ok((packages, dependencies))
 }
 

@@ -45,6 +45,8 @@ impl Actions {
             .await;
 
             if !report.removed.is_empty() {
+                // A plan made before this may count on what was just removed
+                actions.replan_migrations_into(cluster_id);
                 crate::hooks::invalidate_cluster_content_queries().await;
                 state
                     .services

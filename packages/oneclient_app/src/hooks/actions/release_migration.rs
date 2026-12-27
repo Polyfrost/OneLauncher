@@ -211,6 +211,7 @@ fn fake_plan(source_cluster_id: i64, target_cluster_id: i64) -> ReleaseMigration
     ReleaseMigrationPlan {
         source_cluster_id,
         target_cluster_id,
+        present: Default::default(),
         dependencies: vec![fake_dependency(
             "Fabric API",
             "P7dR8mSH",
@@ -367,6 +368,13 @@ impl Actions {
 
     pub fn set_migration_direction(&self, direction: MigrationDirection) {
         self.edit_migration_prompt(|prompt| prompt.direction = direction);
+    }
+
+    /// Works out the open dialog's plan again after its target instance lost something
+    pub(super) fn replan_migrations_into(&self, cluster_id: i64) {
+        self.edit_migration_prompt(|prompt| {
+            prompt.plans.retain(|(_, target), _| *target != cluster_id);
+        });
     }
 
     fn edit_migration_prompt(&self, edit: impl FnOnce(&mut ReleaseMigrationPrompt)) {

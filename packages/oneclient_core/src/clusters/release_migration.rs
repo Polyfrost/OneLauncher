@@ -712,14 +712,9 @@ pub async fn migrate_release_packages_with(
 
     let mutation = oneclient_content::packages::package_mutation_guard().await;
     // A failed check returns here, which leaves the offer for the next start.
-    let (packages, dependencies) = pending_release_migration(
-        target.id,
-        packages,
-        plan.map_or(&[], |plan| &plan.dependencies),
-        state.bundles.as_ref(),
-        &content,
-    )
-    .await?;
+    let (packages, dependencies) =
+        pending_release_migration(target.id, packages, plan, state.bundles.as_ref(), &content)
+            .await?;
     // The waits above can outlast a launch, and the dialog that blocks this has closed by now
     if crate::busy::is_launching(target.id) || state.games.is_active(target.id) {
         return Err(oneclient_content::ContentError::InvalidData {

@@ -264,9 +264,11 @@ impl Component for PanelHeader {
                     .width(Size::flex(1.0))
                     .height(Size::px(36.))
             }))
-            .maybe_child(windowed.then(|| {
-                window_controls_with(None, super::window::close_chat_window).into_element()
-            }))
+            .maybe_child(
+                windowed
+                    .then(|| window_controls_with(None, super::window::close_chat_window))
+                    .flatten(),
+            )
             .maybe_child(status_menu().then(|| {
                 StatusMenu {
                     trigger: status_area,

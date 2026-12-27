@@ -2392,6 +2392,8 @@
   "oneclient.settings.developer.compat_only.title": "Compatible content only",
   "oneclient.settings.developer.debug_page.description": "View the debug page.",
   "oneclient.settings.developer.debug_page.title": "Debug Page",
+  "oneclient.settings.developer.hide_title_bar_buttons.description": "Hide the minimize, maximize and close buttons. Useful with tiling window managers.",
+  "oneclient.settings.developer.hide_title_bar_buttons.title": "Hide Title Bar Buttons",
   "oneclient.settings.developer.log_console.description": "Stream the launcher's logs in a separate window. Nothing is captured while it is closed.",
   "oneclient.settings.developer.log_console.title": "Log Console",
   "oneclient.settings.developer.log_debug.description": "WARNING! This requires a restart to apply. Logs out debug info.",

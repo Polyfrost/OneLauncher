@@ -21,7 +21,7 @@ impl Component for OnboardingNavbar {
                     .padding(Gaps::new_symmetric(0., 24.))
                     .child(logo())
                     .child(rect().width(Size::flex(1.0)).height(Size::fill()))
-                    .child(window_controls()),
+                    .maybe_child(window_controls()),
             )
             .child(
                 rect()

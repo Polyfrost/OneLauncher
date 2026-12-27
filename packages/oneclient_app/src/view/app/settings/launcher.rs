@@ -55,6 +55,11 @@ impl Component for SettingsLauncher {
             move || v
         });
 
+        let incompatible_warning = use_state({
+            let v = !settings.skip_incompatible_install_warning;
+            move || v
+        });
+
         let launch_behaviour = use_state({
             let v = settings.launch_behaviour;
             move || v
@@ -94,6 +99,7 @@ impl Component for SettingsLauncher {
             let tray = *show_tray_icon.read();
             let behaviour = *launch_behaviour.read();
             let game_log = *open_game_log.read();
+            let warn_incompatible = *incompatible_warning.read();
             if *first.peek() {
                 first.set(false);
                 return;
@@ -106,6 +112,7 @@ impl Component for SettingsLauncher {
                 next.show_tray_icon = tray;
                 next.launch_behaviour = behaviour;
                 next.open_game_log_on_launch = game_log;
+                next.skip_incompatible_install_warning = !warn_incompatible;
             });
         });
 
@@ -210,6 +217,16 @@ impl Component for SettingsLauncher {
                     toggle(show_tray_icon),
                     show_tray_icon,
                     defaults.show_tray_icon,
+                ),
+            ))
+            .child(settings_row(
+                IconType::AlertTriangle,
+                t("oneclient.settings.launcher.incompatible_warning.title"),
+                t("oneclient.settings.launcher.incompatible_warning.description"),
+                resettable(
+                    toggle(incompatible_warning),
+                    incompatible_warning,
+                    !defaults.skip_incompatible_install_warning,
                 ),
             ))
             .child(section_header(t(

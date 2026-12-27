@@ -94,6 +94,8 @@ pub struct LauncherSettings {
     pub seen_versions: Vec<String>,
     pub seen_changelog_version: Option<String>,
     pub acknowledged_disable_warnings: Vec<String>,
+    /// Install content made for another version or loader without asking first
+    pub skip_incompatible_install_warning: bool,
     pub pending_release_migrations: Vec<String>,
     pub modrinth_api_key: Option<String>,
     pub curseforge_api_key: Option<String>,
@@ -178,6 +180,7 @@ impl Default for LauncherSettings {
             seen_versions: Vec::new(),
             seen_changelog_version: None,
             acknowledged_disable_warnings: Vec::new(),
+            skip_incompatible_install_warning: false,
             pending_release_migrations: Vec::new(),
             modrinth_api_key: None,
             curseforge_api_key: None,

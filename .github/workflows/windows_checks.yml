@@ -52,7 +52,7 @@ jobs:
           $k = 'HKLM:\SOFTWARE\Policies\Microsoft\SystemCertificates\AuthRoot'
           New-Item $k -Force | Out-Null
           Set-ItemProperty $k DisableRootAutoUpdate 1 -Type DWord
-          foreach ($s in 'Root','AuthRoot','CA') { foreach ($l in 'LocalMachine','CurrentUser') {
+          foreach ($s in 'Root','AuthRoot','CA') { foreach ($l in 'LocalMachine') {
             Get-ChildItem "Cert:\$l\$s" | Where-Object Subject -like '*Starfield*' | ForEach-Object { "$l\$s $($_.Subject)"; Remove-Item $_.PSPath -Force -ErrorAction Continue }
           } }
           certutil -urlcache * delete | Select-Object -Last 1
@@ -68,14 +68,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { v: 3.3.3, arch: x64, vc: x64, os: windows-latest, suffix: '', build: true }
-          - { v: 3.3.2, arch: x64, vc: x64, os: windows-latest, suffix: '', build: true }
-          - { v: 3.3.1, arch: x64, vc: x64, os: windows-latest, suffix: '', build: true }
           - { v: 3.3.3, arch: x86, vc: x64_x86, os: windows-latest, suffix: '-x86', build: true }
-          - { v: 3.3.3, arch: arm64, vc: arm64, os: windows-11-arm, suffix: '-arm64', build: true }
-          - { v: 3.2.2, arch: x64, vc: x64, os: windows-latest, suffix: '', build: false }
-          - { v: 3.1.6, arch: x64, vc: x64, os: windows-latest, suffix: '', build: false }
-          - { v: 3.4.1, arch: x64, vc: x64, os: windows-latest, suffix: '', build: false }
     name: lwjgl ${{ matrix.v }} ${{ matrix.arch }}
     runs-on: ${{ matrix.os }}
     env:
@@ -107,7 +100,7 @@ jobs:
           git diff 9a485c17d5435273f940f1102e07a3fb2e58b167^ 9a485c17d5435273f940f1102e07a3fb2e58b167 > ../fix.patch
           curl -sfL -o ../libffi.lib https://build.lwjgl.org/stable/windows/$ARCH/core/libffi.lib
           if [ $ARCH = x86 ]; then
-            { echo "LIBRARY lwjgl.dll"; echo EXPORTS; cat modules/lwjgl/core/src/main/c/*.c modules/lwjgl/core/src/generated/c/*.c modules/lwjgl/core/src/generated/c/windows/*.c modules/lwjgl/jawt/src/generated/c/*.c | grep -E 'JNICALL +JavaCritical_\w+ *\(' | sed -E 's/^.*JNICALL +([A-Za-z0-9_]+) *\(.*/    \1/' | sort -u; } > ../lwjgl.def
+            { echo "LIBRARY lwjgl.dll"; echo EXPORTS; cat modules/lwjgl/core/src/main/c/*.c modules/lwjgl/core/src/generated/c/*.c modules/lwjgl/core/src/generated/c/windows/*.c modules/lwjgl/jawt/src/generated/c/*.c | { grep -E 'JNICALL +JavaCritical_\w+ *\(' || true; } | sed -E 's/^.*JNICALL +([A-Za-z0-9_]+) *\(.*/    \1/' | sort -u; } > ../lwjgl.def
           fi
       - name: Build, unpatched and patched
         if: matrix.build

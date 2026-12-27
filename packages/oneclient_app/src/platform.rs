@@ -561,7 +561,9 @@ pub mod fit {
         if !super::on_x11(window) {
             return None;
         }
-        let monitor = window.current_monitor()?;
+        let monitor = window
+            .current_monitor()
+            .filter(|monitor| monitor.size().width > 1)?;
         let screen = Area {
             position: monitor.position(),
             size: monitor.size(),

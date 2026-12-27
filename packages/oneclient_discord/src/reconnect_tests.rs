@@ -38,7 +38,7 @@ fn a_restarted_discord_gets_the_presence_back() {
         read_frame(&mut second)
     });
 
-    let mut worker = Worker::new(true);
+    let mut worker = Worker::new(true, Box::new(|| {}));
     worker.publish();
     assert!(worker.connected);
     assert_eq!(worker.poll_interval(), LIVENESS_POLL);

@@ -2,9 +2,10 @@ use std::sync::{Arc, OnceLock};
 
 use arc_swap::ArcSwap;
 use bytes::{Bytes, BytesMut};
-use futures_util::TryStreamExt;
+use futures_util::stream::BoxStream;
+use futures_util::{StreamExt, TryStreamExt};
 use oneclient_events::EventBus;
-use reqwest::header::HeaderMap;
+use reqwest::header::{HeaderMap, RANGE};
 use reqwest::{ClientBuilder, Response, StatusCode};
 use serde::de::DeserializeOwned;
 use tokio::sync::Semaphore;
@@ -12,8 +13,8 @@ use tokio::sync::Semaphore;
 use crate::config::NetConfig;
 use crate::error::{RequestError, body_snippet};
 use crate::request::HttpRequest;
-use crate::response::{ResponseExt, ResponseOptions};
-use crate::resume::{PieceMemory, resumable_body, send_first};
+use crate::response::{ResponseOptions, with_progress};
+use crate::resume::{PieceMemory, full_length, resumable_body, send_first};
 
 const READ_TIMEOUT: std::time::Duration = if cfg!(test) {
     std::time::Duration::from_secs(4)
@@ -104,6 +105,17 @@ fn client_builder() -> ClientBuilder {
     #[cfg(test)]
     let builder = builder.tls_danger_accept_invalid_certs(true);
     builder
+}
+
+/// A response whose body carries on over a new connection when it stalls
+pub struct ResumableResponse {
+    /// Of the whole body, also when it started as a partial answer
+    pub status: StatusCode,
+    pub headers: HeaderMap,
+    pub url: String,
+    /// Of the whole body
+    pub content_length: Option<u64>,
+    pub body: BoxStream<'static, Result<Bytes, RequestError>>,
 }
 
 #[derive(Clone)]
@@ -290,22 +302,21 @@ impl RequestClient {
         options: ResponseOptions,
         events: &EventBus,
     ) -> Result<(), RequestError> {
-        let res = self.send(request).await?;
+        let res = self.send_resumable(request).await?;
 
         // Without this an error body is written to disk under the requested file's name
-        let status = res.status();
-        if !status.is_success() {
-            let url = res.url().to_string();
-            let bytes = res.bytes().await?;
+        if !res.status.is_success() {
+            let bytes = read_all(res.body).await.unwrap_or_default();
             return Err(RequestError::HttpStatus {
-                status: status.as_u16(),
-                url,
+                status: res.status.as_u16(),
+                url: res.url,
                 snippet: body_snippet(&bytes),
             });
         }
 
-        let size_hint = res.content_length();
-        let http_stream = res.stream(options, events).await?;
+        let size_hint = res.content_length;
+        let total = size_hint.unwrap_or(0).max(1);
+        let http_stream = with_progress(res.body, total, options, events);
         let http_stream = std::pin::pin!(http_stream);
 
         polyio::write_stream(dest, http_stream, size_hint).await?;
@@ -337,6 +348,47 @@ impl RequestClient {
         })
     }
 
+    /// [`Self::send`] for a body that, on a GET, carries on from where it
+    /// stopped over a new connection when the network freezes. Only a body
+    /// whose `ETag` stays the same is continued
+    pub async fn send_resumable(
+        &self,
+        request: impl Into<HttpRequest>,
+    ) -> Result<ResumableResponse, RequestError> {
+        self.send_reading(request.into(), true).await
+    }
+
+    async fn send_reading(
+        &self,
+        request: HttpRequest,
+        resume: bool,
+    ) -> Result<ResumableResponse, RequestError> {
+        let resume = resume
+            .then(|| request.request.try_clone())
+            .flatten()
+            .map(|retry| HttpRequest {
+                request: retry,
+                options: request.options.clone(),
+            });
+        let ranged = request.request.headers().contains_key(RANGE);
+        let res = match resume {
+            Some(_) => send_first(self, request, false).await?,
+            None => self.send(request).await?,
+        };
+        // A first piece from `send_first`, continued to the whole body below
+        let status = match res.status() {
+            StatusCode::PARTIAL_CONTENT if resume.is_some() && !ranged => StatusCode::OK,
+            status => status,
+        };
+        Ok(ResumableResponse {
+            status,
+            headers: res.headers().clone(),
+            url: res.url().to_string(),
+            content_length: full_length(&res),
+            body: resumable_body(self, resume, res, false).boxed(),
+        })
+    }
+
     /// [`Self::send`] stops retrying once the headers land so a body cut off
     /// after that is retried here. Only idempotent requests are, as the server
     /// has already acted on the cut-off one
@@ -358,31 +410,10 @@ impl RequestClient {
                 None
             };
 
-            let resume = next.as_ref().and_then(|next| {
-                Some(HttpRequest {
-                    request: next.request.try_clone()?,
-                    options: next.options.clone(),
-                })
-            });
-            let res = match resume {
-                Some(_) => send_first(self, request, false).await?,
-                None => self.send(request).await?,
-            };
-            // A first piece from `send_first`, continued to the whole body below
-            let status = match res.status() {
-                StatusCode::PARTIAL_CONTENT if resume.is_some() => StatusCode::OK,
-                status => status,
-            };
-            let headers = res.headers().clone();
-            let url = res.url().to_string();
-            let body = resumable_body(self, resume, res, false)
-                .try_fold(BytesMut::new(), |mut body, chunk| async move {
-                    body.extend_from_slice(&chunk);
-                    Ok(body)
-                })
-                .await;
-            match body {
-                Ok(bytes) => return Ok((status, headers, url, bytes.freeze())),
+            let res = self.send_reading(request, next.is_some()).await?;
+            let (status, headers, url) = (res.status, res.headers, res.url);
+            match read_all(res.body).await {
+                Ok(bytes) => return Ok((status, headers, url, bytes)),
                 Err(_) if !status.is_success() => {
                     return Ok((status, headers, url, Bytes::new()));
                 }
@@ -427,6 +458,18 @@ impl RequestClient {
 
         self.send_as(request).await
     }
+}
+
+async fn read_all(
+    body: BoxStream<'static, Result<Bytes, RequestError>>,
+) -> Result<Bytes, RequestError> {
+    let body = body
+        .try_fold(BytesMut::new(), |mut body, chunk| async move {
+            body.extend_from_slice(&chunk);
+            Ok(body)
+        })
+        .await?;
+    Ok(body.freeze())
 }
 
 #[cfg(test)]

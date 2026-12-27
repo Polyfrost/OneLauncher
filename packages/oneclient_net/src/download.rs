@@ -1504,6 +1504,10 @@ mod tests {
         range_etag: &'static str,
         thaw: Duration,
         head_delay: Duration,
+        /// Where the first connection pauses for `thaw` and then carries on,
+        /// in place of freezing
+        pauses: &'static [usize],
+        range_head_delay: Duration,
     }
 
     impl Default for Frozen {
@@ -1516,6 +1520,8 @@ mod tests {
                 range_etag: "\"v1\"",
                 thaw: Duration::from_secs(3600),
                 head_delay: Duration::ZERO,
+                pauses: &[],
+                range_head_delay: Duration::ZERO,
             }
         }
     }
@@ -1561,8 +1567,8 @@ mod tests {
                         &hits.whole
                     };
                     hit.fetch_add(1, Ordering::Relaxed);
-                    let after = if hits.connections.fetch_add(1, Ordering::Relaxed) < frozen.freezes
-                    {
+                    let connection = hits.connections.fetch_add(1, Ordering::Relaxed);
+                    let after = if connection < frozen.freezes {
                         frozen.after
                     } else {
                         frozen.then
@@ -1583,8 +1589,23 @@ mod tests {
                         slice.len()
                     );
                     let mut socket = reader.into_inner();
-                    tokio::time::sleep(frozen.head_delay).await;
+                    tokio::time::sleep(if range.is_some() {
+                        frozen.range_head_delay
+                    } else {
+                        frozen.head_delay
+                    })
+                    .await;
                     let _ = socket.write_all(head.as_bytes()).await;
+                    if connection == 0 && !frozen.pauses.is_empty() {
+                        let mut sent = 0;
+                        for &pause in frozen.pauses {
+                            let _ = socket.write_all(&slice[sent..pause]).await;
+                            sent = pause;
+                            tokio::time::sleep(frozen.thaw).await;
+                        }
+                        let _ = socket.write_all(&slice[sent..]).await;
+                        return;
+                    }
                     let (sent, held) = slice.split_at(slice.len().min(after));
                     let _ = socket.write_all(sent).await;
                     if !held.is_empty() {
@@ -1828,6 +1849,86 @@ mod tests {
             hits.whole.load(Ordering::Relaxed),
             2,
             "the second file was cut into pieces"
+        );
+    }
+
+    #[tokio::test]
+    async fn pauses_that_recover_do_not_slow_the_host_down() {
+        let text = "x".repeat(100 * 1024);
+        let body = Arc::new(serde_json::to_vec(&text).unwrap());
+        let frozen = Frozen {
+            after: usize::MAX,
+            pauses: &[20 * 1024, 24 * 1024],
+            thaw: STALL_TIMEOUT * 2,
+            range_head_delay: STALL_TIMEOUT * 10,
+            ..Frozen::default()
+        };
+        let (url, hits) = serve_freezing(body, frozen).await;
+        let client = RequestClient::new(crate::config::NetConfig::default()).unwrap();
+
+        for _ in 0..2 {
+            let json: String = client
+                .send_as(reqwest::Request::new(Method::GET, url.parse().unwrap()))
+                .await
+                .unwrap();
+            assert!(json == text);
+        }
+
+        assert_eq!(hits.whole.load(Ordering::Relaxed), 2);
+        // Only the replacement abandoned when the first pause recovered
+        assert!(
+            hits.ranged.load(Ordering::Relaxed) <= 1,
+            "the second fetch was cut into pieces"
+        );
+    }
+
+    async fn serve_redirect(target: String) -> String {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((socket, _)) = listener.accept().await {
+                let target = target.clone();
+                tokio::spawn(async move {
+                    let mut reader = BufReader::new(socket);
+                    loop {
+                        let mut line = String::new();
+                        if reader.read_line(&mut line).await.unwrap_or(0) == 0 {
+                            return;
+                        }
+                        if line.trim_end().is_empty() {
+                            break;
+                        }
+                    }
+                    let head = format!(
+                        "HTTP/1.1 302 Found\r\nLocation: {target}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    );
+                    let _ = reader.into_inner().write_all(head.as_bytes()).await;
+                });
+            }
+        });
+        format!("http://localhost:{}/file", addr.port())
+    }
+
+    #[tokio::test]
+    async fn pieces_learned_behind_a_redirect_are_found_again() {
+        let text = "x".repeat(100 * 1024);
+        let body = Arc::new(serde_json::to_vec(&text).unwrap());
+        let (target, hits) = serve_freezing(body, Frozen::default()).await;
+        let url = serve_redirect(target).await;
+        let client = RequestClient::new(crate::config::NetConfig::default()).unwrap();
+
+        for _ in 0..2 {
+            let json: String = client
+                .send_as(reqwest::Request::new(Method::GET, url.parse().unwrap()))
+                .await
+                .unwrap();
+            assert!(json == text);
+        }
+
+        assert_eq!(
+            hits.whole.load(Ordering::Relaxed),
+            1,
+            "the second fetch did not reuse the learned piece"
         );
     }
 

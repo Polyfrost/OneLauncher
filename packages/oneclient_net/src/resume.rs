@@ -390,6 +390,13 @@ pub(crate) fn resumable_body(
     verified: bool,
 ) -> impl Stream<Item = Result<Bytes, RequestError>> + Send + use<> {
     let etag = etag(&response);
+    // Keyed by the asked-for host, as `send_first` looks it up
+    let freezes = FreezeTracker::for_url(
+        client,
+        request
+            .as_ref()
+            .map_or(response.url(), |request| request.request.url()),
+    );
     let total = served_range(&response)
         .filter(|(first, _)| *first == 0)
         .map(|(_, total)| total);
@@ -400,7 +407,7 @@ pub(crate) fn resumable_body(
             && (verified || etag.is_some())
     });
     let body = ResumableBody {
-        freezes: FreezeTracker::for_url(client, response.url()),
+        freezes,
         client: client.clone(),
         total: total.filter(|_| request.is_some()),
         request,
@@ -424,7 +431,10 @@ impl ResumableBody {
                     Ok(item) => item,
                     Err(_stalled) => match self.resume(true).await? {
                         Opened::New => continue,
-                        Opened::Recovered(chunk) => Some(Ok(chunk)),
+                        Opened::Recovered(chunk) => {
+                            self.freezes.thawed();
+                            Some(Ok(chunk))
+                        }
                         Opened::Failed => {
                             self.request = None;
                             continue;

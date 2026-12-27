@@ -171,14 +171,17 @@ impl RequestError {
                     || classify_network_failure(source).is_tls_interception()
             }
             Self::IOError(source) => is_transient_io(source),
+            Self::HeadersStalled { .. } => true,
             _ => false,
         }
     }
 
     #[must_use]
     pub fn network_failure(&self) -> Option<NetworkFailure> {
-        let Self::ReqwestError(source) = self else {
-            return None;
+        let source = match self {
+            Self::ReqwestError(source) => source,
+            Self::HeadersStalled { .. } => return Some(NetworkFailure::Generic),
+            _ => return None,
         };
 
         let failure = classify_network_failure(source);

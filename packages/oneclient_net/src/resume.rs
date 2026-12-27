@@ -93,6 +93,9 @@ pub(crate) struct FreezeTracker {
     grow_after: u32,
     grown: bool,
     thawed: bool,
+    /// Learned pieces are shared with later requests to the host only once
+    /// freezes repeated, so one hiccup doesn't slow the host down
+    proven: bool,
     memory: Option<(PieceMemory, String)>,
 }
 
@@ -106,6 +109,7 @@ impl Default for FreezeTracker {
             grow_after: FIRST_GROWTH_AFTER,
             grown: false,
             thawed: false,
+            proven: false,
             memory: None,
         }
     }
@@ -124,27 +128,40 @@ impl FreezeTracker {
     /// Records a connection that went silent after `delivered` bytes. `false`
     /// once too many in a row delivered next to nothing
     pub(crate) fn froze(&mut self, delivered: u64) -> bool {
-        if delivered < MIN_PIECE {
+        let previous = self.last_freeze.replace(delivered);
+        let repeated = delivered < MAX_PIECE
+            && previous.is_some_and(|previous| {
+                similar(previous, delivered) || previous.max(delivered) < MIN_PIECE
+            });
+        let going = if delivered < MIN_PIECE {
             match self.piece {
                 None => {
                     self.grow_after = 1;
                     self.set_piece(PROBE);
+                    true
                 }
-                Some(piece) if piece > PROBE => self.fall_back((piece / 2).max(PROBE)),
-                Some(_) => return self.missed(),
+                Some(piece) if piece > PROBE => {
+                    self.fall_back((piece / 2).max(PROBE));
+                    true
+                }
+                Some(_) => self.missed(),
             }
-            return true;
+        } else {
+            self.misses = 0;
+            if delivered >= MAX_PIECE {
+                self.last_freeze = None;
+            } else if self.piece.is_some() {
+                self.fall_back(delivered);
+            } else if repeated {
+                self.set_piece(delivered);
+            }
+            true
+        };
+        if repeated && !self.proven {
+            self.proven = true;
+            self.remember(self.piece.map(|piece| (piece, self.grow_after)));
         }
-        self.misses = 0;
-        let previous = self.last_freeze.replace(delivered);
-        if delivered >= MAX_PIECE {
-            self.last_freeze = None;
-        } else if self.piece.is_some() {
-            self.fall_back(delivered);
-        } else if previous.is_some_and(|previous| similar(previous, delivered)) {
-            self.set_piece(delivered);
-        }
-        true
+        going
     }
 
     /// Records a connection that could not be opened. `false` once too many
@@ -209,7 +226,9 @@ impl FreezeTracker {
     }
 
     fn remember(&self, piece: Option<(u64, u32)>) {
-        if let Some((memory, host)) = &self.memory {
+        if self.proven
+            && let Some((memory, host)) = &self.memory
+        {
             memory.set(host, piece);
         }
     }
@@ -224,6 +243,7 @@ impl FreezeTracker {
         Self {
             piece: learned.map(|learned| learned.piece),
             grow_after: learned.map_or(FIRST_GROWTH_AFTER, |learned| learned.grow_after),
+            proven: learned.is_some(),
             memory: Some((memory, host.to_string())),
             ..Self::default()
         }
@@ -287,63 +307,50 @@ fn range_request(original: &HttpRequest, from: u64, piece: Option<u64>) -> Optio
 }
 
 /// Sends a GET whose body is then read with [`resumable_body`], which
-/// carries on from a partial answer to it. A host whose connections were seen
-/// freezing, or whose headers don't arrive in time, is asked for a small
-/// first piece on a fresh connection instead
+/// carries on from a partial answer to it. When the headers time out, or the
+/// host's connections were seen freezing, a small first piece is asked for on
+/// a fresh connection instead, and anything wrong with that one falls back to
+/// the plain request
 pub(crate) async fn send_first(
     client: &RequestClient,
-    mut request: HttpRequest,
+    request: HttpRequest,
     verified: bool,
 ) -> Result<Response, RequestError> {
-    let probe_from = (request.request.method() == Method::GET
+    let original = (request.request.method() == Method::GET
         && !request.request.headers().contains_key(RANGE))
     .then(|| request.request.try_clone())
     .flatten();
-    let Some(probe_from) = probe_from else {
+    let Some(original) = original else {
         return client.send(request).await;
     };
     let original = HttpRequest {
-        request: probe_from,
+        request: original,
         options: request.options.clone(),
     };
     let mut freezes = FreezeTracker::for_url(client, request.request.url());
     if freezes.piece().is_none() {
-        request.options.header_timeout = Some(HEADER_TIMEOUT);
         match client.send(request).await {
-            Err(RequestError::HeadersStalled { url }) => {
-                tracing::info!(%url, "response headers stalled, asking for a small piece");
+            Err(RequestError::ReqwestError(err)) if err.is_timeout() && !err.is_connect() => {
+                tracing::info!(url = %original.request.url(), "response headers timed out, asking for a small piece");
                 freezes.froze(0);
             }
             sent => return sent,
         }
     }
-    loop {
-        let Some(probe) = range_request(&original, 0, freezes.piece()) else {
-            return client.send(original).await;
-        };
-        match client.send(probe).await {
-            Err(err @ RequestError::HeadersStalled { .. }) => {
-                if !freezes.froze(0) {
-                    return Err(err);
-                }
-                tokio::time::sleep(resume_delay(freezes.misses())).await;
-            }
-            Ok(response) if response.status() == StatusCode::PARTIAL_CONTENT => {
-                // Only a body known to be the same file can be stitched together
-                let usable = served_range(&response).is_some_and(|(first, _)| first == 0)
-                    && (verified || etag(&response).is_some());
-                if !usable {
-                    return Err(RequestError::IncompleteBody {
-                        source_desc: format!("{} (unusable range)", response.url()),
-                        expected: 0,
-                        actual: 0,
-                    });
-                }
-                return Ok(response);
-            }
-            sent => return sent,
+    if let Some(probe) = range_request(&original, 0, freezes.piece())
+        && let Ok(response) = client.send(probe).await
+    {
+        if response.status() != StatusCode::PARTIAL_CONTENT {
+            return Ok(response);
+        }
+        // Only a body known to be the same file can be stitched together
+        if served_range(&response).is_some_and(|(first, _)| first == 0)
+            && (verified || etag(&response).is_some())
+        {
+            return Ok(response);
         }
     }
+    client.send(original).await
 }
 
 struct ResumableBody {

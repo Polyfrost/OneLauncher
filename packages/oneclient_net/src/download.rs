@@ -262,7 +262,8 @@ async fn download_attempt(
     let tmp = polyio::temp_sibling(dest);
     let mut hasher = expected.map(|expected| ChecksumStream::new(expected.algorithm));
     let mut received = 0u64;
-    let deadline = started + SINGLE_STREAM_TIMEOUT;
+    // Waiting for the headers has limits of its own
+    let deadline = Instant::now() + SINGLE_STREAM_TIMEOUT;
     {
         let stream = futures_lite::StreamExt::map(stream, |item| {
             if let Ok(chunk) = &item {
@@ -473,6 +474,17 @@ async fn download_part(
             .piece()
             .map_or(wanted, |piece| wanted.min(got + piece));
         let response = match first.take() {
+            // A small first piece from `send_first` means the whole part froze
+            Some(response)
+                if freezes.piece().is_none()
+                    && response
+                        .content_length()
+                        .is_some_and(|served| served < wanted) =>
+            {
+                froze_before = true;
+                freezes.froze(0);
+                response
+            }
             Some(response) => response,
             None => {
                 let mut request = file_request(url, headers, Some((start + got, start + until)))?;
@@ -515,7 +527,6 @@ async fn download_part(
             }
         };
 
-        // A first piece from `send_first` is shorter than asked for
         let until = response
             .content_length()
             .map_or(until, |served| until.min(got + served));
@@ -1492,6 +1503,7 @@ mod tests {
         ignore_ranges: bool,
         range_etag: &'static str,
         thaw: Duration,
+        head_delay: Duration,
     }
 
     impl Default for Frozen {
@@ -1503,6 +1515,7 @@ mod tests {
                 ignore_ranges: false,
                 range_etag: "\"v1\"",
                 thaw: Duration::from_secs(3600),
+                head_delay: Duration::ZERO,
             }
         }
     }
@@ -1570,6 +1583,7 @@ mod tests {
                         slice.len()
                     );
                     let mut socket = reader.into_inner();
+                    tokio::time::sleep(frozen.head_delay).await;
                     let _ = socket.write_all(head.as_bytes()).await;
                     let (sent, held) = slice.split_at(slice.len().min(after));
                     let _ = socket.write_all(sent).await;
@@ -1754,6 +1768,67 @@ mod tests {
             "the download restarted"
         );
         assert_eq!(hits.ranged.load(Ordering::Relaxed), 1);
+    }
+
+    #[tokio::test]
+    async fn slow_response_headers_are_waited_for() {
+        let body = patterned(64 * 1024);
+        let slow = Frozen {
+            after: usize::MAX,
+            head_delay: HEADER_TIMEOUT * 3,
+            ..Frozen::default()
+        };
+        let (url, hits) = serve_freezing(body.clone(), slow).await;
+
+        let written = download_to_temp("slow-head", &url, &body).await.unwrap();
+        let client = RequestClient::new(crate::config::NetConfig::default()).unwrap();
+        let fetched = client
+            .send_and_read(reqwest::Request::new(Method::GET, url.parse().unwrap()).into())
+            .await
+            .unwrap()
+            .3;
+
+        assert!(written == *body);
+        assert!(fetched == *body);
+        assert_eq!(hits.whole.load(Ordering::Relaxed), 2);
+        assert_eq!(hits.ranged.load(Ordering::Relaxed), 0);
+    }
+
+    #[tokio::test]
+    async fn one_early_stall_does_not_slow_the_host_down() {
+        let body = patterned(64 * 1024);
+        let frozen = Frozen {
+            after: 1000,
+            freezes: 1,
+            ..Frozen::default()
+        };
+        let (url, hits) = serve_freezing(body.clone(), frozen).await;
+        let client = RequestClient::new(crate::config::NetConfig::default()).unwrap();
+        let expected = Checksum::sha1(polyio::sha1_bytes(&body));
+
+        for name in ["hiccup-first", "hiccup-second"] {
+            let dest =
+                std::env::temp_dir().join(format!("oneclient-{name}-{}.jar", std::process::id()));
+            let result = download_verified(
+                &client,
+                &test_events(),
+                &url,
+                &dest,
+                Some(&expected),
+                0,
+                None,
+            )
+            .await;
+            let _ = tokio::fs::remove_file(&dest).await;
+            result.unwrap();
+        }
+
+        assert_eq!(hits.frozen.load(Ordering::Relaxed), 1);
+        assert_eq!(
+            hits.whole.load(Ordering::Relaxed),
+            2,
+            "the second file was cut into pieces"
+        );
     }
 
     #[tokio::test]

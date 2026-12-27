@@ -355,33 +355,19 @@ pub(crate) fn sidebar_motion_layer(
     // Avoid a blank frame when the route and animation start in the same update.
     let opacity = 0.42 + 0.58 * progress;
     let liquid_glass = crate::theme::colors::active_theme().liquid_glass;
-    if liquid_glass {
-        // Nothing fades here, so the page is clipped to its own area instead of sliding across
-        // the gap beside the rail
-        return rect()
-            .width(Size::fill())
-            .height(Size::fill())
-            .padding(Gaps::new(0., right, 0., left))
-            .child(
-                rect()
-                    .width(Size::fill())
-                    .height(Size::fill())
-                    .overflow(Overflow::Clip)
-                    .offset_x(slide.clamp(-left, right) * (1. - progress))
-                    .child(child),
-            );
-    }
+    // Clipped to its own area, so it never slides over the page header
     rect()
         .width(Size::fill())
         .height(Size::fill())
         .overflow(Overflow::Clip)
-        .padding(Gaps::new(0., right, 0., left))
-        .offset_x(slide.clamp(-left, right) * (1. - progress))
         .child(
             rect()
                 .width(Size::fill())
                 .height(Size::fill())
-                .opacity(opacity)
+                .padding(Gaps::new(0., right, 0., left))
+                .offset_y(slide * (1. - progress))
+                // PolyGlass surfaces can't fade
+                .maybe(!liquid_glass, |el| el.opacity(opacity))
                 .child(child),
         )
 }

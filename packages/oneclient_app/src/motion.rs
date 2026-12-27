@@ -66,6 +66,11 @@ pub(crate) fn use_sidebar_transition<T: Clone + PartialEq + 'static>(
     }
 }
 
+/// Where a page starts when its rail row is `rows` below the last one, or above when negative
+pub(crate) fn rail_slide(rows: i32) -> f32 {
+    28. * rows.signum() as f32
+}
+
 /// Slide newly selected content into place without blanking the pane or moving its chrome.
 pub(crate) fn use_menu_slide<T: Clone + PartialEq + 'static>(
     selection: &T,

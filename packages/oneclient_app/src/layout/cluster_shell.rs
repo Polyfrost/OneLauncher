@@ -29,6 +29,7 @@ const ACTION_ICON_SIZE: f32 = 20.;
 /// Freya adds the button's content on top of it.
 const LAUNCH_WIDTH: f32 = 124.;
 
+/// In the order `cluster_tabs` lists them, which decides the way a page slides in
 #[derive(PartialEq, Clone, Copy)]
 pub enum ClusterViewShellTab {
     Overview,
@@ -36,8 +37,8 @@ pub enum ClusterViewShellTab {
     Shaders,
     Textures,
     DataPacks,
-    Worlds,
     Litematica,
+    Worlds,
     Screenshots,
     Logs,
     GameLog,
@@ -306,11 +307,9 @@ impl Component for ClusterTabPane {
             |&(from_instance, from)| {
                 if from_instance != cluster_id {
                     0.
-                } else if self.pane_right == 0. {
-                    // Slide from the rail side when the scrollbar owns the right inset.
-                    -44.
                 } else {
-                    44. * f32::from(active_tab as i8 - from as i8).signum()
+                    // The rail is vertical, so a tab further down comes up from below
+                    crate::motion::rail_slide(active_tab as i32 - from as i32)
                 }
             },
         );

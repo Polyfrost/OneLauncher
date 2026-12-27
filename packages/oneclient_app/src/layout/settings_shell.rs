@@ -187,6 +187,15 @@ fn groups() -> [SettingsGroup; 3] {
 #[derive(PartialEq)]
 pub struct SettingsShell;
 
+/// How far down the rail a page's row is
+fn rail_place(route: &Route) -> Option<usize> {
+    let tab = route_tab(route)?;
+    groups()
+        .iter()
+        .flat_map(|group| group.tabs)
+        .position(|row| *row == tab)
+}
+
 pub(super) fn route_tab(route: &Route) -> Option<SettingsTab> {
     Some(match route {
         Route::SettingsAppearance {} | Route::SettingsThemeEditor { .. } => SettingsTab::Appearance,
@@ -375,8 +384,12 @@ struct SettingsTabPane {
 
 impl Component for SettingsTabPane {
     fn render(&self) -> impl IntoElement {
-        let motion = crate::motion::use_sidebar_transition(&self.route, 340, |_| {
-            if self.searching { 0. } else { -46. }
+        let motion = crate::motion::use_sidebar_transition(&self.route, 340, |from| {
+            if self.searching {
+                return 0.;
+            }
+            let place = |route| rail_place(route).unwrap_or_default() as i32;
+            crate::motion::rail_slide(place(&self.route) - place(from))
         });
         crate::ui::sidebar_motion_layer(motion, self.left, 0., self.pane.clone())
     }

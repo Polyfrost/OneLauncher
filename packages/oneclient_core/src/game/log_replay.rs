@@ -263,7 +263,7 @@ mod tests {
 [12:30:07] [Render thread/INFO]: Started 2 worker threads
 [12:40:00] [Render thread/INFO]: Disconnected from server
 ";
-        let out = replay(log, anchor());
+        let out = replay(log.as_bytes(), anchor());
         assert_eq!(out.servers.len(), 1);
         assert_eq!(out.servers[0].host, "a.example.com");
         assert_eq!(out.servers[0].disconnected_at, Some(local_at(12, 40, 0)));
@@ -292,8 +292,6 @@ mod tests {
     fn span_left_open_when_log_just_stops() {
         let log =
             "[12:30:00] [Render thread/INFO]: Joined multiplayer server a.example.com, 25565\n";
-        let out = replay(log, anchor());
-        let log = "[12:30:00] [Render thread/INFO]: Connecting to a.example.com, 25565\n";
         let out = replay(log.as_bytes(), anchor());
         assert_eq!(out.servers[0].disconnected_at, None);
         assert_eq!(out.stopped_at, None);
@@ -322,7 +320,7 @@ mod tests {
 
     #[test]
     fn reads_crlf_and_invalid_utf8_lines() {
-        let log = b"[12:30:00] [Render thread/INFO]: Connecting to a.example.com, 25565\r\n\
+        let log = b"[12:30:00] [Render thread/INFO]: Joined multiplayer server a.example.com, 25565\r\n\
 [12:31:00] [Render thread/INFO]: bad \xff byte\r\n\
 [12:45:00] [Client thread/INFO]: Stopping!\r\n";
         let out = replay(&log[..], anchor());

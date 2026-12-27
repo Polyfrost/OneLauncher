@@ -2643,6 +2643,7 @@
   "oneclient.settings.theme_editor.pixel_icons.description": "Use blocky pixel-art icons, like the Minecraft themes.",
   "oneclient.settings.theme_editor.pixel_icons.title": "Pixel icons",
   "oneclient.settings.theme_editor.save": "Save theme",
+  "oneclient.settings.theme_editor.reset_to_saved": "Reset to the saved value",
   "oneclient.settings.theme_editor.save_failed": "Couldn't save the theme",
   "oneclient.settings.theme_editor.secondary_text.description": "Descriptions, hints and muted labels.",
   "oneclient.settings.theme_editor.secondary_text.title": "Secondary text",

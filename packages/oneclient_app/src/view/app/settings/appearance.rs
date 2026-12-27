@@ -77,6 +77,15 @@ impl Component for SettingsAppearance {
             persist_accent.edit_settings(|settings| settings.accent_color = value);
         });
 
+        let flip_full_pages = EventHandler::new({
+            let dispatch = dispatch.clone();
+            move |()| {
+                dispatch.edit_settings(|settings| {
+                    settings.fullscreen_workspaces = !settings.fullscreen_workspaces;
+                });
+            }
+        });
+
         // Same pickers as the onboarding Appearance step. The style cards add columns as the page
         // widens, so they keep their proportions
         settings_page()
@@ -111,13 +120,10 @@ impl Component for SettingsAppearance {
                     IconType::LayoutTop,
                     t("oneclient.settings.appearance.fullscreen_workspaces.title"),
                     t("oneclient.settings.appearance.fullscreen_workspaces.description"),
-                    toggle_controlled(
-                        settings.fullscreen_workspaces,
-                        EventHandler::new(move |()| {
-                            dispatch.edit_settings(|settings| {
-                                settings.fullscreen_workspaces = !settings.fullscreen_workspaces;
-                            });
-                        }),
+                    super::resettable_when(
+                        toggle_controlled(settings.fullscreen_workspaces, flip_full_pages.clone()),
+                        settings.fullscreen_workspaces != defaults.fullscreen_workspaces,
+                        flip_full_pages,
                     ),
                 ),
             ))

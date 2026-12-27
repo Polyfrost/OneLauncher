@@ -710,6 +710,18 @@ pub(crate) fn reset_button(label: &'static str, on_reset: EventHandler<()>) -> E
         .into_element()
 }
 
+/// A reset for a control that keeps its value elsewhere. It shows while `changed`
+pub(crate) fn resettable_when(
+    control: impl IntoElement,
+    changed: bool,
+    on_reset: impl Into<EventHandler<()>>,
+) -> SettingsControl {
+    SettingsControl::with_reset(
+        control,
+        changed.then(|| reset_button(t("oneclient.settings.reset.to_default"), on_reset.into())),
+    )
+}
+
 #[derive(PartialEq)]
 struct ResetButton<T: Clone + PartialEq + 'static> {
     values: Vec<(State<T>, T)>,

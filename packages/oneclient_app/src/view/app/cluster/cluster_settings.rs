@@ -36,7 +36,7 @@ use crate::view::app::clusters::{
 };
 use crate::view::app::launch_syncing;
 use crate::view::app::settings::{
-    PAGE_GAP, SettingsControl, first_section_header, reset_button, section_header,
+    PAGE_GAP, SettingsControl, first_section_header, reset_button, resettable_when, section_header,
     settings_control_width, settings_pane, settings_row, settings_row_danger,
     settings_row_disabled,
 };
@@ -552,6 +552,16 @@ fn clear_update(field: Field) -> ProfileUpdate {
     u
 }
 
+/// A value picked back to the launcher's own follows the launcher again, so its reset goes away.
+/// Effects keep their first closure, so they pass the launcher's value through `use_reactive`
+fn own_or_global<T: PartialEq>(value: T, global: &T) -> Patch<T> {
+    if value == *global {
+        Patch::Clear
+    } else {
+        Patch::Set(value)
+    }
+}
+
 fn runtime_label(runtime: &JavaRuntime) -> String {
     format!("{} {} ({})", runtime.vendor, runtime.major, runtime.version)
 }
@@ -585,13 +595,14 @@ impl Component for ToggleRow {
     fn render(&self) -> impl IntoElement {
         let field = self.field;
         let cluster_id = self.cluster_id;
-        let overridden = self.value.is_some();
+        let overridden = self.value.is_some_and(|value| value != self.global);
         let global = self.global;
         let dispatch = use_dispatch();
 
         let initial = self.value.unwrap_or(self.global);
         let mut state = use_state(move || initial);
         let mut last = use_state(move || initial);
+        let launcher = use_reactive(&global);
         {
             let dispatch = dispatch.clone();
             use_side_effect(move || {
@@ -602,8 +613,12 @@ impl Component for ToggleRow {
                 last.set(v);
                 let mut update = ProfileUpdate::default();
                 match field {
-                    ToggleField::Fullscreen => update.force_fullscreen = Patch::Set(v),
-                    ToggleField::CopyModFiles => update.copy_mod_files = Patch::Set(v),
+                    ToggleField::Fullscreen => {
+                        update.force_fullscreen = own_or_global(v, &launcher.peek())
+                    }
+                    ToggleField::CopyModFiles => {
+                        update.copy_mod_files = own_or_global(v, &launcher.peek());
+                    }
                 }
                 dispatch.update_cluster_profile(cluster_id, update);
             });
@@ -976,7 +991,11 @@ impl Component for SharedPacksRow {
             IconType::PaintPour,
             t("oneclient.cluster.settings.shared_packs.title"),
             t("oneclient.cluster.settings.shared_packs.description"),
-            toggle_controlled(enabled, on_toggle),
+            resettable_when(
+                toggle_controlled(enabled, on_toggle.clone()),
+                enabled,
+                on_toggle,
+            ),
         )
     }
 }
@@ -1205,7 +1224,7 @@ struct MemoryRow {
 impl Component for MemoryRow {
     fn render(&self) -> impl IntoElement {
         let cluster_id = self.cluster_id;
-        let overridden = self.value.is_some();
+        let overridden = self.value.is_some_and(|value| value != self.global);
         let dispatch = use_dispatch();
 
         let global = self.global;
@@ -1215,6 +1234,7 @@ impl Component for MemoryRow {
             move || v
         });
         let mut last = use_state(move || initial);
+        let launcher = use_reactive(&global);
         {
             let dispatch = dispatch.clone();
             use_side_effect(move || {
@@ -1225,7 +1245,9 @@ impl Component for MemoryRow {
                 last.set(raw.clone());
                 let mem_max = match raw.trim() {
                     "" => Patch::Clear,
-                    m => m.parse::<u32>().map(Patch::Set).unwrap_or(Patch::Unchanged),
+                    m => m.parse::<u32>().map_or(Patch::Unchanged, |value| {
+                        own_or_global(value, &launcher.peek())
+                    }),
                 };
                 dispatch.update_cluster_profile(
                     cluster_id,
@@ -1269,7 +1291,7 @@ struct ResolutionRow {
 impl Component for ResolutionRow {
     fn render(&self) -> impl IntoElement {
         let cluster_id = self.cluster_id;
-        let overridden = self.value.is_some();
+        let overridden = self.value.is_some_and(|value| value != self.global);
         let dispatch = use_dispatch();
         let global = self.global;
         let resolved = self.value.unwrap_or(self.global);
@@ -1283,6 +1305,7 @@ impl Component for ResolutionRow {
             move || v
         });
         let mut last = use_state(move || (resolved.width.to_string(), resolved.height.to_string()));
+        let launcher = use_reactive(&global);
         {
             let dispatch = dispatch.clone();
             use_side_effect(move || {
@@ -1295,7 +1318,7 @@ impl Component for ResolutionRow {
                 let resolution = match (w.trim(), h.trim()) {
                     ("", "") => Patch::Clear,
                     (w, h) => match (w.parse::<u32>(), h.parse::<u32>()) {
-                        (Ok(w), Ok(h)) => Patch::Set(Resolution::new(w, h)),
+                        (Ok(w), Ok(h)) => own_or_global(Resolution::new(w, h), &launcher.peek()),
                         _ => Patch::Unchanged,
                     },
                 };
@@ -1456,7 +1479,10 @@ impl Component for TextRow {
     fn render(&self) -> impl IntoElement {
         let cluster_id = self.cluster_id;
         let field = self.field;
-        let overridden = self.value.is_some();
+        let overridden = self
+            .value
+            .as_ref()
+            .is_some_and(|value| *value != self.global);
         let (icon, title, description, placeholder) = field.meta();
         let dispatch = use_dispatch();
 
@@ -1467,6 +1493,7 @@ impl Component for TextRow {
             move || v
         });
         let mut last = use_state(move || initial);
+        let launcher = use_reactive(&global);
         {
             let dispatch = dispatch.clone();
             use_side_effect(move || {
@@ -1475,7 +1502,7 @@ impl Component for TextRow {
                     return;
                 }
                 last.set(raw.clone());
-                let patch = Patch::Set(raw.trim().to_string());
+                let patch = own_or_global(raw.trim().to_string(), &launcher.peek());
                 dispatch.update_cluster_profile(cluster_id, field.patch(patch));
             });
         }
@@ -1512,7 +1539,7 @@ struct JavaRow {
 impl Component for JavaRow {
     fn render(&self) -> impl IntoElement {
         let cluster_id = self.cluster_id;
-        let overridden = self.value.is_some();
+        let overridden = self.value.is_some() && self.value != self.global;
         let dispatch = use_dispatch();
         let runtimes = self.runtimes.clone();
 
@@ -1560,6 +1587,7 @@ impl Component for JavaRow {
                 .unwrap_or_else(|| launcher_default.into());
 
             let paths: Vec<String> = runtimes.iter().map(|r| r.absolute_path.clone()).collect();
+            let global = self.global.clone();
 
             let dispatch = dispatch.clone();
             Dropdown::new(selected, options)
@@ -1569,10 +1597,15 @@ impl Component for JavaRow {
                     if idx == 0 {
                         dispatch.update_cluster_profile(cluster_id, clear_update(Field::JavaPath));
                     } else if let Some(path) = paths.get(idx - 1) {
+                        let java_path = if global.as_ref() == Some(path) {
+                            Patch::Clear
+                        } else {
+                            Patch::Set(path.clone())
+                        };
                         dispatch.update_cluster_profile(
                             cluster_id,
                             ProfileUpdate {
-                                java_path: Patch::Set(path.clone()),
+                                java_path,
                                 ..Default::default()
                             },
                         );
@@ -1629,8 +1662,9 @@ struct BrowserUpdateModeRow {
 impl Component for BrowserUpdateModeRow {
     fn render(&self) -> impl IntoElement {
         let cluster_id = self.cluster_id;
-        let overridden = self.value.is_some();
-        let resolved = self.value.unwrap_or(self.global);
+        let global = self.global;
+        let overridden = self.value.is_some_and(|value| value != global);
+        let resolved = self.value.unwrap_or(global);
         let dispatch = use_dispatch();
 
         let options: Vec<String> = PackageUpdateMode::ALL
@@ -1651,7 +1685,7 @@ impl Component for BrowserUpdateModeRow {
                     dispatch.update_cluster_profile(
                         cluster_id,
                         ProfileUpdate {
-                            browser_update_mode: Patch::Set(mode),
+                            browser_update_mode: own_or_global(mode, &global),
                             ..Default::default()
                         },
                     );
@@ -1696,9 +1730,12 @@ impl Component for GraphicsBackendRow {
         )
         .width(settings_control_width())
         .height(Size::px(34.))
-        .on_select(move |idx: usize| {
-            if let Some(backend) = GraphicsBackend::ALL.get(idx).copied() {
-                dispatch.set_graphics_backend(game_dir.clone(), backend);
+        .on_select({
+            let (dispatch, game_dir) = (dispatch.clone(), game_dir.clone());
+            move |idx: usize| {
+                if let Some(backend) = GraphicsBackend::ALL.get(idx).copied() {
+                    dispatch.set_graphics_backend(game_dir.clone(), backend);
+                }
             }
         });
 
@@ -1727,7 +1764,11 @@ impl Component for GraphicsBackendRow {
             IconType::PaintPour,
             t("oneclient.cluster.settings.graphics_backend.title"),
             t("oneclient.cluster.settings.graphics_backend.description"),
-            control,
+            resettable_when(
+                control,
+                current.is_some_and(|backend| backend != GraphicsBackend::Default),
+                move |()| dispatch.set_graphics_backend(game_dir.clone(), GraphicsBackend::Default),
+            ),
         )
         .into_element()
     }

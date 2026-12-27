@@ -4,7 +4,7 @@ use crate::account_prompt::{load_account_prompt_skipped, save_account_prompt_ski
 use crate::components::{IconType, toggle_controlled};
 use crate::hooks::use_game_snapshot;
 use crate::i18n::t;
-use crate::view::app::settings::settings_row;
+use crate::view::app::settings::{resettable_when, settings_row};
 
 #[derive(PartialEq)]
 pub(super) struct AccountPromptRow {
@@ -42,7 +42,12 @@ impl Component for AccountPromptRow {
             IconType::Users01,
             t("oneclient.cluster.settings.account_prompt.title"),
             t("oneclient.cluster.settings.account_prompt.description"),
-            toggle_controlled(enabled, on_toggle),
+            // Asking is the default
+            resettable_when(
+                toggle_controlled(enabled, on_toggle.clone()),
+                !enabled,
+                on_toggle,
+            ),
         )
     }
 }

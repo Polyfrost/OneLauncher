@@ -7,8 +7,8 @@ use freya::prelude::*;
 use freya::router::RouterContext;
 
 use super::{
-    confirm_dialog, first_section_header, readable_secondary, section_header, settings_page,
-    settings_row,
+    SettingsControl, confirm_dialog, first_section_header, readable_secondary, reset_button,
+    section_header, settings_page, settings_row,
 };
 use crate::components::{
     Button, ColorPicker, Dropdown, Icon, IconType, Segment, SegmentedControl, TextInput, toggle,
@@ -337,14 +337,26 @@ impl Component for SettingsThemeEditor {
             }
         };
 
+        let saved = if *editing_light.read() {
+            seed.light.clone()
+        } else {
+            seed.dark.clone()
+        };
         settings_page()
             .child(settings_row(
                 IconType::Pencil01,
                 t("oneclient.settings.theme_editor.name.title"),
                 t("oneclient.settings.theme_editor.name.description"),
-                rect().width(Size::px(220.)).child(
-                    TextInput::new(name)
-                        .placeholder(t("oneclient.settings.theme_editor.name.placeholder")),
+                undoable(
+                    rect().width(Size::px(220.)).child(
+                        TextInput::new(name)
+                            .placeholder(t("oneclient.settings.theme_editor.name.placeholder")),
+                    ),
+                    *name.read() != seed.family,
+                    {
+                        let (mut name, saved) = (name, seed.family.clone());
+                        move |()| name.set(saved.clone())
+                    },
                 ),
             ))
             .child(settings_row(
@@ -364,6 +376,7 @@ impl Component for SettingsThemeEditor {
             )))
             .child(color_row(
                 draft,
+                &saved,
                 IconType::LayoutTop,
                 t("oneclient.settings.theme_editor.background.title"),
                 t("oneclient.settings.theme_editor.background.description"),
@@ -371,6 +384,7 @@ impl Component for SettingsThemeEditor {
             ))
             .child(color_row(
                 draft,
+                &saved,
                 IconType::Copy01,
                 t("oneclient.settings.theme_editor.surface.title"),
                 t("oneclient.settings.theme_editor.surface.description"),
@@ -378,6 +392,7 @@ impl Component for SettingsThemeEditor {
             ))
             .child(color_row(
                 draft,
+                &saved,
                 IconType::Square,
                 t("oneclient.settings.theme_editor.cards.title"),
                 t("oneclient.settings.theme_editor.cards.description"),
@@ -385,6 +400,7 @@ impl Component for SettingsThemeEditor {
             ))
             .child(color_row(
                 draft,
+                &saved,
                 IconType::Sliders04,
                 t("oneclient.settings.theme_editor.controls.title"),
                 t("oneclient.settings.theme_editor.controls.description"),
@@ -392,6 +408,7 @@ impl Component for SettingsThemeEditor {
             ))
             .child(color_row(
                 draft,
+                &saved,
                 IconType::ParagraphWrap,
                 t("oneclient.settings.theme_editor.text.title"),
                 t("oneclient.settings.theme_editor.text.description"),
@@ -399,6 +416,7 @@ impl Component for SettingsThemeEditor {
             ))
             .child(color_row(
                 draft,
+                &saved,
                 IconType::MessageTextSquare01,
                 t("oneclient.settings.theme_editor.secondary_text.title"),
                 t("oneclient.settings.theme_editor.secondary_text.description"),
@@ -406,6 +424,7 @@ impl Component for SettingsThemeEditor {
             ))
             .child(color_row(
                 draft,
+                &saved,
                 IconType::PaintPour,
                 t("oneclient.settings.theme_editor.accent.title"),
                 t("oneclient.settings.theme_editor.accent.description"),
@@ -416,20 +435,28 @@ impl Component for SettingsThemeEditor {
             )))
             .child(color_row(
                 draft,
+                &saved,
                 IconType::Square,
                 t("oneclient.settings.theme_editor.border_color.title"),
                 t("oneclient.settings.theme_editor.border_color.description"),
                 |palette| &mut palette.border,
             ))
-            .child(border_opacity_row(draft))
+            .child(border_opacity_row(draft, &saved))
             .child(settings_row(
                 IconType::Square,
                 t("oneclient.settings.theme_editor.corners.title"),
                 t("oneclient.settings.theme_editor.corners.description"),
-                SegmentedControl::new(radius).segments(
-                    CORNERS
-                        .iter()
-                        .map(|(label, scale)| Segment::new(*scale).label(t(label))),
+                undoable(
+                    SegmentedControl::new(radius).segments(
+                        CORNERS
+                            .iter()
+                            .map(|(label, scale)| Segment::new(*scale).label(t(label))),
+                    ),
+                    *radius.read() != seed.radius,
+                    {
+                        let (mut radius, saved) = (radius, seed.radius);
+                        move |()| radius.set(saved)
+                    },
                 ),
             ))
             .child(section_header(t(
@@ -437,6 +464,7 @@ impl Component for SettingsThemeEditor {
             )))
             .child(font_row(
                 [dark, light],
+                [&seed.dark, &seed.light],
                 IconType::ParagraphWrap,
                 t("oneclient.settings.theme_editor.font.title"),
                 t("oneclient.settings.theme_editor.font.description"),
@@ -445,6 +473,7 @@ impl Component for SettingsThemeEditor {
             ))
             .child(font_row(
                 [dark, light],
+                [&seed.dark, &seed.light],
                 IconType::CodeSnippet02,
                 t("oneclient.settings.theme_editor.code_font.title"),
                 t("oneclient.settings.theme_editor.code_font.description"),
@@ -455,7 +484,14 @@ impl Component for SettingsThemeEditor {
                 IconType::DotsGrid,
                 t("oneclient.settings.theme_editor.pixel_icons.title"),
                 t("oneclient.settings.theme_editor.pixel_icons.description"),
-                toggle(pixel_icons),
+                undoable(
+                    toggle(pixel_icons),
+                    *pixel_icons.read() != seed.pixel_icons,
+                    {
+                        let (mut pixel_icons, saved) = (pixel_icons, seed.pixel_icons);
+                        move |()| pixel_icons.set(saved)
+                    },
+                ),
             ))
             .child(
                 rect()
@@ -538,10 +574,28 @@ impl Component for SettingsThemeEditor {
     }
 }
 
+/// A control with a button that puts back the value the theme was opened with
+fn undoable(
+    control: impl IntoElement,
+    changed: bool,
+    on_reset: impl Into<EventHandler<()>>,
+) -> SettingsControl {
+    SettingsControl::with_reset(
+        control,
+        changed.then(|| {
+            reset_button(
+                t("oneclient.settings.theme_editor.reset_to_saved"),
+                on_reset.into(),
+            )
+        }),
+    )
+}
+
 /// The picker shows and picks the opaque color; a translucent field (the Cards fill of the
 /// glass themes, for one) keeps its alpha
 fn color_row(
     draft: State<Theme>,
+    saved: &Theme,
     icon: IconType,
     title: &'static str,
     description: &'static str,
@@ -549,15 +603,23 @@ fn color_row(
 ) -> impl IntoElement {
     let mut palette = draft.read().colors;
     let value = field(&mut palette).0;
+    let mut saved = saved.colors;
+    let saved = field(&mut saved).0;
     settings_row(
         icon,
         title,
         description,
-        ColorPicker::new(colors::with_alpha(value, 255), move |picked: Color| {
-            let mut draft = draft;
-            pick_color(field(&mut draft.write().colors), picked);
-        })
-        .into_element(),
+        undoable(
+            ColorPicker::new(colors::with_alpha(value, 255), move |picked: Color| {
+                let mut draft = draft;
+                pick_color(field(&mut draft.write().colors), picked);
+            }),
+            colors::with_alpha(value, 255) != colors::with_alpha(saved, 255),
+            move |()| {
+                let mut draft = draft;
+                pick_color(field(&mut draft.write().colors), saved);
+            },
+        ),
     )
 }
 
@@ -565,8 +627,9 @@ fn pick_color(field: &mut Hex, picked: Color) {
     *field = Hex(colors::with_alpha(picked, field.0.a()));
 }
 
-fn border_opacity_row(draft: State<Theme>) -> impl IntoElement {
+fn border_opacity_row(draft: State<Theme>, saved: &Theme) -> impl IntoElement {
     let border = draft.read().colors.border.0;
+    let saved = saved.colors.border.0.a();
     let percent = u32::from(border.a()) * 100 / 255;
     let selected = BORDER_OPACITIES
         .iter()
@@ -574,23 +637,30 @@ fn border_opacity_row(draft: State<Theme>) -> impl IntoElement {
         .copied()
         .unwrap_or_default();
     let options = BORDER_OPACITIES.iter().map(|o| format!("{o}%")).collect();
+    let set_alpha = move |alpha: u8| {
+        let mut draft = draft;
+        let border = draft.peek().colors.border.0;
+        draft.write().colors.border = Hex(colors::with_alpha(border, alpha));
+    };
 
     settings_row(
         IconType::Eye,
         t("oneclient.settings.theme_editor.border_opacity.title"),
         t("oneclient.settings.theme_editor.border_opacity.description"),
-        Dropdown::new(format!("{selected}%"), options).on_select(move |index: usize| {
-            let mut draft = draft;
-            let alpha = (u32::from(BORDER_OPACITIES[index]) * 255 / 100) as u8;
-            let border = draft.peek().colors.border.0;
-            draft.write().colors.border = Hex(colors::with_alpha(border, alpha));
-        }),
+        undoable(
+            Dropdown::new(format!("{selected}%"), options).on_select(move |index: usize| {
+                set_alpha((u32::from(BORDER_OPACITIES[index]) * 255 / 100) as u8);
+            }),
+            border.a() != saved,
+            move |()| set_alpha(saved),
+        ),
     )
 }
 
 /// Fonts are shared, so a pick is written to both variants
 fn font_row(
     drafts: [State<Theme>; 2],
+    saved: [&Theme; 2],
     icon: IconType,
     title: &'static str,
     description: &'static str,
@@ -598,18 +668,28 @@ fn font_row(
     field: fn(&mut Theme) -> &mut String,
 ) -> impl IntoElement {
     let families = font_families();
+    let saved = saved.map(|theme| field(&mut theme.clone()).clone());
+    let changed = drafts
+        .iter()
+        .zip(&saved)
+        .any(|(draft, saved)| field(&mut draft.read().clone()) != saved);
+    let set = move |fonts: [&String; 2]| {
+        for (mut draft, font) in drafts.into_iter().zip(fonts) {
+            let mut theme = draft.write();
+            *field(&mut theme) = font.clone();
+            theme.pixel_font_size = pixel_font_size_of(&theme.font);
+        }
+    };
     settings_row(
         icon,
         title,
         description,
-        Dropdown::new(selected, families.clone())
-            .width(Size::px(160.))
-            .on_select(move |index: usize| {
-                for mut draft in drafts {
-                    let mut theme = draft.write();
-                    *field(&mut theme) = families[index].clone();
-                    theme.pixel_font_size = pixel_font_size_of(&theme.font);
-                }
-            }),
+        undoable(
+            Dropdown::new(selected, families.clone())
+                .width(Size::px(160.))
+                .on_select(move |index: usize| set([&families[index]; 2])),
+            changed,
+            move |()| set([&saved[0], &saved[1]]),
+        ),
     )
 }

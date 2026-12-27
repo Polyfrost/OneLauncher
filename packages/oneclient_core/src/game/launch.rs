@@ -1016,7 +1016,9 @@ pub(crate) async fn finalize_session(
         let game_dir = cwd.to_path_buf();
         tokio::spawn(async move {
             crate::game::last_good::keep_copies(&game_dir, move |dir| {
-                state.games.dir_in_use_by(dir, None).is_none()
+                // Closed on shutdown, and the process stays up until this returns
+                !state.services.db.is_closed()
+                    && state.games.dir_in_use_by(dir, None).is_none()
                     && !state.games.is_dir_syncing(dir)
                     && !crate::clusters::is_resetting(cluster_id)
             })

@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 
 use oneclient_common::domain::ContentType;
 
-use super::last_good;
+use super::last_good::{Restore, Restorer};
 
 const PROBE_LEN: usize = 4096;
 
@@ -50,10 +50,11 @@ pub async fn clear_zeroed_files(game_dir: &Path) -> usize {
     let game_dir = game_dir.to_path_buf();
 
     tokio::task::spawn_blocking(move || {
-        let mut swept = sweep_dir(&game_dir, false, Some(&game_dir));
+        let mut restorer = Restorer::new(&game_dir);
+        let mut swept = sweep_dir(&game_dir, false, Some(&mut restorer));
 
         for dir in SWEPT_DIRS {
-            swept += sweep_dir(&game_dir.join(dir), true, Some(&game_dir));
+            swept += sweep_dir(&game_dir.join(dir), true, Some(&mut restorer));
         }
 
         for (content_type, recurse) in SWEPT_CONTENT {
@@ -95,7 +96,7 @@ impl std::ops::AddAssign for Swept {
     }
 }
 
-fn sweep_dir(root: &Path, recurse: bool, copies_of: Option<&Path>) -> Swept {
+fn sweep_dir(root: &Path, recurse: bool, mut restorer: Option<&mut Restorer>) -> Swept {
     let mut swept = Swept::default();
 
     for path in probed_files(root, recurse) {
@@ -103,13 +104,21 @@ fn sweep_dir(root: &Path, recurse: bool, copies_of: Option<&Path>) -> Swept {
             continue;
         }
 
-        if copies_of.is_some_and(|game_dir| last_good::restore(game_dir, &path)) {
-            swept.restored += 1;
-            tracing::warn!(
-                file = %path.display(),
-                "restored the last good copy of a file zero-filled by an unclean shutdown"
-            );
-            continue;
+        let restored = restorer
+            .as_deref_mut()
+            .map_or(Restore::NoCopy, |restorer| restorer.restore(&path));
+        match restored {
+            Restore::Restored => {
+                swept.restored += 1;
+                tracing::warn!(
+                    file = %path.display(),
+                    "restored the last good copy of a file zero-filled by an unclean shutdown"
+                );
+                continue;
+            }
+            // Still zero-filled so the next launch tries again
+            Restore::Failed => continue,
+            Restore::NoCopy => {}
         }
 
         match fs::remove_file(&path) {

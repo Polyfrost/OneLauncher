@@ -4820,6 +4820,7 @@ dependencies = [
 name = "oneclient_cluster"
 version = "2.16.1"
 dependencies = [
+ "async_zip",
  "bytes 1.12.1",
  "chrono",
  "image",
@@ -4838,6 +4839,7 @@ dependencies = [
  "tokio",
  "tracing",
  "trash",
+ "uuid 1.26.1",
 ]
 
 [[package]]

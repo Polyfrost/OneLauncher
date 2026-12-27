@@ -801,7 +801,9 @@ async fn link_blocked_file(
 
 async fn cached_blocked_file(file: &BlockedFile, ctx: &ContentCtx) -> Option<ArtifactRow> {
     match store::cached_copy(&file.sha1, ctx).await.ok()? {
-        store::CachedCopy::Intact(row) => Some(row),
+        store::CachedCopy::Intact(row) => {
+            store::refile_pack(row, file.content_type, ctx).await.ok()
+        }
         store::CachedCopy::Damaged(_) | store::CachedCopy::Missing => None,
     }
 }
@@ -809,6 +811,57 @@ async fn cached_blocked_file(file: &BlockedFile, ctx: &ContentCtx) -> Option<Art
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_cached_manual_download_stored_as_a_mod_is_filed_as_a_pack() {
+        let dir = polyio::tempdir().await.unwrap();
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let ctx = ContentCtx::new(
+            oneclient_db::connect(dir.dir_path().join("test.db"))
+                .await
+                .unwrap(),
+            oneclient_net::RequestClient::new(oneclient_net::NetConfig::default()).unwrap(),
+            oneclient_events::EventBus::new(tx),
+            crate::packages::provider::PackageProviderRegistry::new(),
+            Default::default(),
+        );
+        let pack = dir.dir_path().join("pack.zip");
+        let mut writer = async_zip::tokio::write::ZipFileWriter::with_tokio(
+            tokio::fs::File::create(&pack).await.unwrap(),
+        );
+        for name in ["pack.mcmeta", "assets/minecraft/a.png"] {
+            let entry =
+                async_zip::ZipEntryBuilder::new(name.into(), async_zip::Compression::Stored);
+            writer.write_entry_whole(entry, b"{}").await.unwrap();
+        }
+        writer.close().await.unwrap();
+        let sha1 = polyio::normalize_hash(&polyio::sha1_file(&pack).await.unwrap());
+        artifact_dao::insert_artifact(
+            &ctx.db,
+            &sha1,
+            ContentType::Mod as i64,
+            &pack.to_string_lossy(),
+            "pack.zip",
+            Some(tokio::fs::metadata(&pack).await.unwrap().len() as i64),
+        )
+        .await
+        .unwrap();
+        let file = BlockedFile {
+            project_id: "1".into(),
+            version_id: "2".into(),
+            project_name: "Pack".into(),
+            file_name: "pack.zip".into(),
+            path: "resourcepacks/pack.zip".into(),
+            sha1,
+            size: 0,
+            content_type: ContentType::ResourcePack,
+            page_url: None,
+        };
+
+        let row = cached_blocked_file(&file, &ctx).await.unwrap();
+
+        assert_eq!(row.content_type, ContentType::ResourcePack as i64);
+    }
 
     #[tokio::test]
     async fn only_modrinth_packs_are_credited() {

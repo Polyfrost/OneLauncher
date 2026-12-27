@@ -4,11 +4,12 @@ use freya::prelude::*;
 use freya::router::RouterContext;
 use oneclient_core::WorldInfo;
 
+use crate::Actions;
 use crate::components::{CardLayout, ContextMenu, IconType, reset_key_for};
 use crate::hooks::{
-    delete_world, query_is_loading, spawn_world_task, try_cluster_worlds, try_world_size,
-    use_cluster, use_cluster_worlds, use_datapack_world, use_dispatch, use_saves_folder_watch,
-    use_world_size,
+    delete_world, query_is_loading, spawn_world_imports, spawn_world_task, try_cluster_worlds,
+    try_world_size, use_cluster, use_cluster_worlds, use_datapack_world, use_dispatch,
+    use_saves_folder_watch, use_world_size,
 };
 use crate::i18n::{t, tf};
 use crate::layout::cluster_content;
@@ -19,7 +20,8 @@ use super::cluster_not_found;
 use super::folder_list::{
     CardIcon, FolderCard, confirm_dialog, content_box, content_empty, content_loading,
     content_toolbar, folder_hint, layout_toggle, matches_search, notify_in_use, open_folder_action,
-    open_folder_button, supports_datapacks, use_content_view, use_game_folder_in_use,
+    open_folder_button, supports_datapacks, toolbar_action, use_content_view,
+    use_game_folder_in_use,
 };
 
 #[derive(PartialEq)]
@@ -30,6 +32,21 @@ pub struct ClusterWorlds {
 fn open_datapacks(cluster_id: i64, world: String, mut remembered: State<HashMap<i64, String>>) {
     remembered.write().insert(cluster_id, world);
     let _ = RouterContext::get().push(Route::ClusterDataPacks { cluster_id });
+}
+
+fn pick_and_import(cluster_id: i64, dispatch: Actions) {
+    spawn(async move {
+        let Some(handles) = rfd::AsyncFileDialog::new()
+            .set_title(t("oneclient.cluster.worlds.import.picker.title"))
+            .add_filter(t("oneclient.cluster.worlds.import.picker.filter"), &["zip"])
+            .pick_files()
+            .await
+        else {
+            return;
+        };
+        let zips = handles.iter().map(|h| h.path().to_path_buf()).collect();
+        spawn_world_imports(dispatch, cluster_id, zips);
+    });
 }
 
 impl Component for ClusterWorlds {
@@ -104,10 +121,16 @@ impl Component for ClusterWorlds {
             )
         };
 
-        let controls = vec![open_folder_action(
-            saves,
-            folder_hint(t("oneclient.cluster.folder.tip.worlds"), shared),
-        )];
+        let import_dispatch = dispatch.clone();
+        let controls = vec![
+            open_folder_action(
+                saves,
+                folder_hint(t("oneclient.cluster.folder.tip.worlds"), shared),
+            ),
+            toolbar_action(IconType::Plus, t("oneclient.cluster.worlds.import.button"))
+                .on_press(move |_| pick_and_import(cluster_id, import_dispatch.clone()))
+                .into_element(),
+        ];
 
         let menu_overlay = menu.read().clone().map(|(x, y, info)| {
             let open_world = info.folder_name.clone();

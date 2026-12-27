@@ -32,6 +32,8 @@ pub enum SharingError {
     Corrupt(String),
     #[error("The sharing service is unavailable: {0}")]
     Unavailable(String),
+    #[error("Sharing isn't available right now.")]
+    ServiceOff,
     #[error("{0}. Leave the settings file that holds it out, then try again.")]
     SecretFound(String),
     #[error("The server is busy. Try again in {0} seconds.")]
@@ -131,6 +133,10 @@ pub struct Collaborator {
 #[async_trait]
 pub trait ShareStore: Send + Sync {
     fn name(&self) -> &'static str;
+
+    async fn service_on(&self) -> Result<bool, SharingError> {
+        Ok(true)
+    }
 
     async fn publish(
         &self,

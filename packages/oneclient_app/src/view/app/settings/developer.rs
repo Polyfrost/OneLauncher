@@ -30,14 +30,23 @@ impl Component for SettingsDeveloper {
             move || v
         });
 
+        let hide_title_bar_buttons = use_state({
+            let v = settings.hide_title_bar_buttons;
+            move || v
+        });
+
         let mut first = use_state(|| true);
         use_side_effect(move || {
-            let enabled = *log_debug.read();
+            let debug = *log_debug.read();
+            let hide_buttons = *hide_title_bar_buttons.read();
             if *first.peek() {
                 first.set(false);
                 return;
             }
-            dispatch.edit_settings(|settings| settings.log_debug = enabled);
+            dispatch.edit_settings(|settings| {
+                settings.log_debug = debug;
+                settings.hide_title_bar_buttons = hide_buttons;
+            });
         });
 
         let log_lines = use_state({
@@ -121,6 +130,16 @@ impl Component for SettingsDeveloper {
                 ),
             ))
             .child(settings_row(
+                IconType::X,
+                t("oneclient.settings.developer.hide_title_bar_buttons.title"),
+                t("oneclient.settings.developer.hide_title_bar_buttons.description"),
+                resettable(
+                    toggle(hide_title_bar_buttons),
+                    hide_title_bar_buttons,
+                    defaults.hide_title_bar_buttons,
+                ),
+            ))
+            .child(settings_row(
                 IconType::Terminal,
                 t("oneclient.settings.developer.log_console.title"),
                 t("oneclient.settings.developer.log_console.description"),
@@ -178,6 +197,17 @@ inventory::submit! {
         title: "oneclient.settings.developer.nightly_bundles.title",
         description: "oneclient.layout.search.developer.nightly_bundles.description",
         keywords: &["nightly", "stable", "bundles", "channel", "datastorage"],
+        route: Route::SettingsDeveloper {},
+    }
+}
+
+inventory::submit! {
+    SearchItem {
+        id: "developer.hide_title_bar_buttons",
+        icon: IconType::X,
+        title: "oneclient.settings.developer.hide_title_bar_buttons.title",
+        description: "oneclient.settings.developer.hide_title_bar_buttons.description",
+        keywords: &["window", "buttons", "titlebar", "minimize", "close", "tiling"],
         route: Route::SettingsDeveloper {},
     }
 }

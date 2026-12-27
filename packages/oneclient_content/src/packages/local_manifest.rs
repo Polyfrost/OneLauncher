@@ -3,7 +3,8 @@ use std::path::Path;
 
 use async_zip::base::read1::seek::ZipArchiveReader;
 use futures_lite::io::{AsyncBufRead, AsyncReadExt, AsyncSeek, Cursor};
-use oneclient_common::domain::GameLoader;
+use oneclient_cluster::pack_meta::PACK_META;
+use oneclient_common::domain::{ContentType, GameLoader};
 use serde::Deserialize;
 
 const MAX_DESCRIPTION: usize = 600;
@@ -14,6 +15,7 @@ const QUILT: &str = "quilt.mod.json";
 const NEOFORGE: &str = "META-INF/neoforge.mods.toml";
 const FORGE: &str = "META-INF/mods.toml";
 const LEGACY_FORGE: &str = "mcmod.info";
+const LITELOADER: &str = "litemod.json";
 
 const MANIFESTS: [&str; 5] = [FABRIC, QUILT, NEOFORGE, FORGE, LEGACY_FORGE];
 
@@ -96,6 +98,59 @@ pub async fn read_jar_manifest(jar: &Path) -> JarManifest {
     }
 
     out
+}
+
+#[tracing::instrument(level = "debug", fields(archive = %archive.display()))]
+pub async fn settle_content_type(archive: &Path, requested: ContentType) -> ContentType {
+    if requested != ContentType::Mod {
+        return requested;
+    }
+    match zip_names(archive).await {
+        Some(names) if !holds_mod(&names) => pack_type(&names).unwrap_or(requested),
+        _ => requested,
+    }
+}
+
+#[tracing::instrument(level = "debug", fields(archive = %archive.display()))]
+pub async fn is_zip_without_a_mod(archive: &Path) -> bool {
+    zip_names(archive)
+        .await
+        .is_some_and(|names| !holds_mod(&names))
+}
+
+async fn zip_names(archive: &Path) -> Option<Vec<String>> {
+    if !archive
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("zip"))
+    {
+        return None;
+    }
+
+    polyio::zip_entry_names(archive)
+        .await
+        .inspect_err(|err| tracing::debug!("could not read {}: {err}", archive.display()))
+        .ok()
+}
+
+fn holds_mod(names: &[String]) -> bool {
+    names.iter().any(|name| {
+        MANIFESTS.contains(&name.as_str()) || name == LITELOADER || name.ends_with(".class")
+    })
+}
+
+fn pack_type(names: &[String]) -> Option<ContentType> {
+    let holds = |folder: &str| {
+        names.iter().any(|name| {
+            name.starts_with(folder)
+                || name
+                    .split_once('/')
+                    .is_some_and(|(top, inner)| top != "data" && inner.starts_with(folder))
+        })
+    };
+    if names.iter().any(|name| name == PACK_META) && holds("assets/") {
+        return Some(ContentType::ResourcePack);
+    }
+    holds("shaders/").then_some(ContentType::Shader)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

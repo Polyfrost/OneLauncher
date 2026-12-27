@@ -1,4 +1,5 @@
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use oneclient_db::DbPool;
 use oneclient_db::dao::game_session as session_dao;
@@ -13,18 +14,25 @@ use oneclient_java::JavaRuntime;
 pub(crate) struct ServerJoin {
     pub host: String,
     pub port: Option<u16>,
+    pub confirmed: bool,
 }
 
 /// The session row's `started_at` which is its primary key
 pub(crate) type SessionId = String;
 
 pub(crate) fn parse_server_join(line: &str) -> Option<ServerJoin> {
-    const MARKER: &str = "Joined multiplayer server ";
+    const JOINED: &str = "Joined multiplayer server ";
+    const CONNECTING: &str = "Connecting to ";
     if line.contains("[CHAT]") {
         return None;
     }
-    let idx = line.find(MARKER)?;
-    let rest = line[idx + MARKER.len()..].trim();
+    let (rest, confirmed) = line
+        .split_once(JOINED)
+        .map(|(_, rest)| (rest.trim(), true))
+        .or_else(|| {
+            line.split_once(CONNECTING)
+                .map(|(_, rest)| (rest.trim(), false))
+        })?;
     if rest.is_empty() {
         return None;
     }
@@ -48,6 +56,7 @@ pub(crate) fn parse_server_join(line: &str) -> Option<ServerJoin> {
     Some(ServerJoin {
         host: host.to_string(),
         port,
+        confirmed,
     })
 }
 
@@ -56,6 +65,7 @@ pub(crate) struct SessionRecorder {
     session_started_at: String,
     db: DbPool,
     open_server: Arc<Mutex<Option<String>>>,
+    confirmed_joins: Arc<AtomicBool>,
 }
 
 impl SessionRecorder {
@@ -95,11 +105,12 @@ impl SessionRecorder {
             session_started_at: session.started_at,
             db: state.services.db.clone(),
             open_server: Arc::new(Mutex::new(None)),
+            confirmed_joins: Arc::default(),
         })
     }
 
     /// Re-attaches to a row left open by a previous launcher run so a game that
-    /// outlived the launcher keeps recording into the same session
+    /// outlived the launcher is closed out in the same session
     pub(crate) fn resume(
         db: DbPool,
         session_started_at: SessionId,
@@ -109,6 +120,7 @@ impl SessionRecorder {
             session_started_at,
             db,
             open_server: Arc::new(Mutex::new(open_server)),
+            confirmed_joins: Arc::default(),
         }
     }
 
@@ -146,6 +158,19 @@ impl SessionRecorder {
 
     async fn open(&self, join: ServerJoin) {
         let mut open = self.open_server.lock().await;
+        if !join.confirmed {
+            if self.confirmed_joins.load(Ordering::Relaxed) {
+                return;
+            }
+        } else if !self.confirmed_joins.swap(true, Ordering::Relaxed) {
+            match session_dao::delete_session_servers(&self.db, &self.session_started_at).await {
+                Ok(_) => *open = None,
+                Err(err) => {
+                    tracing::warn!(error = %err, "failed to clear unconfirmed server joins");
+                }
+            }
+        }
+
         if let Some(prev) = open.take()
             && let Err(err) = session_dao::finish_server(&self.db, &prev).await
         {
@@ -214,6 +239,20 @@ mod tests {
         .expect("should parse");
         assert_eq!(join.host, "mc.hypixel.net");
         assert_eq!(join.port, Some(25565));
+        assert!(join.confirmed);
+    }
+
+    #[test]
+    fn a_connect_line_is_an_unconfirmed_join() {
+        let join =
+            parse_server_join("[INFO]: Connecting to mc.hypixel.net, 25565").expect("should parse");
+        assert_eq!(join.host, "mc.hypixel.net");
+        assert_eq!(join.port, Some(25565));
+        assert!(!join.confirmed);
+        assert!(
+            parse_server_join("[INFO]: Connecting to voice chat server: 'vc.example.com:24454'")
+                .is_none()
+        );
     }
 
     #[test]
@@ -257,6 +296,103 @@ mod tests {
                 "[INFO]: Joined multiplayer server voice chat: 'vc.example.com:24454'"
             )
             .is_none()
+        );
+    }
+
+    async fn recorder(dir: &std::path::Path) -> SessionRecorder {
+        let db = oneclient_db::connect(dir.join("test.db")).await.unwrap();
+        let cluster = oneclient_db::dao::cluster::insert(
+            &db,
+            &oneclient_db::models::NewCluster {
+                name: "test",
+                folder_name: "test",
+                mc_version: "1.21.11",
+                mc_loader: 1,
+                mc_loader_version: None,
+                setting_profile_name: None,
+                stage: 0,
+                kind: 0,
+                user_created: 0,
+                description: None,
+                tags: "[]",
+                cover_path: None,
+            },
+        )
+        .await
+        .unwrap();
+        let session = session_dao::insert_session(
+            &db,
+            &NewGameSession {
+                cluster_id: cluster.id,
+                started_at: &chrono::Utc::now().to_rfc3339(),
+                ram_allocated_mb: 4096,
+                mods_enabled: 0,
+                java_vendor: None,
+                java_version: None,
+            },
+        )
+        .await
+        .unwrap();
+        SessionRecorder::resume(db, session.started_at, None)
+    }
+
+    async fn recorded(lines: &[&str]) -> Vec<(String, bool)> {
+        const EXIT: &str = "2100-01-01T00:00:00+00:00";
+        let dir = std::env::temp_dir().join(format!("oneclient-session-{}", uuid::Uuid::new_v4()));
+        let recorder = recorder(&dir).await;
+        let (db, id) = (recorder.db.clone(), recorder.session_started_at.clone());
+        for line in lines {
+            recorder.observe(line).await;
+        }
+        recorder.finish_at(EXIT, None).await;
+        let rows = session_dao::list_session_servers(&db, &id).await.unwrap();
+        db.close().await;
+        std::fs::remove_dir_all(&dir).unwrap();
+        rows.into_iter()
+            .map(|row| (row.address, row.disconnected_at.unwrap() != EXIT))
+            .collect()
+    }
+
+    fn row(host: &str, closed_early: bool) -> (String, bool) {
+        (host.to_string(), closed_early)
+    }
+
+    #[tokio::test]
+    async fn a_connect_line_counts_through_renderer_reloads_until_exit() {
+        let rows = recorded(&[
+            "[INFO]: Connecting to a.example.com, 25565",
+            "[INFO]: Stopping worker threads",
+            "[INFO]: Started 2 worker threads",
+        ])
+        .await;
+        assert_eq!(rows, [row("a.example.com", false)]);
+    }
+
+    #[tokio::test]
+    async fn singleplayer_ends_a_connect_line() {
+        let rows = recorded(&[
+            "[INFO]: Connecting to a.example.com, 25565",
+            "[INFO]: Starting integrated minecraft server version 1.21.11",
+        ])
+        .await;
+        assert_eq!(rows, [row("a.example.com", true)]);
+    }
+
+    #[tokio::test]
+    async fn a_confirmed_join_replaces_connect_lines() {
+        let rows = recorded(&[
+            "[INFO]: Connecting to cancelled.example.com, 25565",
+            "[INFO]: Connecting to a.example.com, 25565",
+            "[INFO]: Joined multiplayer server a.example.com, 25565",
+            "[INFO]: Disconnected from server",
+            "[INFO]: Connecting to cancelled.example.com, 25565",
+            "[INFO]: Connecting to b.example.com, 25565",
+            "[INFO]: Joined multiplayer server b.example.com, 25565",
+        ])
+        .await;
+        assert_eq!(
+            rows,
+            [row("a.example.com", true), row("b.example.com", false)]
         );
     }
 }

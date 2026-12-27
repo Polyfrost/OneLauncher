@@ -5,6 +5,7 @@ mod folder_packs;
 mod game_options;
 pub mod gpu;
 mod heal;
+pub(crate) mod last_good;
 mod launch;
 mod log_replay;
 pub(crate) mod natives;

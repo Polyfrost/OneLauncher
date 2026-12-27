@@ -13,6 +13,7 @@ use oneclient_events::GroupedProgressSession;
 
 use crate::LauncherResult;
 use crate::clusters::modpack::{linked_modpack_archive, repair_modpack_cluster};
+use crate::game::last_good::COPIES_DIR;
 use crate::state::LauncherState;
 
 const KEPT_DIRS: [&str; 4] = ["saves", "screenshots", "logs", "crash-reports"];
@@ -219,11 +220,13 @@ async fn move_cluster_files(cluster: &Cluster, report: &mut ResetReport) -> Laun
             moving.push(name);
         }
     }
-    if polyio::symlink_metadata(cluster_dir.join(OVERRIDE_LOCK))
-        .await
-        .is_ok()
-    {
-        moving.push(OVERRIDE_LOCK.to_string());
+    for rel in [OVERRIDE_LOCK, COPIES_DIR] {
+        if polyio::symlink_metadata(cluster_dir.join(rel))
+            .await
+            .is_ok()
+        {
+            moving.push(rel.to_string());
+        }
     }
 
     {

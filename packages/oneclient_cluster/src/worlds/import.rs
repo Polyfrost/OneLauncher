@@ -8,7 +8,7 @@ use crate::cluster::Cluster;
 use crate::error::ClusterResult;
 use crate::manager::rename_with_retry;
 
-use super::{LEVEL_DAT, SAVES_DIR, WorldsError};
+use super::{LEVEL_DAT, PACK_META, SAVES_DIR, WorldsError};
 
 const FALLBACK_NAME: &str = "World";
 pub const WORLD_STAGING_PREFIX: &str = "oneclient-world-";
@@ -81,7 +81,11 @@ pub async fn world_zip_size(zip: &Path) -> ClusterResult<u64> {
 
 pub async fn is_world_zip(zip: &Path) -> bool {
     match polyio::zip_entry_names_lossy(zip).await {
-        Ok(entries) => !world_roots(&entries).is_empty(),
+        Ok(entries) => {
+            let roots = world_roots(&entries);
+            let is_pack = entries.iter().any(|name| normalize(name) == PACK_META);
+            roots.iter().any(|root| root.is_empty() || !is_pack)
+        }
         Err(_) => false,
     }
 }
@@ -91,7 +95,7 @@ fn world_name(root: &str, zip: &Path) -> String {
         .trim_end_matches('/')
         .rsplit('/')
         .next()
-        .filter(|name| !name.is_empty())
+        .filter(|name| !name.is_empty() && !name.contains(char::REPLACEMENT_CHARACTER))
         .map(str::to_string)
         .or_else(|| {
             zip.file_stem()
@@ -335,6 +339,25 @@ mod tests {
         assert!(is_world_zip(&zip).await);
         assert_eq!(import_into(&dir, &zip).await.unwrap(), "Château");
         assert!(dir.join("game/saves/Château/level.dat").is_file());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn an_undecodable_folder_name_falls_back_to_the_zip_name() {
+        let zip = Path::new("Castle.zip");
+        assert_eq!(world_name("Ch\u{FFFD}teau/", zip), "Castle");
+        assert_eq!(world_name("Château/", zip), "Château");
+    }
+
+    #[tokio::test]
+    async fn a_pack_with_a_sample_world_is_not_a_world() {
+        let dir = scratch("pack");
+        let zip = dir.join("pack.zip");
+        write_zip(&zip, &[("pack.mcmeta", b"{}"), ("demo/level.dat", b"level")]).await;
+        assert!(!is_world_zip(&zip).await);
+
+        write_zip(&zip, &[("pack.mcmeta", b"{}"), ("level.dat", b"level")]).await;
+        assert!(is_world_zip(&zip).await);
         std::fs::remove_dir_all(dir).unwrap();
     }
 

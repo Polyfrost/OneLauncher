@@ -5,6 +5,7 @@
 #![recursion_limit = "256"]
 
 use freya::prelude::*;
+use freya::winit::dpi::LogicalSize;
 use oneclient_app::state::{AppState, LauncherInit};
 use oneclient_app::{
     Actions, ConfirmLinkOverlay, DisableConfirmState, DisableDependentsOverlay,
@@ -336,6 +337,10 @@ fn main() {
         .with_plugin(freya::metrics::MetricsPlugin::default())
         .with_default_font(theme::DEFAULT_FONT);
 
+    if let Ok(dir) = oneclient_common::paths::shader_cache_dir() {
+        launch_config = launch_config.with_shader_cache_dir(dir);
+    }
+
     #[cfg(target_os = "windows")]
     {
         launch_config =
@@ -359,6 +364,8 @@ fn main() {
 }
 
 fn main_window_config(app: OneClientApp, start_maximized: bool) -> WindowConfig {
+    const MIN_SIZE: LogicalSize<f64> = LogicalSize::new(800., 600.);
+
     let window_config = WindowConfig::new_app(app)
         .with_title(constants::WINDOW_TITLE)
         .with_renderer(platform::renderer())
@@ -367,7 +374,12 @@ fn main_window_config(app: OneClientApp, start_maximized: bool) -> WindowConfig 
             "../icons/128x128.png"
         )))
         .with_size(1200., 800.)
-        .with_min_size(800., 600.)
+        .with_min_size(MIN_SIZE.width, MIN_SIZE.height)
+        .with_window_handle(move |window| {
+            if !start_maximized {
+                platform::fit::fit_to_screen(window, MIN_SIZE);
+            }
+        })
         .with_transparency(false)
         .with_background(Color::BLACK)
         // A half-copied data folder is unrecoverable, so the window refuses to

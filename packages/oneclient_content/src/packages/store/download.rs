@@ -4,6 +4,7 @@ use oneclient_db::models::ArtifactRow;
 use super::paths::{artifact_absolute_path, cache_file_path, relative_cache_path};
 use crate::ctx::ContentCtx;
 use crate::error::ContentResult;
+use crate::packages::local_manifest;
 use crate::packages::types::{ExternalFile, VersionDetail, VersionFile};
 use oneclient_common::constants::MODRINTH_CDN_PREFIX;
 use oneclient_common::domain::{ContentType, GameLoader, ProviderId};
@@ -46,6 +47,34 @@ pub(crate) async fn cached_copy(hash: &str, ctx: &ContentCtx) -> ContentResult<C
         cached.display()
     );
     Ok(CachedCopy::Damaged(cached))
+}
+
+pub(crate) async fn refile_pack(
+    row: ArtifactRow,
+    requested: ContentType,
+    ctx: &ContentCtx,
+) -> ContentResult<ArtifactRow> {
+    if row.content_type != ContentType::Mod as i64
+        || !matches!(requested, ContentType::ResourcePack | ContentType::Shader)
+        || !local_manifest::is_zip_without_a_mod(&artifact_absolute_path(&row.path)?).await
+    {
+        return Ok(row);
+    }
+
+    tracing::info!(file = %row.file_name, ?requested, "filing a pack that was stored as a mod");
+    let row = artifact_dao::insert_artifact(
+        &ctx.db,
+        &row.hash,
+        requested as i64,
+        &row.path,
+        &row.file_name,
+        row.size_bytes,
+    )
+    .await?;
+    if let Err(err) = super::record_manifest(&row, requested, ctx).await {
+        tracing::debug!("could not read {} for metadata: {err}", row.file_name);
+    }
+    Ok(row)
 }
 
 /// What a file is downloaded for. Modrinth reads it from the
@@ -147,7 +176,7 @@ pub async fn download_version_file(
     let cached = if force {
         CachedCopy::Missing
     } else {
-        cached_version_file(provider, project_id, version, &hash, ctx).await?
+        cached_version_file(provider, project_id, version, content_type, &hash, ctx).await?
     };
     if let CachedCopy::Intact(row) = cached {
         return Ok(row);
@@ -184,11 +213,13 @@ pub(super) async fn cached_version_file(
     provider: ProviderId,
     project_id: &str,
     version: &VersionDetail,
+    content_type: ContentType,
     hash: &str,
     ctx: &ContentCtx,
 ) -> ContentResult<CachedCopy> {
-    let cached = cached_copy(hash, ctx).await?;
-    if let CachedCopy::Intact(_) = cached {
+    let mut cached = cached_copy(hash, ctx).await?;
+    if let CachedCopy::Intact(row) = cached {
+        cached = CachedCopy::Intact(refile_pack(row, content_type, ctx).await?);
         // The cached copy may have arrived as a local import, which
         // knows nothing of its provider; this download does
         record_release(provider, project_id, version, hash, ctx).await?;
@@ -278,7 +309,7 @@ pub async fn download_external(
         cached_copy(&hash, ctx).await?
     };
     if let CachedCopy::Intact(row) = cached {
-        return Ok(row);
+        return refile_pack(row, file.content_type, ctx).await;
     }
 
     let dest = cache_file_path(

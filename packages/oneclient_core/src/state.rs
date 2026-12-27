@@ -84,6 +84,9 @@ impl LauncherState {
         services.requester.set_config(net_config);
         let auth =
             Arc::new(AuthService::load(services.requester.clone(), services.events.clone()).await?);
+        for account in auth.list_accounts().await {
+            oneclient_cluster::logs::censor_username(&account.username);
+        }
         let java = JavaService::new(
             std::sync::Arc::new(crate::java_store::SqlJavaStore::new(services.db.clone())),
             services.requester.clone(),
@@ -131,6 +134,11 @@ pub fn run_startup_tasks(state: &Arc<LauncherState>) {
     let crash_data = Arc::clone(state);
     tokio::spawn(async move {
         crate::game::crashdata::load(&crash_data.services.requester).await;
+    });
+
+    let images = Arc::clone(state);
+    tokio::spawn(async move {
+        crate::images::prune_unused(&images).await;
     });
 
     let background = Arc::clone(state);
@@ -243,6 +251,7 @@ async fn retry_bundle_sync(state: Arc<LauncherState>) {
         .services
         .events
         .signal(oneclient_events::Signal::ClustersChanged);
+    crate::game::prefetch_bundle_updates_for_last_played(&state).await;
 }
 
 pub async fn shutdown(state: &LauncherState) {

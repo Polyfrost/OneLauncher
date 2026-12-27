@@ -4,9 +4,9 @@ use freya::prelude::*;
 use freya::router::*;
 
 use crate::hooks::use_dispatch;
-use crate::ipc::{self, IpcCommand};
 use crate::platform;
 use crate::routes::Route;
+use oneclient_cli::ipc::{self, Incoming, IpcCommand};
 
 thread_local! {
     /// The open main window's router, `None` while it's closed to the background
@@ -37,12 +37,50 @@ pub fn use_ipc_commands() {
         };
 
         spawn_global(async move {
-            while let Some(command) = inbox.recv().await {
+            while let Some(incoming) = inbox.recv().await {
+                let command = match incoming {
+                    Incoming::Window(command) => command,
+                    Incoming::Run(command, out) => {
+                        if oneclient_core::relocate::in_progress() {
+                            out.fail(
+                                "OneClient is moving its data folder, try again once it finishes",
+                            );
+                            continue;
+                        }
+                        tokio::spawn(async move {
+                            match crate::launcher::state() {
+                                Ok(state) => {
+                                    let pending =
+                                        oneclient_common::paths::data_dir().ok().and_then(|dir| {
+                                            oneclient_core::relocate::restart_pending(&state, dir)
+                                        });
+                                    if let Some(reason) = pending {
+                                        out.fail(reason);
+                                        return;
+                                    }
+                                    oneclient_cli::run(
+                                        oneclient_cli::Host::Gui,
+                                        state,
+                                        command,
+                                        out,
+                                    )
+                                    .await;
+                                }
+                                Err(_) => {
+                                    out.fail("OneClient is still starting, try again in a moment")
+                                }
+                            }
+                        });
+                        continue;
+                    }
+                };
                 match command {
                     IpcCommand::Focus => platform::focus_window(),
                     IpcCommand::Launch(folder) => {
                         platform::focus_window();
-                        dispatch.request_launch_by_folder(folder);
+                        if let Some(folder) = oneclient_protocol::launch_folder(&folder) {
+                            dispatch.request_launch_by_folder(folder);
+                        }
                     }
                     IpcCommand::ImportShare(code) => {
                         platform::focus_window();
@@ -68,6 +106,22 @@ pub fn use_ipc_commands() {
                             dispatch.kill_cluster(cluster_id);
                         }
                     }
+                    IpcCommand::Refresh => {
+                        dispatch.reload_settings();
+                        dispatch.resume_imports();
+                        spawn_global(crate::hooks::invalidate_after_cli());
+                        let cloud = dispatch.clone();
+                        spawn_global(async move { cloud.refresh_cloud_sync().await });
+                    }
+                    IpcCommand::CheckUpdate => {
+                        if let Ok(state) = crate::launcher::state() {
+                            crate::updater::spawn_update_check(
+                                false,
+                                state.services.events.clone(),
+                            );
+                        }
+                    }
+                    IpcCommand::DeclineTerms => dispatch.decline_tos(),
                     IpcCommand::Close => platform::close(),
                     IpcCommand::Quit => platform::quit(),
                 }

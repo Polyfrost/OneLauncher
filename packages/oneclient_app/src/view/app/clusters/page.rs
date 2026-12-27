@@ -26,6 +26,7 @@ use crate::ui::{
 use crate::utils::{
     ClusterGroups, GridSelection, ReleaseLine, default_line, default_loader, default_version_key,
     format_duration, line_title, resolve_cluster, sort_clusters_for_home, split_clusters,
+    version_sort_key,
 };
 use crate::view::app::clusters::CreateInstanceModal;
 use crate::view::app::{launch_button_state, launch_syncing, use_shared_dir_taken};
@@ -121,14 +122,18 @@ pub(crate) enum Sort {
     OldestFirst,
     NameAsc,
     NameDesc,
+    VersionNewest,
+    VersionOldest,
 }
 
 impl Sort {
-    const ALL: [Sort; 4] = [
+    const ALL: [Sort; 6] = [
         Sort::RecentFirst,
         Sort::OldestFirst,
         Sort::NameAsc,
         Sort::NameDesc,
+        Sort::VersionNewest,
+        Sort::VersionOldest,
     ];
 
     fn label(self) -> &'static str {
@@ -137,6 +142,8 @@ impl Sort {
             Sort::OldestFirst => t("oneclient.clusters.page.sort.oldest"),
             Sort::NameAsc => t("oneclient.clusters.page.sort.name_asc"),
             Sort::NameDesc => t("oneclient.clusters.page.sort.name_desc"),
+            Sort::VersionNewest => t("oneclient.clusters.page.sort.version_newest"),
+            Sort::VersionOldest => t("oneclient.clusters.page.sort.version_oldest"),
         }
     }
 }
@@ -151,6 +158,8 @@ impl Component for Clusters {
         let show_create = use_state(|| false);
         let mut selected = use_state(|| None::<GridSelection>);
         let mut selected_cluster = use_state(|| None::<i64>);
+        let last_press = use_state(|| None::<(GridSelection, std::time::Instant)>);
+        let dispatch = use_dispatch();
         let mut filter = use_state(|| Filter::All);
         let query = use_state(String::new);
         let loaders = use_state(Vec::<String>::new);
@@ -333,7 +342,18 @@ impl Component for Clusters {
                     (true, Some(c), _) | (_, _, [c]) => cluster_caption(c),
                     _ => tf("oneclient.clusters.page.instance_count", &[&list.len()]),
                 };
+                // a line with several instances needs its picker, so only a lone one launches
+                let lone = match list.as_slice() {
+                    [only] => Some(only.id),
+                    _ => None,
+                };
+                let dispatch = dispatch.clone();
                 let on_press = move |_| {
+                    if is_double_press(last_press, item)
+                        && let Some(id) = lone
+                    {
+                        dispatch.launch_cluster(id);
+                    }
                     selected.set(Some(item));
                     selected_cluster.set(None);
                 };
@@ -354,7 +374,13 @@ impl Component for Clusters {
                 .map(|c| {
                     let item = GridSelection::Instance(c.id);
                     let is_selected = current == Some(item);
-                    let on_press = move |_| selected.set(Some(item));
+                    let (id, dispatch) = (c.id, dispatch.clone());
+                    let on_press = move |_| {
+                        if is_double_press(last_press, item) {
+                            dispatch.launch_cluster(id);
+                        }
+                        selected.set(Some(item));
+                    };
                     let menu = Some(ClusterMenuTarget::for_cluster(c, true));
                     if grid {
                         VersionCard::for_instance(c, is_selected, on_press)
@@ -502,8 +528,27 @@ pub(crate) fn shown<'a>(
         Sort::OldestFirst => list.reverse(),
         Sort::NameAsc => list.sort_by_key(|c| c.name.to_lowercase()),
         Sort::NameDesc => list.sort_by_key(|c| std::cmp::Reverse(c.name.to_lowercase())),
+        Sort::VersionNewest => {
+            list.sort_by(|a, b| compare_versions(&a.mc_version, &b.mc_version, true))
+        }
+        Sort::VersionOldest => {
+            list.sort_by(|a, b| compare_versions(&a.mc_version, &b.mc_version, false))
+        }
     }
     list
+}
+
+/// Orders Minecraft versions numerically, so `1.21.10` comes after `1.21.2`, and versions that
+/// don't parse, like snapshots, go last either way
+fn compare_versions(a: &str, b: &str, newest_first: bool) -> std::cmp::Ordering {
+    let key = |version: &str| Some(version_sort_key(version)).filter(|key| *key != (0, 0, 0));
+    match (key(a), key(b)) {
+        (Some(a), Some(b)) if newest_first => b.cmp(&a),
+        (Some(a), Some(b)) => a.cmp(&b),
+        (Some(_), None) => std::cmp::Ordering::Less,
+        (None, Some(_)) => std::cmp::Ordering::Greater,
+        (None, None) => std::cmp::Ordering::Equal,
+    }
 }
 
 fn cluster_caption(cluster: &Cluster) -> String {
@@ -807,7 +852,7 @@ impl Component for Sidebar {
 
         let cluster_id = self.cluster_id;
         let syncing = launch_syncing(&launcher, self.uses_bundles);
-        let shared_dir_taken = use_shared_dir_taken(cluster_id);
+        let (shared_dir_taken, launch_tooltip) = use_shared_dir_taken(cluster_id);
         let art_height = art_height_for(*sidebar_height.read());
         let top_padding = if art_height.is_some() { 4. } else { 22. };
 
@@ -883,6 +928,7 @@ impl Component for Sidebar {
                                 cluster_id,
                                 dispatch,
                                 launch_button_state(&game, cluster_id, syncing, shared_dir_taken),
+                                launch_tooltip,
                             ))
                             .child(
                                 Button::new()
@@ -973,6 +1019,18 @@ fn meta_list(meta: &[(&'static str, String)]) -> Element {
         .into_element()
 }
 
+/// Two presses on the same card this close together count as a double click
+fn is_double_press(
+    mut last: State<Option<(GridSelection, std::time::Instant)>>,
+    item: GridSelection,
+) -> bool {
+    let now = std::time::Instant::now();
+    let double = matches!(*last.read(), Some((prev, at)) if prev == item
+        && now.duration_since(at) < std::time::Duration::from_millis(400));
+    last.set(if double { None } else { Some((item, now)) });
+    double
+}
+
 fn art_height_for(sidebar_height: f32) -> Option<f32> {
     if sidebar_height <= 0. {
         return Some(ART_MAX_HEIGHT_PX);
@@ -987,12 +1045,14 @@ fn play_button(
     cluster_id: i64,
     dispatch: crate::Actions,
     state: (&'static str, bool),
+    tooltip: Option<String>,
 ) -> impl IntoElement {
     let (label, enabled) = state;
     Button::new()
         .primary()
         .width(Size::flex(1.))
         .enabled(enabled)
+        .map(tooltip.filter(|_| !enabled), Button::tooltip)
         .on_press(move |_| {
             if enabled {
                 dispatch.launch_cluster(cluster_id);
@@ -1059,4 +1119,33 @@ fn sidebar_error(width: f32) -> Element {
                 .color(colors::fg_secondary()),
         )
         .into_element()
+}
+
+#[cfg(test)]
+mod version_sort_tests {
+    use super::compare_versions;
+
+    fn sorted(newest_first: bool) -> Vec<&'static str> {
+        let mut list = vec![
+            "1.21.10", "26.1.2", "1.8.9", "25w14a", "1.21.2", "26.3", "1.21",
+        ];
+        list.sort_by(|a, b| compare_versions(a, b, newest_first));
+        list
+    }
+
+    #[test]
+    fn versions_sort_by_number_not_by_text() {
+        assert_eq!(
+            sorted(true),
+            [
+                "26.3", "26.1.2", "1.21.10", "1.21.2", "1.21", "1.8.9", "25w14a"
+            ]
+        );
+        assert_eq!(
+            sorted(false),
+            [
+                "1.8.9", "1.21", "1.21.2", "1.21.10", "26.1.2", "26.3", "25w14a"
+            ]
+        );
+    }
 }

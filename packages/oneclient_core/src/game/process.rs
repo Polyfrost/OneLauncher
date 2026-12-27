@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, PoisonError};
 use std::time::Instant;
 
-use sysinfo::{Pid, ProcessesToUpdate, Signal, System};
+use sysinfo::{Pid, ProcessesToUpdate, System};
 use tokio::sync::oneshot;
 
 use oneclient_events::LaunchStage;
@@ -36,19 +36,71 @@ pub fn is_process_alive(pid: u32, started_at: Option<u64>) -> bool {
     }
 }
 
-/// For games re-adopted after a launcher restart where no `Child` handle
-/// survives to kill through
-pub fn kill_process(pid: u32) -> bool {
+/// Asks the game to close so it can save first
+///
+/// Returns false when the request could not be delivered, in which case the
+/// caller should force kill instead of waiting
+pub fn request_close(pid: u32) -> bool {
     let Some((sys, pid)) = probe(pid) else {
         return false;
     };
     let Some(process) = sys.process(pid) else {
         return false;
     };
-    // Prefer a graceful terminate so the game can save before shutting down
-    process
-        .kill_with(Signal::Term)
-        .unwrap_or_else(|| process.kill())
+    request_close_inner(process)
+}
+
+#[cfg(not(windows))]
+fn request_close_inner(process: &sysinfo::Process) -> bool {
+    use sysinfo::Signal;
+
+    process.kill_with(Signal::Term).unwrap_or(false)
+}
+
+// Windows has no SIGTERM: sysinfo only supports Kill there, which is
+// `taskkill /F`. Posting WM_CLOSE is the same as clicking the window's X
+#[cfg(windows)]
+fn request_close_inner(process: &sysinfo::Process) -> bool {
+    use windows_sys::Win32::Foundation::{HWND, LPARAM};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        EnumWindows, GW_OWNER, GetWindow, GetWindowThreadProcessId, IsWindowVisible, PostMessageW,
+        WM_CLOSE,
+    };
+    use windows_sys::core::BOOL;
+
+    struct Search {
+        pid: u32,
+        posted: bool,
+    }
+
+    unsafe extern "system" fn visit(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        unsafe {
+            let search = &mut *(lparam as *mut Search);
+            let mut owner = 0;
+            GetWindowThreadProcessId(hwnd, &mut owner);
+            if owner == search.pid
+                && IsWindowVisible(hwnd) != 0
+                && GetWindow(hwnd, GW_OWNER).is_null()
+            {
+                search.posted |= PostMessageW(hwnd, WM_CLOSE, 0, 0) != 0;
+            }
+        }
+        1
+    }
+
+    let mut search = Search {
+        pid: process.pid().as_u32(),
+        posted: false,
+    };
+    unsafe { EnumWindows(Some(visit), &raw mut search as LPARAM) };
+    search.posted
+}
+
+pub fn force_kill(pid: u32) -> bool {
+    let Some((sys, pid)) = probe(pid) else {
+        return false;
+    };
+    sys.process(pid).is_some_and(sysinfo::Process::kill)
 }
 
 #[derive(Debug, Clone)]

@@ -15,6 +15,17 @@ use crate::theme::{colors, rounded, text_size};
 use crate::ui::fmt_date;
 use crate::utils::{format_res, format_size};
 
+pub fn copy_screenshot(dispatch: &Actions, path: PathBuf) {
+    crate::platform::copy_image_to_clipboard(path);
+    dispatch
+        .notify(t("oneclient.components.button.copied"))
+        .body(t("oneclient.components.screenshot_viewer.copied"))
+        .info()
+        .icon(IconType::ClipboardCheck)
+        .toast_only()
+        .send();
+}
+
 #[derive(PartialEq)]
 pub struct ScreenshotViewer {
     shots: Vec<ScreenshotInfo>,
@@ -209,18 +220,7 @@ impl Component for ScreenshotViewer {
                                         Button::new()
                                             .secondary()
                                             .on_press(move |_| {
-                                                crate::platform::copy_image_to_clipboard(
-                                                    copy_path.clone(),
-                                                );
-                                                copy_dispatch
-                                                    .notify(t("oneclient.components.button.copied"))
-                                                    .body(t(
-                                                        "oneclient.components.screenshot_viewer.copied",
-                                                    ))
-                                                    .info()
-                                                    .icon(IconType::ClipboardCheck)
-                                                    .toast_only()
-                                                    .send();
+                                                copy_screenshot(&copy_dispatch, copy_path.clone());
                                             })
                                             .child(Icon::new(IconType::Copy01).size(14.))
                                             .text(t("oneclient.common.copy")),
@@ -282,14 +282,7 @@ pub fn screenshot_context_menu(
             },
         )
         .action(IconType::Copy01, t("oneclient.common.copy"), move |()| {
-            crate::platform::copy_image_to_clipboard(copy_path.clone());
-            dispatch
-                .notify(t("oneclient.components.button.copied"))
-                .body(t("oneclient.components.screenshot_viewer.copied"))
-                .info()
-                .icon(IconType::ClipboardCheck)
-                .toast_only()
-                .send();
+            copy_screenshot(&dispatch, copy_path.clone());
         })
         .separator()
         .danger_action(IconType::Trash01, t("oneclient.common.delete"), move |()| {

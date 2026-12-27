@@ -2,6 +2,7 @@ use freya::prelude::*;
 use freya::router::RouterContext;
 use oneclient_db::console::{ConsoleQueryResult, run_console_query};
 use oneclient_db::models::OptionalModStatus;
+use oneclient_mc::FailedAssets;
 
 use oneclient_auth::preview_samples;
 use oneclient_core::game::{
@@ -1573,7 +1574,10 @@ fn prompt_button(
                 };
                 let answer = oneclient_core::game::confirm_incomplete_install(
                     &state.services.mc(),
-                    failed_assets,
+                    FailedAssets {
+                        count: failed_assets,
+                        network: None,
+                    },
                     failed_libraries,
                 )
                 .await;

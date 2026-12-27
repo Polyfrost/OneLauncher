@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::sync::{Arc, Mutex};
 
-use oneclient_events::{Choice, EventBus, GroupedProgressSession, Prompt};
+use oneclient_events::{Choice, EventBus, GroupedProgressSession, Prompt, Signal};
 use oneclient_net::RequestClient;
 
 use crate::checker::{self, JavaCheckInfo};
@@ -49,12 +49,18 @@ pub struct JavaService {
     store: Arc<dyn JavaStore>,
     net: RequestClient,
     events: EventBus,
+    no_fixed_package: Mutex<BTreeSet<(String, u32, String)>>,
 }
 
 impl JavaService {
     #[must_use]
     pub fn new(store: Arc<dyn JavaStore>, net: RequestClient, events: EventBus) -> Self {
-        Self { store, net, events }
+        Self {
+            store,
+            net,
+            events,
+            no_fixed_package: Mutex::default(),
+        }
     }
 
     #[must_use]
@@ -71,7 +77,8 @@ impl JavaService {
     pub async fn list_runtimes(&self) -> JavaResult<Vec<JavaRuntime>> {
         let mut runtimes = Vec::new();
         for runtime in self.store.list().await? {
-            if runtime.probe_version == PROBE_VERSION {
+            if runtime.probe_version == PROBE_VERSION && Path::new(&runtime.absolute_path).is_file()
+            {
                 runtimes.push(runtime);
             } else if let Some(runtime) = self.revalidate(runtime).await? {
                 runtimes.push(runtime);
@@ -119,6 +126,7 @@ impl JavaService {
                 "forgetting recorded Java runtime: the executable is gone"
             );
             self.store.delete_by_path(&runtime.absolute_path).await?;
+            self.events.signal(Signal::JavaChanged);
             return Ok(None);
         }
 
@@ -283,22 +291,71 @@ impl JavaService {
     pub async fn replace_below_floor(
         &self,
         runtime: JavaRuntime,
-        native_ok: bool,
-        search_system: bool,
         progress: Option<&GroupedProgressSession>,
     ) -> JavaRuntime {
         if !below_patch_floor(&runtime.version) {
             return runtime;
         }
 
-        // A pin on an emulated Java is a choice, so its replacement stays emulated
-        let native_ok = native_ok && platform::runs_natively(&runtime.os_arch);
+        let mut candidates: Vec<JavaRuntime> = match self.list_runtimes().await {
+            Ok(runtimes) => runtimes
+                .into_iter()
+                .filter(|candidate| fixed_replacement_for(&runtime, candidate))
+                .collect(),
+            Err(err) => {
+                tracing::warn!("could not list Java runtimes: {err}");
+                Vec::new()
+            }
+        };
+        candidates.sort_by_key(|a| std::cmp::Reverse(pick_order(a, &runtime.vendor)));
 
-        match self
-            .prepare(runtime.major, native_ok, search_system, true, progress)
-            .await
-        {
-            Ok(fixed) if !below_patch_floor(&fixed.version) => {
+        let mut fixed = None;
+        for candidate in candidates {
+            if let Ok(Some(valid)) = self.revalidate(candidate).await {
+                fixed = Some(valid);
+                break;
+            }
+        }
+
+        let key = (
+            runtime.vendor.to_string(),
+            runtime.major,
+            runtime.os_arch.clone(),
+        );
+        let asked = self
+            .no_fixed_package
+            .lock()
+            .is_ok_and(|known| known.contains(&key));
+        if fixed.is_none() && !asked {
+            let arches = HostArch::from_os_arch(&runtime.os_arch).map_or_else(
+                || runtime_arches(platform::runs_natively(&runtime.os_arch)),
+                |arch| vec![arch],
+            );
+            match self
+                .install_vendor_runtime(&runtime.vendor, runtime.major, &arches, true, progress)
+                .await
+            {
+                Ok(downloaded) if fixed_replacement_for(&runtime, &downloaded) => {
+                    fixed = Some(downloaded);
+                }
+                Ok(downloaded) => tracing::warn!(
+                    downloaded = %downloaded.version,
+                    "downloaded Java build does not match the pinned one"
+                ),
+                Err(err) => tracing::warn!(
+                    vendor = ?runtime.vendor,
+                    "no fixed Java build from the pinned vendor: {err}"
+                ),
+            }
+            if fixed.is_none()
+                && let Ok(mut known) = self.no_fixed_package.lock()
+            {
+                known.insert(key);
+            }
+        }
+
+        match fixed {
+            Some(fixed) => {
                 tracing::info!(
                     from = %runtime.version,
                     to = %fixed.version,
@@ -307,11 +364,10 @@ impl JavaService {
                 );
                 fixed
             }
-            Ok(_) => runtime,
-            Err(err) => {
+            None => {
                 tracing::warn!(
                     version = %runtime.version,
-                    "pinned Java build has known GC bugs and no fixed one is available: {err}"
+                    "pinned Java build has known GC bugs; keeping it, its vendor has no fixed one"
                 );
                 runtime
             }
@@ -436,7 +492,8 @@ impl JavaService {
         vendor: &JavaVendor,
         major: u32,
     ) -> JavaResult<JavaRuntime> {
-        self.install_vendor_runtime(vendor, major, true, None).await
+        self.install_vendor_runtime(vendor, major, &runtime_arches(true), false, None)
+            .await
     }
 
     #[tracing::instrument(level = "debug", skip(self, progress))]
@@ -444,13 +501,15 @@ impl JavaService {
         &self,
         vendor: &JavaVendor,
         major: u32,
-        native_ok: bool,
+        arches: &[HostArch],
+        fixed_only: bool,
         progress: Option<&GroupedProgressSession>,
     ) -> JavaResult<JavaRuntime> {
         let provider = provider_for_vendor(vendor).ok_or(JavaError::PackageNotFound { major })?;
         let package = provider
-            .latest_package_by_major(major, &runtime_arches(native_ok), &self.net)
+            .latest_package_by_major(major, arches, &self.net)
             .await?
+            .filter(|package| !fixed_only || package_above_patch_floor(&package.java_version))
             .ok_or(JavaError::PackageNotFound { major })?;
 
         let owned = progress.is_none().then(|| {
@@ -541,44 +600,56 @@ impl JavaService {
         native_ok: bool,
         progress: Option<&GroupedProgressSession>,
     ) -> JavaResult<JavaRuntime> {
-        let prompt = Prompt::new(
-			"Java required",
-			format!(
-				"No Java {major} runtime was found. Download it automatically, choose an existing installation folder, or cancel?"
-			),
-		)
-		.option(
-			Choice::primary(JAVA_CHOICE_DOWNLOAD, "Download").picks_selection(JAVA_VENDOR_HINT),
-			JavaPromptAnswer::Download,
-		)
-		.option(
-			Choice::new(JAVA_CHOICE_FOLDER, "Choose folder")
-				.picks_folder(format!("Select a Java {major} installation folder")),
-			JavaPromptAnswer::PickFolder,
-		)
-		.dismiss("Cancel");
+        let mut failure: Option<String> = None;
+        loop {
+            let chosen = self
+                .events
+                .ask(java_prompt(major, failure.as_deref()))
+                .await?;
+            let Some(chosen) = chosen else {
+                return Err(JavaError::Cancelled);
+            };
 
-        let Some(chosen) = self.events.ask(prompt).await? else {
-            return Err(JavaError::Cancelled);
-        };
+            let (source, result) = match chosen.value {
+                JavaPromptAnswer::Download => match chosen.selection() {
+                    Some(vendor) => {
+                        let vendor = JavaVendor::from_str(vendor)
+                            .unwrap_or_else(|_| JavaVendor::Other(vendor.to_string()));
+                        let result = self
+                            .install_vendor_runtime(
+                                &vendor,
+                                major,
+                                &runtime_arches(native_ok),
+                                false,
+                                progress,
+                            )
+                            .await;
+                        (vendor.to_string(), result)
+                    }
+                    None => (
+                        "any vendor".to_string(),
+                        self.download_and_register(major, native_ok, progress).await,
+                    ),
+                },
+                JavaPromptAnswer::PickFolder => match chosen.folder() {
+                    Some(folder) => {
+                        let result = match resolve_java_executable(folder) {
+                            Ok(executable) => self.register_checked(&executable, Some(major)).await,
+                            Err(err) => Err(err),
+                        };
+                        (folder.display().to_string(), result)
+                    }
+                    None => return Err(JavaError::Cancelled),
+                },
+            };
 
-        match chosen.value {
-            JavaPromptAnswer::Download => match chosen.selection() {
-                Some(vendor) => {
-                    let vendor = JavaVendor::from_str(vendor)
-                        .unwrap_or_else(|_| JavaVendor::Other(vendor.to_string()));
-                    self.install_vendor_runtime(&vendor, major, native_ok, progress)
-                        .await
+            match result {
+                Err(err) if asks_again_after(&err) => {
+                    tracing::warn!(major, %source, "Java install failed, asking again: {err}");
+                    failure = Some(install_failure(major, &source, &err));
                 }
-                None => self.download_and_register(major, native_ok, progress).await,
-            },
-            JavaPromptAnswer::PickFolder => match chosen.folder() {
-                Some(folder) => {
-                    let executable = resolve_java_executable(folder)?;
-                    self.register_checked(&executable, Some(major)).await
-                }
-                None => Err(JavaError::Cancelled),
-            },
+                result => return result,
+            }
         }
     }
 
@@ -609,27 +680,31 @@ impl JavaService {
                     .map(move |p| (p, arch))
             })
             .collect();
+        let mut query_err = None;
+        let mut install_err = None;
         for (provider, arch) in attempts {
             let vendor = provider.vendor();
 
-            let packages = provider
+            let packages = match provider
                 .list_arch_packages(Some(major), arch, &self.net)
-                .await;
-            let package = match &packages {
-                Ok(packages) => match packages
-                    .iter()
-                    .find(|p| p.java_version.first() == Some(&major))
-                    .or_else(|| packages.first())
-                    .filter(|p| !fixed_only || !numbers_below_patch_floor(&p.java_version))
-                {
-                    Some(package) => package,
-                    None => {
-                        tracing::warn!(?vendor, major, ?arch, "no packages found");
-                        continue;
-                    }
-                },
+                .await
+            {
+                Ok(packages) => packages,
                 Err(err) => {
                     tracing::warn!(?vendor, major, "failed to query packages: {err}");
+                    query_err = Some(err);
+                    continue;
+                }
+            };
+            let package = match packages
+                .iter()
+                .find(|p| p.java_version.first() == Some(&major))
+                .or_else(|| packages.first())
+                .filter(|p| !fixed_only || !numbers_below_patch_floor(&p.java_version))
+            {
+                Some(package) => package,
+                None => {
+                    tracing::warn!(?vendor, major, ?arch, "no packages found");
                     continue;
                 }
             };
@@ -640,11 +715,17 @@ impl JavaService {
                 .await
             {
                 Ok(executable) => return self.register_checked(&executable, Some(major)).await,
-                Err(err) => tracing::warn!(?vendor, major, "install failed: {err}"),
+                Err(err) if err.is_transient() => return Err(err),
+                Err(err) => {
+                    tracing::warn!(?vendor, major, "install failed: {err}");
+                    install_err.get_or_insert(err);
+                }
             }
         }
 
-        Err(JavaError::PackageNotFound { major })
+        Err(install_err
+            .or(query_err)
+            .unwrap_or(JavaError::PackageNotFound { major }))
     }
 
     #[tracing::instrument(level = "debug", skip(self))]
@@ -699,6 +780,56 @@ impl JavaService {
 
         Ok(self.store.upsert(&runtime).await?)
     }
+}
+
+fn asks_again_after(err: &JavaError) -> bool {
+    !matches!(
+        err,
+        JavaError::Cancelled | JavaError::Events(_) | JavaError::Store(_)
+    )
+}
+
+fn install_failure(major: u32, source: &str, err: &JavaError) -> String {
+    let mut cause: &dyn std::error::Error = err;
+    while let Some(next) = cause.source() {
+        cause = next;
+    }
+    format!("Setting up Java {major} from {source} failed: {cause}")
+}
+
+fn java_prompt(major: u32, failure: Option<&str>) -> Prompt<JavaPromptAnswer> {
+    let (title, body) = match failure {
+        Some(failure) => ("Java setup failed", failure.to_string()),
+        None => (
+            "Java required",
+            format!(
+                "No Java {major} runtime was found. Download it automatically, choose an existing installation folder, or cancel?"
+            ),
+        ),
+    };
+    Prompt::new(title, body)
+        .option(
+            Choice::primary(JAVA_CHOICE_DOWNLOAD, "Download").picks_selection(JAVA_VENDOR_HINT),
+            JavaPromptAnswer::Download,
+        )
+        .option(
+            Choice::new(JAVA_CHOICE_FOLDER, "Choose folder")
+                .picks_folder(format!("Select a Java {major} installation folder")),
+            JavaPromptAnswer::PickFolder,
+        )
+        .dismiss("Cancel")
+}
+
+fn fixed_replacement_for(pin: &JavaRuntime, candidate: &JavaRuntime) -> bool {
+    candidate.major == pin.major
+        && candidate.vendor == pin.vendor
+        && candidate.os_arch == pin.os_arch
+        && candidate.is_jdk >= pin.is_jdk
+        && !below_patch_floor(&candidate.version)
+}
+
+fn package_above_patch_floor(version: &[u32]) -> bool {
+    version.len() > 1 && !numbers_below_patch_floor(version)
 }
 
 fn runtime_arches(native_ok: bool) -> Vec<HostArch> {
@@ -809,6 +940,157 @@ mod tests {
         assert!(store.list().await.unwrap().is_empty());
     }
 
+    #[tokio::test]
+    async fn a_current_probe_whose_folder_was_deleted_is_not_listed() {
+        let dir = async_tempfile::TempDir::new().await.unwrap();
+        let kept = dir.dir_path().join("kept").join("bin").join("java");
+        std::fs::create_dir_all(kept.parent().unwrap()).unwrap();
+        std::fs::write(&kept, b"").unwrap();
+        let deleted = dir.dir_path().join("deleted").join("bin").join("java");
+
+        let store = crate::store::MemoryJavaStore::new();
+        for path in [&kept, &deleted] {
+            store
+                .upsert(&JavaRuntime {
+                    absolute_path: path.to_string_lossy().into_owned(),
+                    major: 25,
+                    version: "25.0.5".into(),
+                    vendor: JavaVendor::Microsoft,
+                    os_arch: "x64".into(),
+                    is_jdk: true,
+                    probe_version: PROBE_VERSION,
+                })
+                .await
+                .unwrap();
+        }
+
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let events = EventBus::new(tx);
+        let net = RequestClient::new(oneclient_net::NetConfig::default()).unwrap();
+        let service = JavaService::new(store.clone(), net, events);
+
+        let kept = kept.to_string_lossy().into_owned();
+        let listed: Vec<String> = service
+            .list_runtimes()
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|runtime| runtime.absolute_path)
+            .collect();
+        assert_eq!(listed, [kept.clone()]);
+        let recorded: Vec<String> = store
+            .list()
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|runtime| runtime.absolute_path)
+            .collect();
+        assert_eq!(recorded, [kept]);
+    }
+
+    #[tokio::test]
+    async fn a_failed_vendor_install_asks_again_instead_of_switching_vendor() {
+        use oneclient_events::{Answer, Event, Notification};
+
+        let store = crate::store::MemoryJavaStore::new();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let events = EventBus::new(tx);
+        let net = RequestClient::new(oneclient_net::NetConfig::default()).unwrap();
+        let service = JavaService::new(store.clone(), net, events);
+
+        let task = tokio::spawn(async move { service.prompt_and_install(21, true, None).await });
+
+        let mut prompts = Vec::new();
+        while let Some(event) = rx.recv().await {
+            let Event::Notification(Notification::Prompt(request)) = event else {
+                continue;
+            };
+            prompts.push((request.title.clone(), request.body.clone()));
+            if prompts.len() == 1 {
+                request
+                    .reply
+                    .send(Some(
+                        Answer::new(JAVA_CHOICE_DOWNLOAD).with_selection("no-such-vendor"),
+                    ))
+                    .unwrap();
+            } else {
+                request.reply.send(None).unwrap();
+                break;
+            }
+        }
+
+        assert!(matches!(task.await.unwrap(), Err(JavaError::Cancelled)));
+        assert_eq!(prompts[0].0, "Java required");
+        assert_eq!(prompts[1].0, "Java setup failed");
+        assert!(prompts[1].1.contains("no-such-vendor"), "{}", prompts[1].1);
+        assert!(store.list().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_folder_without_java_asks_again() {
+        use oneclient_events::{Answer, Event, Notification};
+
+        let folder = std::env::temp_dir().join(format!("oneclient-no-java-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+
+        let store = crate::store::MemoryJavaStore::new();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let events = EventBus::new(tx);
+        let net = RequestClient::new(oneclient_net::NetConfig::default()).unwrap();
+        let service = JavaService::new(store.clone(), net, events);
+
+        let task = tokio::spawn(async move { service.prompt_and_install(21, true, None).await });
+
+        let mut prompts = Vec::new();
+        while let Some(event) = rx.recv().await {
+            let Event::Notification(Notification::Prompt(request)) = event else {
+                continue;
+            };
+            prompts.push((request.title.clone(), request.body.clone()));
+            if prompts.len() == 1 {
+                request
+                    .reply
+                    .send(Some(
+                        Answer::new(JAVA_CHOICE_FOLDER).with_folder(folder.clone()),
+                    ))
+                    .unwrap();
+            } else {
+                request.reply.send(None).unwrap();
+                break;
+            }
+        }
+
+        let _ = std::fs::remove_dir_all(&folder);
+        assert!(matches!(task.await.unwrap(), Err(JavaError::Cancelled)));
+        assert_eq!(prompts[1].0, "Java setup failed");
+        assert!(
+            prompts[1].1.contains(&folder.display().to_string()),
+            "{}",
+            prompts[1].1
+        );
+        assert!(store.list().await.unwrap().is_empty());
+    }
+
+    #[test]
+    fn an_install_failure_names_its_root_cause() {
+        let err = JavaError::ArchiveExtract {
+            archive: "/very/long/path/to/OpenJDK21U-jdk_x64_windows_hotspot.zip".to_string(),
+            source: std::io::Error::other("No space left on device"),
+        };
+        assert_eq!(
+            install_failure(21, "Adoptium", &err),
+            "Setting up Java 21 from Adoptium failed: No space left on device"
+        );
+    }
+
+    #[test]
+    fn store_failures_end_the_prompt_loop() {
+        let store = JavaError::Store(crate::store::StoreError::new(std::io::Error::other("db")));
+        assert!(!asks_again_after(&store));
+        assert!(!asks_again_after(&JavaError::Cancelled));
+        assert!(asks_again_after(&JavaError::PackageNotFound { major: 21 }));
+    }
+
     #[test]
     fn legacy_versions_take_the_second_component() {
         assert_eq!(parse_major_version("1.8.0_412").unwrap(), 8);
@@ -850,6 +1132,37 @@ mod tests {
     fn best(mut candidates: Vec<JavaRuntime>, preferred: &JavaVendor) -> JavaRuntime {
         candidates.sort_by_key(|a| std::cmp::Reverse(pick_order(a, preferred)));
         candidates.remove(0)
+    }
+
+    #[test]
+    fn a_pin_is_only_replaced_by_its_own_vendor_arch_and_kind() {
+        let pin = runtime(JavaVendor::GraalVm, "25.0.4", true);
+        assert!(fixed_replacement_for(
+            &pin,
+            &runtime(JavaVendor::GraalVm, "25.0.5", true)
+        ));
+        assert!(!fixed_replacement_for(
+            &pin,
+            &runtime(JavaVendor::Microsoft, "25.0.5", true)
+        ));
+        assert!(!fixed_replacement_for(
+            &pin,
+            &runtime(JavaVendor::GraalVm, "25.0.4", true)
+        ));
+        assert!(!fixed_replacement_for(
+            &pin,
+            &runtime(JavaVendor::GraalVm, "25.0.5", false)
+        ));
+        let mut emulated = runtime(JavaVendor::GraalVm, "25.0.5", true);
+        emulated.os_arch = "aarch64".to_string();
+        assert!(!fixed_replacement_for(&pin, &emulated));
+    }
+
+    #[test]
+    fn a_package_listing_only_the_major_is_not_taken_as_fixed() {
+        assert!(!package_above_patch_floor(&[25]));
+        assert!(!package_above_patch_floor(&[25, 0, 4]));
+        assert!(package_above_patch_floor(&[25, 0, 5]));
     }
 
     #[test]

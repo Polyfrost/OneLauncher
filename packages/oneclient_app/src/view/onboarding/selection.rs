@@ -1,17 +1,12 @@
 use std::collections::HashSet;
 
-use oneclient_core::{BundleArchive, BundleFile};
+use oneclient_core::BundleArchive;
+pub(crate) use oneclient_core::clusters::{
+    is_default_bundle, is_default_file, set_archive_selected,
+};
 
 use crate::hooks::ClusterBundles;
 pub(crate) use crate::hooks::{UNCREATED_CLUSTER, bundle_plan, bundle_taken, pkg_key};
-
-pub fn is_default_bundle(archive: &BundleArchive) -> bool {
-    archive.manifest.enabled
-}
-
-pub fn is_default_file(file: &BundleFile) -> bool {
-    file.enabled && !file.hidden
-}
 
 pub fn default_selection(
     items: &[ClusterBundles],
@@ -48,22 +43,6 @@ fn category_opted_in(archive: &BundleArchive, opted_in: Option<&[String]>) -> bo
         return false;
     }
     categories.iter().any(|c| c.eq_ignore_ascii_case(category))
-}
-
-pub fn set_archive_selected(
-    cluster_id: i64,
-    archive: &BundleArchive,
-    on: bool,
-    selected: &mut HashSet<String>,
-) {
-    for file in archive.manifest.files.iter().filter(|f| is_default_file(f)) {
-        let key = pkg_key(cluster_id, &archive.manifest.name, &file.kind.package_id());
-        if on {
-            selected.insert(key);
-        } else {
-            selected.remove(&key);
-        }
-    }
 }
 
 #[cfg(test)]
@@ -208,7 +187,11 @@ mod tests {
         let skyblock = "OneClient 1.21.11 Fabric [SkyBlock]";
         assert_eq!(
             overrides,
-            vec![(skyblock.to_string(), "sb-a".to_string(), OverrideType::Removed)]
+            vec![(
+                skyblock.to_string(),
+                "sb-a".to_string(),
+                OverrideType::Removed
+            )]
         );
         assert_eq!(choices, vec![(skyblock.to_string(), false)]);
     }

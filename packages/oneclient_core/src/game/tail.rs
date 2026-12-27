@@ -130,13 +130,14 @@ async fn emit(
     crash_watch: &CrashWatch,
 ) {
     // Blank lines are kept so the console reads the way the log does
-    let text = oneclient_cluster::logs::censor(line.trim_end_matches(['\n', '\r'])).into_owned();
+    let raw = line.trim_end_matches(['\n', '\r']);
+    let text = oneclient_cluster::logs::censor(raw).into_owned();
     if let Some(recorder) = recorder {
         recorder.observe(&text).await;
     }
     // Read on the way past rather than re-opening the log afterwards a crash
     // can take the log with it
-    crash_watch.observe(&text);
+    crash_watch.observe_censored(raw, &text);
     events.game_log(cluster_id, text);
 }
 

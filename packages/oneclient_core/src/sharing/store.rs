@@ -32,10 +32,14 @@ pub enum SharingError {
     Corrupt(String),
     #[error("The sharing service is unavailable: {0}")]
     Unavailable(String),
+    #[error("Sharing isn't available right now.")]
+    ServiceOff,
     #[error("{0}. Leave the settings file that holds it out, then try again.")]
     SecretFound(String),
     #[error("The server is busy. Try again in {0} seconds.")]
     Busy(u64),
+    #[error("The update adds mods that are not on Modrinth or CurseForge, nobody has checked them: {}", .0.iter().map(|m| m.name.as_str()).collect::<Vec<_>>().join(", "))]
+    Unlisted(Vec<oneclient_content::modpacks::UnlistedMod>),
     #[error("Some files couldn't be downloaded: {}. They'll be tried again next time.", .0.join(", "))]
     Incomplete(Vec<String>),
     #[error(transparent)]
@@ -129,6 +133,10 @@ pub struct Collaborator {
 #[async_trait]
 pub trait ShareStore: Send + Sync {
     fn name(&self) -> &'static str;
+
+    async fn service_on(&self) -> Result<bool, SharingError> {
+        Ok(true)
+    }
 
     async fn publish(
         &self,

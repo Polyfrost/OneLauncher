@@ -29,6 +29,8 @@ pub enum SyncError {
     NotSynced,
     #[error("Cloud sync is unavailable: {0}")]
     Unavailable(String),
+    #[error("Cloud sync isn't available yet.")]
+    ServiceOff,
     #[error("{error}")]
     Uncommitted {
         id: ShareCode,

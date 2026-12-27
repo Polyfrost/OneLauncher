@@ -1,21 +1,18 @@
 use std::collections::HashMap;
 
 use freya::prelude::spawn_global;
-use freya::query::{MutationStateData, UseMutation};
-use std::collections::HashSet;
 
 use oneclient_content::packages::release_migration::{
     ReleaseMigrationDependency, ReleaseMigrationPackage, ReleaseMigrationPlan,
-    ReleaseMigrationSkip, SkipReason, add_to_waitlist, apply_release_migration_dependency,
-    apply_release_migration_package, plan_release_migrations, process_waitlist,
+    ReleaseMigrationSkip, SkipReason, plan_release_migrations, process_waitlist,
 };
 use oneclient_content::packages::{
     ContentType, GameLoader, PackageBody, ProjectDetail, ProviderId, VersionDetail, VersionFile,
 };
 use oneclient_core::ReleaseTarget;
 use oneclient_core::clusters::{
-    Cluster, OfferLookup, ReleaseMigrationOffer, copy_configs, manual_migration_partners,
-    record_new_versions, release_migration_offer,
+    Cluster, MigrationOutcome, OfferLookup, ReleaseMigrationOffer, manual_migration_partners,
+    migrate_release_packages, record_new_versions, release_migration_offer,
 };
 use oneclient_events::Level;
 
@@ -550,21 +547,13 @@ impl Actions {
         }
     }
 
-    pub fn create_cluster_and_migrate(
-        &self,
-        mutation: UseMutation<ClusterMutation>,
-        action: ClusterAction,
-        source_cluster_id: i64,
-    ) {
+    pub fn create_cluster_and_migrate(&self, action: ClusterAction, source_cluster_id: i64) {
+        self.set_release_migration_checking(source_cluster_id, true);
         let actions = self.clone();
         spawn_global(async move {
-            let created = match &*mutation.mutate_async(action).await.state() {
-                MutationStateData::Settled {
-                    res: Ok(Some(id)), ..
-                } => Some(*id),
-                _ => None,
-            };
-            if let Some(target_cluster_id) = created {
+            let created = ClusterMutation::run_detached(action).await;
+            actions.set_release_migration_checking(source_cluster_id, false);
+            if let Ok(Some(target_cluster_id)) = created {
                 actions.open_manual_migration(
                     source_cluster_id,
                     MigrationDirection::From,
@@ -760,143 +749,39 @@ impl Actions {
             }
         }
 
-        let (source_id, target_id) = (source.id, target.id);
-        spawn_global(async move {
-            let Ok(state) = launcher::state() else { return };
-            if let Err(err) = oneclient_content::bundles::inherit_bundle_choices(
-                source_id,
-                target_id,
-                &state.services.content(),
-            )
-            .await
-            {
-                tracing::warn!(error = %err, "could not carry the bundle choices over to the target");
-            }
-        });
-
-        if packages.is_empty() {
-            return;
-        }
-
-        let chosen: HashSet<String> = packages
-            .iter()
-            .map(|package| package.source_hash.clone())
-            .collect();
-        let (dependencies, unavailable): (Vec<_>, Vec<_>) = match prompt.plan() {
-            Some(ReleasePlanState::Ready(plan)) => (
-                plan.dependencies
-                    .iter()
-                    .filter(|dependency| dependency.is_needed_by(&chosen))
-                    .map(|dependency| (dependency.clone(), dependency.enabled_for(&packages)))
-                    .collect(),
-                plan.unavailable
-                    .iter()
-                    .filter(|skip| skip.reason == SkipReason::NoCompatibleVersion)
-                    .cloned()
-                    .collect(),
-            ),
-            _ => (Vec::new(), Vec::new()),
+        let plan = match prompt.plan() {
+            Some(ReleasePlanState::Ready(plan)) => Some(plan.clone()),
+            _ => None,
         };
-        let waitlisted = !prompt.is_cross_loader();
 
         let actions = self.clone();
         let write = super::ClusterWrite::take(target.id);
         spawn_global(async move {
             let _write = write;
             let Ok(state) = launcher::state() else { return };
-            let content = state.services.content();
-            let source = copy_configs_too.then_some(source);
-            let total = packages.len() + dependencies.len();
-
-            let session = oneclient_events::GroupedProgressSession::start(
-                &state.services.events,
-                tf(
-                    "oneclient.actions.release_migration.migrating",
-                    &[&target.name],
-                ),
+            let title = tf(
+                "oneclient.actions.release_migration.migrating",
+                &[&target.name],
             );
-            session.expect(
-                oneclient_events::TaskCategory::Packages,
-                total as u64,
-                total as u64,
-            );
-
-            let mut migrated = 0usize;
-            let mut blocked: HashSet<String> = HashSet::new();
-            for (dependency, enabled) in &dependencies {
-                let child = session.child(
-                    dependency.project.name.clone(),
-                    1,
-                    oneclient_events::TaskCategory::Packages,
-                );
-                match apply_release_migration_dependency(
-                    target.id,
-                    dependency,
-                    *enabled,
-                    Some(&child),
-                    &content,
-                )
-                .await
-                {
-                    Ok(_) => migrated += 1,
-                    Err(err) => {
-                        tracing::warn!(
-                            dependency = %dependency.project.name,
-                            error = %err,
-                            "release migration failed for dependency"
-                        );
-                        blocked.extend(dependency.required_by.iter().cloned());
-                    }
-                }
-                child.finish();
-            }
-
-            for package in &packages {
-                let child = session.child(
-                    package.display_name.clone(),
-                    1,
-                    oneclient_events::TaskCategory::Packages,
-                );
-                if blocked.contains(&package.source_hash) {
-                    tracing::warn!(
-                        package = %package.display_name,
-                        "skipping release migration for a package whose dependency failed"
-                    );
-                    child.finish();
-                    continue;
-                }
-                match apply_release_migration_package(target.id, package, Some(&child), &content)
-                    .await
-                {
-                    Ok(_) => migrated += 1,
-                    Err(err) => tracing::warn!(
-                        package = %package.display_name,
-                        error = %err,
-                        "release migration failed for package"
-                    ),
-                }
-                child.finish();
-            }
-
-            if !waitlisted {
-                tracing::info!(
-                    target_cluster_id = target.id,
-                    skipped = unavailable.len(),
-                    "cross-loader migration, not adding packages without a build to the waitlist"
-                );
-            } else if let Err(err) = add_to_waitlist(target.id, &unavailable, &content).await {
-                tracing::warn!(error = %err, "could not add packages without a build to the migration waitlist");
-            }
-
-            if let Some(source) = &source {
-                match copy_configs(&state, source, &target).await {
-                    Ok(copied) => tracing::info!(copied, "copied config files into the target"),
-                    Err(err) => tracing::warn!(error = %err, "could not copy config files"),
-                }
-            }
+            let Some(MigrationOutcome {
+                migrated,
+                total,
+                session_id,
+            }) = migrate_release_packages(
+                &state,
+                Some(&source),
+                &target,
+                plan.as_ref(),
+                packages,
+                copy_configs_too,
+                title,
+            )
+            .await
+            else {
+                return;
+            };
 
             let failed = total - migrated;
-            let session_id = session.detach();
             let spec = Some(NotificationSpec {
                 title: tf(
                     "oneclient.actions.release_migration.migrated.title",

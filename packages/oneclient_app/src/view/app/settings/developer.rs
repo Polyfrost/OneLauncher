@@ -1,10 +1,10 @@
 use freya::prelude::*;
 use freya::router::RouterContext;
-use oneclient_core::settings::LauncherSettings;
+use oneclient_core::settings::{DEFAULT_LIVE_LOG_LINES, LauncherSettings};
 
 use super::settings_page;
 use crate::Route;
-use crate::components::{IconType, link_button, toggle};
+use crate::components::{IconType, TextInput, link_button, toggle, validate_number};
 use crate::hooks::{
     BROWSER_COMPAT_DEFAULT, use_browser_compat, use_dispatch, use_settings_snapshot,
 };
@@ -21,6 +21,7 @@ impl Component for SettingsDeveloper {
         let settings = use_settings_snapshot().settings;
         let defaults = LauncherSettings::default();
         let dispatch = use_dispatch();
+        let lines_dispatch = dispatch.clone();
         let nightly_dispatch = dispatch.clone();
 
         let log_debug = use_state({
@@ -36,6 +37,23 @@ impl Component for SettingsDeveloper {
                 return;
             }
             dispatch.edit_settings(|settings| settings.log_debug = enabled);
+        });
+
+        let log_lines = use_state({
+            let v = settings.live_log_lines.to_string();
+            move || v
+        });
+        let mut first_lines = use_state(|| true);
+        use_side_effect(move || {
+            let raw = log_lines.read().clone();
+            if *first_lines.peek() {
+                first_lines.set(false);
+                return;
+            }
+            let Ok(lines) = raw.trim().parse::<u32>() else {
+                return;
+            };
+            lines_dispatch.edit_settings(|settings| settings.live_log_lines = lines as usize);
         });
 
         let nightly_bundles = use_state({
@@ -76,6 +94,20 @@ impl Component for SettingsDeveloper {
                 t("oneclient.settings.developer.log_debug.title"),
                 t("oneclient.settings.developer.log_debug.description"),
                 resettable(toggle(log_debug), log_debug, defaults.log_debug),
+            ))
+            .child(settings_row(
+                IconType::Terminal,
+                t("oneclient.settings.developer.live_log_lines.title"),
+                t("oneclient.settings.developer.live_log_lines.description"),
+                resettable(
+                    TextInput::new(log_lines)
+                        .placeholder(DEFAULT_LIVE_LOG_LINES.to_string())
+                        .on_validate(validate_number)
+                        .text_align(TextAlign::Center)
+                        .width(Size::px(110.)),
+                    log_lines,
+                    defaults.live_log_lines.to_string(),
+                ),
             ))
             .child(settings_row(
                 IconType::Sliders04,
@@ -123,6 +155,17 @@ inventory::submit! {
         title: "oneclient.settings.developer.log_debug.title",
         description: "oneclient.layout.search.developer.log_debug.description",
         keywords: &["debug", "logs", "logging"],
+        route: Route::SettingsDeveloper {},
+    }
+}
+
+inventory::submit! {
+    SearchItem {
+        id: "developer.live_log_lines",
+        icon: IconType::Terminal,
+        title: "oneclient.settings.developer.live_log_lines.title",
+        description: "oneclient.settings.developer.live_log_lines.description",
+        keywords: &["log", "memory", "lines", "ram", "game log"],
         route: Route::SettingsDeveloper {},
     }
 }

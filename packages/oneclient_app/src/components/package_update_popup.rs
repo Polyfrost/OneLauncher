@@ -521,6 +521,7 @@ impl Component for UpdateRow {
                             .font_size(text_size(12.5))
                             .font_weight(FontWeight::MEDIUM)
                             .max_lines(1)
+                            .text_overflow(TextOverflow::Ellipsis)
                             .width(Size::fill())
                             .color(colors::fg_primary()),
                     )

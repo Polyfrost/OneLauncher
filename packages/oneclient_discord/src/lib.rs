@@ -6,11 +6,16 @@ use discord_rich_presence::{DiscordIpc, DiscordIpcClient};
 
 use oneclient_common::constants::DISCORD_CLIENT_ID;
 
+#[cfg(all(test, unix))]
+mod reconnect_tests;
+
 const RECONNECT_BACKOFF: Duration = Duration::from_secs(60);
 
 const IDLE_POLL: Duration = Duration::from_secs(3600);
 
-const LARGE_IMAGE: &str = "onelauncher_logo_512";
+const LIVENESS_POLL: Duration = Duration::from_secs(60);
+
+const LARGE_IMAGE: &str = "oneclient";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RpcStrings {
@@ -131,8 +136,11 @@ impl Worker {
     }
 
     fn poll_interval(&self) -> Duration {
-        if !self.enabled || self.connected {
+        if !self.enabled {
             return IDLE_POLL;
+        }
+        if self.connected {
+            return LIVENESS_POLL;
         }
 
         self.next_attempt
@@ -207,7 +215,7 @@ impl Worker {
 
         if let Err(err) = self.client.set_activity(activity) {
             tracing::warn!("Discord RPC set_activity failed: {err}");
-            self.drop_connection();
+            self.connected = false;
         }
     }
 
@@ -239,11 +247,6 @@ impl Worker {
                 false
             }
         }
-    }
-
-    fn drop_connection(&mut self) {
-        self.connected = false;
-        self.next_attempt = Instant::now() + RECONNECT_BACKOFF;
     }
 
     fn disconnect(&mut self) {

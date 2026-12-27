@@ -44,7 +44,7 @@ impl ResetClaim {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .insert(cluster_id)
-            .then_some(Self(cluster_id))
+            .then(|| Self(cluster_id))
     }
 
     #[must_use]

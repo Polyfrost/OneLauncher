@@ -169,7 +169,7 @@ impl ExportSlot {
                 Ordering::Acquire,
             )
             .is_ok()
-            .then_some(Self)
+            .then(|| Self)
     }
 }
 
@@ -249,7 +249,7 @@ impl LaunchClaim {
         launching()
             .get_or_insert_default()
             .insert(cluster_id)
-            .then_some(Self(cluster_id))
+            .then(|| Self(cluster_id))
     }
 }
 
@@ -282,7 +282,7 @@ impl UpdateCheckClaim {
         update_checks()
             .get_or_insert_default()
             .insert(cluster_id)
-            .then_some(Self(cluster_id))
+            .then(|| Self(cluster_id))
     }
 }
 
@@ -383,9 +383,31 @@ mod tests {
         assert!(exporting(7));
         assert!(!exporting(8));
         assert!(ExportSlot::claim(8).is_none());
+        assert!(exporting(7));
         drop(first);
         assert!(!exporting(7));
         assert!(ExportSlot::claim(8).is_some());
+    }
+
+    #[test]
+    fn a_refused_claim_leaves_the_first_one_held() {
+        let launch = LaunchClaim::take(61).expect("nothing launches yet");
+        assert!(LaunchClaim::take(61).is_none());
+        assert!(is_launching(61));
+        drop(launch);
+        assert!(!is_launching(61));
+
+        let check = UpdateCheckClaim::take(61).expect("no check runs yet");
+        assert!(UpdateCheckClaim::take(61).is_none());
+        assert!(update_check_running(61));
+        drop(check);
+        assert!(!update_check_running(61));
+
+        let reset = crate::clusters::ResetClaim::take(61).expect("no reset runs yet");
+        assert!(crate::clusters::ResetClaim::take(61).is_none());
+        assert!(is_resetting(61));
+        drop(reset);
+        assert!(!is_resetting(61));
     }
 
     #[test]

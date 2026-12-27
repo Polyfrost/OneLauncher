@@ -10,7 +10,7 @@ use crate::components::{
 };
 use crate::hooks::{Actions, delete_screenshots, run_to_end, use_dispatch};
 use crate::i18n::{t, tf};
-use crate::theme::{colors, rounded, text_size};
+use crate::theme::{colors, glass, rounded, text_size};
 use crate::ui::{border_all_color, fmt_date};
 use crate::utils::{format_res, format_size};
 
@@ -67,7 +67,7 @@ impl Component for ScreenshotViewer {
         let dispatch = use_dispatch();
 
         let shown = super::overlay_popup::use_popup_intro();
-        crate::layout::use_lift_toasts(FOOTER_SPACE_PX);
+        crate::layout::use_lift_toasts(FOOTER_SPACE_PX, shown);
 
         let found = viewed_index(&shots, &viewed.read(), *last_index.peek());
         let Some(idx) = found else {
@@ -151,7 +151,7 @@ impl Component for ScreenshotViewer {
                 tool_button(
                     IconType::Folder,
                     t("oneclient.components.screenshot_viewer.open_in_folder"),
-                    colors::fg_primary(),
+                    control_ink(),
                 )
                 .on_press(move |_| {
                     if let Some(dir) = open_path.parent() {
@@ -160,12 +160,8 @@ impl Component for ScreenshotViewer {
                 }),
             )
             .child(
-                tool_button(
-                    IconType::Copy01,
-                    t("oneclient.common.copy"),
-                    colors::fg_primary(),
-                )
-                .on_press(move |_| copy_screenshot(&copy_dispatch, copy_path.clone())),
+                tool_button(IconType::Copy01, t("oneclient.common.copy"), control_ink())
+                    .on_press(move |_| copy_screenshot(&copy_dispatch, copy_path.clone())),
             )
             .child(
                 tool_button(
@@ -175,12 +171,9 @@ impl Component for ScreenshotViewer {
                 )
                 .on_press(move |_| confirming.set(Some(delete_path.clone()))),
             );
-        let close_button = tool_button(
-            IconType::XClose,
-            t("oneclient.common.close"),
-            colors::fg_primary(),
-        )
-        .on_press(move |_| close.call(()));
+        let close_button =
+            tool_button(IconType::XClose, t("oneclient.common.close"), control_ink())
+                .on_press(move |_| close.call(()));
 
         OverlayPopup::new()
             .enter_shift(0.)
@@ -447,8 +440,22 @@ fn fitted_size((w, h): (f32, f32), (iw, ih): (u32, u32)) -> (f32, f32) {
     (iw as f32 * scale, ih as f32 * scale)
 }
 
-/// The bordered box the viewer's controls sit in, readable over any picture
+/// The ink of the viewer's controls, on [`control_surface`]
+pub(crate) fn control_ink() -> Color {
+    if colors::active_theme().liquid_glass {
+        colors::on_media()
+    } else {
+        colors::fg_primary()
+    }
+}
+
+/// The box the viewer's controls sit in, readable over any picture
 pub(crate) fn control_surface() -> Rect {
+    if colors::active_theme().liquid_glass {
+        // Lighter than on a picture, since the page behind the viewer is nearly black
+        let fill = Color::from_rgb(84, 88, 101);
+        return glass::content(rect().overflow(Overflow::Clip), fill, CONTROL_PX / 2.);
+    }
     rect()
         .corner_radius(rounded(9.))
         .overflow(Overflow::Clip)
@@ -491,7 +498,7 @@ pub(crate) fn arrow_button(
                     e.stop_propagation();
                     on_press.call(e);
                 })
-                .child(Icon::new(icon).size(18.).color(colors::fg_primary())),
+                .child(Icon::new(icon).size(18.).color(control_ink())),
         )
 }
 

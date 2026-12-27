@@ -181,7 +181,7 @@ impl Component for GalleryViewer {
         let query = use_cached_image(self.images.get(idx).map(|i| i.url.clone()), FULL_EDGE);
 
         let shown = crate::components::overlay_popup::use_popup_intro();
-        crate::layout::use_lift_toasts(viewer::FOOTER_SPACE_PX);
+        crate::layout::use_lift_toasts(viewer::FOOTER_SPACE_PX, shown);
 
         if len == 0 {
             return rect().into_element();
@@ -352,7 +352,7 @@ fn footer(
                 viewer::tool_button(
                     IconType::XClose,
                     t("oneclient.common.close"),
-                    colors::fg_primary(),
+                    viewer::control_ink(),
                 )
                 .on_press(on_close),
             ),

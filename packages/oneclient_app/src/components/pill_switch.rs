@@ -75,6 +75,10 @@ impl Component for SwitchButton {
         let mut hovered = use_state(|| false);
         let on_press = self.side.on_press.clone();
         let liquid = self.pill.is_some();
+        // A dragged lens carries the bright label with it
+        let lit = self.pill.map_or(self.side.active, |(track, index)| {
+            track.highlights(index, self.side.active)
+        });
         if liquid && *hovered.peek() {
             hovered.set(false);
         }
@@ -131,7 +135,7 @@ impl Component for SwitchButton {
                     .max_lines(1)
                     .color(if self.side.active && self.side.accent && !liquid {
                         colors::on_brand()
-                    } else if self.side.active {
+                    } else if lit {
                         colors::fg_primary()
                     } else {
                         colors::fg_secondary()

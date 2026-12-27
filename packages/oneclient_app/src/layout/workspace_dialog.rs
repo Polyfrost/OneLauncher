@@ -421,20 +421,26 @@ pub(super) fn use_provide_toast_lift() {
     use_provide_root_context(move || ToastLift(lift));
 }
 
-/// Keeps toasts at least `space` above the bottom for as long as this component is mounted
-pub(crate) fn use_lift_toasts(space: f32) {
-    let lift = use_hook(|| {
-        let lift = try_consume_context::<ToastLift>();
+/// Keeps toasts at least `space` above the bottom while the picture viewer calling this is open.
+/// `shown` is how far it has faded in: the window buttons turn white with its dark backdrop, not
+/// over the light page before it
+pub(crate) fn use_lift_toasts(space: f32, shown: f32) {
+    let lift = use_hook(try_consume_context::<ToastLift>);
+    use_side_effect_with_deps(&(shown >= 0.5), move |&open| {
         if let Some(ToastLift(mut lift)) = lift {
-            lift.set(space);
+            lift.set_if_modified(if open { space } else { 0. });
         }
-        lift
     });
     use_drop(move || {
         if let Some(ToastLift(mut lift)) = lift {
             lift.set(0.);
         }
     });
+}
+
+/// Whether a dark picture viewer covers the page
+pub(crate) fn picture_open() -> bool {
+    use_hook(try_consume_context::<ToastLift>).is_some_and(|ToastLift(lift)| *lift.read() > 0.)
 }
 
 /// Space under the toasts, so they never cover Close or Launch: on Versions they sit above the

@@ -91,7 +91,8 @@ pub struct PillTrack {
     viewport: State<Option<(f32, f32)>>,
     hover: State<RefCell<Vec<super::hover::Cursor>>>,
     drag: State<Option<Drag>>,
-    /// Option under a dragged lens. Changes only when the lens crosses into another option,
+    /// Option under a dragged lens, where the lens is drawn rather than where the pointer is.
+    /// Changes only when the lens crosses into another option,
     /// so labels can follow the drag without re-rendering on every pointer move.
     over: State<Option<usize>>,
 }
@@ -273,6 +274,7 @@ impl PillTrack {
                 cursor,
                 cover,
                 outline,
+                over: self.over,
             })
             .on_pointer_move(move |event: Event<PointerEventData>| {
                 if matches!(event.data(), PointerEventData::Mouse(_)) {
@@ -329,16 +331,6 @@ impl PillTrack {
                 held.delta = Some(delta);
                 held.pointer_cross = cross;
                 drag.set(Some(held));
-                let measurements = measurements.peek();
-                let slots = &measurements.borrow().slots;
-                let under = slots
-                    .get(held.option)
-                    .copied()
-                    .flatten()
-                    .and_then(|start| nearest(slots, start.center() + delta, *viewport.peek()));
-                if *over.peek() != under {
-                    over.set(under);
-                }
                 event.stop_propagation();
             }
         })
@@ -445,9 +437,36 @@ impl Component for PillIndicator {
             layout_revision,
         );
         let track = self.track;
+        let under = dragged.and_then(|_| {
+            let center = (left + right) * 0.5;
+            let slots: Vec<_> = slots.iter().copied().map(Some).collect();
+            let origin = track.measurements.peek().borrow().origin?.0;
+            let viewport = (*track.viewport.peek()).map(|(top, end)| (top - origin, end - origin));
+            nearest(&slots, center, viewport)
+        });
+        use_side_effect_with_deps(&under, move |&under| {
+            let mut over = track.over;
+            over.set_if_modified(under);
+        });
+        // Another window can take the pointer mid-drag, and the release then never arrives
+        let focused = *Platform::get().current_window().is_app_focused.read();
+        use_side_effect_with_deps(&focused, move |&focused| {
+            let mut drag = track.drag;
+            if !focused && drag.peek().is_some() {
+                drag.set(None);
+            }
+        });
         use_drop(move || {
             if let Some(measurements) = track.measurements.try_peek() {
                 measurements.borrow_mut().origin = None;
+            }
+            // A drag ends with its lens
+            let (mut drag, mut over) = (track.drag, track.over);
+            if let Some(mut drag) = drag.try_write() {
+                *drag = None;
+            }
+            if let Some(mut over) = over.try_write() {
+                *over = None;
             }
         });
         let container = rect()
@@ -472,8 +491,8 @@ impl Component for PillIndicator {
             let end = (center + size * 0.5).min(slots[slots.len() - 1].end + 2.);
             let vertical = self.track.vertical;
             let cross_scale = if vertical {
-                // A vertical rail is already wide, so stretch primarily along the drag.
-                1. + 0.02 * lift
+                // A rail's rows reach its edges, which would cut off anything wider
+                1.
             } else {
                 let strain = ((size / resting_size - 1.) * 0.40).clamp(-0.09, 0.13);
                 (1. - strain) * (1. + 0.05 * lift)
@@ -555,7 +574,7 @@ impl Edge {
 fn step_edges(pose: &mut (Edge, Edge), goal: Goal, dt: f32) {
     // Keep a click nearly rigid. A dragged leading edge can pull ahead of the trailing edge.
     let (fast, slow, damping) = if goal.holding {
-        (63., 29., 0.77)
+        (110., 62., 0.85)
     } else {
         (34., 32., 0.96)
     };

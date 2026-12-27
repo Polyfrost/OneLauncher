@@ -167,6 +167,12 @@ pub fn content(rect: Rect, fill: Color, radius: f32) -> Rect {
         }))
 }
 
+/// A control lying on a picture. Dark in both PolyGlass looks, since the picture decides what reads
+/// on it, so its icons stay white.
+pub fn on_media(rect: Rect, radius: f32) -> Rect {
+    content(rect, Color::from_rgb(38, 41, 50), radius)
+}
+
 pub fn panel(rect: Rect, theme: &Theme, radius: f32, tint: Color) -> Rect {
     panel_with_blur(rect, theme, radius, tint, BACKDROP_BLUR)
 }

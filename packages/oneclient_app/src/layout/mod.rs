@@ -23,7 +23,8 @@ pub(crate) use settings_shell::{SettingsPaneWidths, settings_content_widths};
 mod dialog_focus;
 mod workspace_dialog;
 pub(crate) use workspace_dialog::{
-    CoveredPage, DisplayedWorkspace, PAGE_TOP_GAP, page_gutter, use_lift_toasts, use_page_gutter,
+    CoveredPage, DisplayedWorkspace, PAGE_TOP_GAP, page_gutter, picture_open, use_lift_toasts,
+    use_page_gutter,
 };
 mod workspace_rail;
 pub(crate) use workspace_dialog::{

@@ -741,6 +741,12 @@ struct NavbarRight {
 impl Component for NavbarRight {
     fn render(&self) -> impl IntoElement {
         let foreground = self.over_art.then(theme::colors::on_art);
+        // The window's own buttons stay above an open picture, which is dark in every theme
+        let window_ink = if crate::layout::picture_open() {
+            Some(theme::colors::on_media())
+        } else {
+            foreground
+        };
         let current_account = use_current_account();
         let dispatch = use_dispatch();
         let unread = use_notifications_snapshot().unread_count();
@@ -807,7 +813,7 @@ impl Component for NavbarRight {
                     .child(avatar_with_gear(account_uuid)),
             )
             .maybe_child(super::window_controls_with(
-                foreground,
+                window_ink,
                 super::close_launcher,
             ))
     }

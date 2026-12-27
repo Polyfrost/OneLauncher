@@ -16,6 +16,8 @@ pub(super) struct Reflection {
     /// the space inside the padding
     pub cover: Option<(f32, f32)>,
     pub outline: bool,
+    /// The option under a dragged lens. The lens is then the only edge, so nothing lights up here
+    pub over: State<Option<usize>>,
 }
 
 #[derive(Clone, Copy, Default, PartialEq)]
@@ -47,7 +49,8 @@ impl Component for Reflection {
     fn render(&self) -> impl IntoElement {
         let light_theme = crate::theme::colors::is_light();
         let animate = crate::motion::use_animations_enabled();
-        let point = *self.cursor.read();
+        let dragging = self.over.read().is_some();
+        let point = (*self.cursor.read()).filter(|_| !dragging);
         let mut pose = use_state(Light::default);
         let mut target = use_state(Light::default);
         let mut running = use_state(|| false);
@@ -96,7 +99,7 @@ impl Component for Reflection {
             });
         });
         let light = *pose.read();
-        let outline = self.outline;
+        let outline = self.outline && !dragging;
         let (left, width) = self
             .cover
             .map_or((0., Size::fill()), |(pad, width)| (-pad, Size::px(width)));
@@ -114,8 +117,7 @@ impl Component for Reflection {
                     if w <= 1. || h <= 1. {
                         return;
                     }
-                    // Let the reflection fade completely before the tab boundary. The moving
-                    // selection lens owns the only silhouette, even halfway through a drag.
+                    // Let the reflection fade completely before the tab boundary
                     let rx = (h * 0.95).min(w * 0.41);
                     let ry = h * 0.44;
                     let x = light.x.clamp(rx, w - rx);

@@ -19,7 +19,7 @@ use crate::hooks::{
 };
 use crate::i18n::{t, tf};
 use crate::layout::{ClusterShell, cluster_content};
-use crate::theme::{colors, rounded, text_size};
+use crate::theme::{colors, glass, rounded, text_size};
 use crate::ui::{border_all_color, columns_for, fmt_date};
 use crate::utils::{format_res, format_size};
 
@@ -406,8 +406,7 @@ fn res_badge(res: Option<(u32, u32)>) -> Option<Element> {
             .height(Size::px(CHIP_H))
             .padding(Gaps::new_symmetric(0., 8.))
             .main_align(Alignment::Center)
-            .corner_radius(rounded(6.))
-            .background(Color::from_argb(170, 0, 0, 0))
+            .map(Some(()), |el, ()| chip_surface(el, false))
             .layer(Layer::Relative(3))
             .child(
                 label()
@@ -434,6 +433,22 @@ fn thumbnail(info: &ScreenshotInfo) -> LocalImage {
 
 const CHIP_H: f32 = 26.;
 
+/// The backing of anything small lying on a preview
+fn chip_surface(chip: Rect, hovered: bool) -> Rect {
+    if colors::active_theme().liquid_glass {
+        glass::on_media(chip, CHIP_H / 2.).maybe(hovered, |el| {
+            el.border(border_all_color(1., Color::WHITE).alignment(BorderAlignment::Inner))
+        })
+    } else {
+        chip.corner_radius(rounded(6.)).background(Color::from_argb(
+            if hovered { 220 } else { 170 },
+            0,
+            0,
+            0,
+        ))
+    }
+}
+
 /// The preview's actions in its bottom-left corner, across from the resolution badge.
 fn action_chips(chips: Vec<Element>) -> Element {
     rect()
@@ -455,13 +470,7 @@ fn action_chip(
         .width(Size::px(CHIP_H))
         .height(Size::px(CHIP_H))
         .center()
-        .corner_radius(rounded(6.))
-        .background(Color::from_argb(
-            if *hovered.read() { 220 } else { 170 },
-            0,
-            0,
-            0,
-        ))
+        .map(Some(()), |el, ()| chip_surface(el, *hovered.read()))
         .cursor(CursorIcon::Pointer)
         .a11y_alt(alt)
         .on_pointer_enter(move |_| hovered.set(true))
@@ -523,7 +532,6 @@ impl Component for ScreenshotTile {
             .corner_radius(rounded(ROW_RADIUS))
             .background(colors::card())
             .overflow(Overflow::Clip)
-            .border(border_all_color(1., border_color).alignment(BorderAlignment::Inner))
             .cursor(CursorIcon::Pointer)
             .on_pointer_enter(move |_| hovered.set(true))
             .on_pointer_leave(move |_| hovered.set(false))
@@ -587,6 +595,17 @@ impl Component for ScreenshotTile {
                                 colors::fg_secondary(),
                             )),
                     ),
+            )
+            // Over the preview, which would hide the tile's own edge
+            .child(
+                rect()
+                    .position(Position::new_absolute().top(0.).left(0.))
+                    .width(Size::percent(100.))
+                    .height(Size::percent(100.))
+                    .layer(Layer::Relative(4))
+                    .interactive(false)
+                    .corner_radius(rounded(ROW_RADIUS))
+                    .border(border_all_color(1., border_color).alignment(BorderAlignment::Inner)),
             )
             .maybe_child(unpicked_veil(
                 self.selected,

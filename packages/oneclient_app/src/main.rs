@@ -5,6 +5,7 @@
 #![recursion_limit = "256"]
 
 use freya::prelude::*;
+use freya::winit::dpi::LogicalSize;
 use oneclient_app::state::{AppState, LauncherInit};
 use oneclient_app::{
     Actions, ConfirmLinkOverlay, DisableConfirmState, DisableDependentsOverlay,
@@ -359,6 +360,8 @@ fn main() {
 }
 
 fn main_window_config(app: OneClientApp, start_maximized: bool) -> WindowConfig {
+    const MIN_SIZE: LogicalSize<f64> = LogicalSize::new(800., 600.);
+
     let window_config = WindowConfig::new_app(app)
         .with_title(constants::WINDOW_TITLE)
         .with_renderer(platform::renderer())
@@ -367,7 +370,12 @@ fn main_window_config(app: OneClientApp, start_maximized: bool) -> WindowConfig 
             "../icons/128x128.png"
         )))
         .with_size(1200., 800.)
-        .with_min_size(800., 600.)
+        .with_min_size(MIN_SIZE.width, MIN_SIZE.height)
+        .with_window_handle(move |window| {
+            if !start_maximized {
+                platform::fit::fit_to_screen(window, MIN_SIZE);
+            }
+        })
         .with_transparency(false)
         .with_background(Color::BLACK)
         // A half-copied data folder is unrecoverable, so the window refuses to
@@ -386,24 +394,21 @@ fn main_window_config(app: OneClientApp, start_maximized: bool) -> WindowConfig 
     let window_config =
         window_config
             .with_decorations(true)
-            .with_window_attributes(move |attrs, event_loop| {
+            .with_window_attributes(move |attrs, _| {
                 use freya::winit::platform::macos::WindowAttributesExtMacOS;
-                let attrs = attrs
+                attrs
                     .with_title_hidden(true)
                     .with_titlebar_transparent(true)
                     .with_titlebar_buttons_hidden(true)
                     .with_fullsize_content_view(true)
                     .with_has_shadow(true)
-                    .with_maximized(start_maximized);
-                platform::fit_to_work_area(attrs, event_loop)
+                    .with_maximized(start_maximized)
             });
 
     #[cfg(not(target_os = "macos"))]
     let window_config = window_config
         .with_decorations(false)
-        .with_window_attributes(move |attrs, event_loop| {
-            platform::fit_to_work_area(attrs.with_maximized(start_maximized), event_loop)
-        });
+        .with_window_attributes(move |attrs, _| attrs.with_maximized(start_maximized));
 
     window_config
 }

@@ -25,15 +25,19 @@ struct ToolbarFit {
     provider_labels: bool,
 }
 
-/// Reserve a slot for every picker, including Modrinth's side picker when CurseForge is active.
+/// Search sits with the providers, and Overrides with the instance or filters it overrides. Reserve
+/// a slot for every picker, including Modrinth's side picker when CurseForge is active.
 fn toolbar_fit(
     available: f32,
     has_override: bool,
     trailing_width: f32,
     label_width: f32,
 ) -> ToolbarFit {
-    let chips = if has_override { 108. + GROUP_GAP } else { 0. };
-    let reserved = chips + trailing_width + PROVIDER_TRACK_CHROME + GROUP_GAP + ONE_LINE_SLACK;
+    let overrides = if has_override { 108. + CONTROL_GAP } else { 0. };
+    let find = CONTROL_GAP + PROVIDER_TRACK_CHROME;
+    let one_line = find + overrides + trailing_width + ONE_LINE_SLACK;
+    let stacked = available < SEARCH_MIN_W + one_line + 2. * PROVIDER_SEGMENT_W;
+    let reserved = if stacked { find } else { one_line };
     let labelled_segment_w = provider_label_segment_width(label_width);
     let provider_labels =
         label_width > 0. && available >= SEARCH_MIN_W + reserved + 2. * labelled_segment_w;
@@ -42,13 +46,7 @@ fn toolbar_fit(
     } else {
         PROVIDER_SEGMENT_W
     };
-    let together = reserved + 2. * segment_w;
-    let stacked = available < SEARCH_MIN_W + together;
-    let search_w = if stacked {
-        available - chips
-    } else {
-        available - together
-    };
+    let search_w = available - reserved - 2. * segment_w;
     ToolbarFit {
         stacked,
         search_w: search_w.clamp(0., SEARCH_MAX_W),
@@ -163,7 +161,7 @@ impl Toolbar {
             .height(Size::px(CONTROL_H))
             .cross_align(Alignment::Center)
             .spacing(CONTROL_GAP)
-            .child(providers);
+            .maybe_child(self.override_button);
         let controls = match self.trailing {
             Trailing::Target(target) => controls.maybe_child(target),
             // The optional side filter goes last so switching provider never moves the other controls.
@@ -198,16 +196,16 @@ impl Toolbar {
             .horizontal()
             .height(Size::px(CONTROL_H))
             .cross_align(Alignment::Center)
-            .spacing(GROUP_GAP)
+            .spacing(CONTROL_GAP)
             .child(search)
-            .maybe_child(self.override_button);
+            .child(providers);
         let inner = if fit.stacked {
             rect()
                 .vertical()
                 .width(Size::fill())
                 .spacing(CONTROL_GAP)
                 .child(line().child(find))
-                .child(line().child(controls))
+                .child(line().main_align(Alignment::End).child(controls))
         } else {
             rect().width(Size::fill()).child(
                 line()

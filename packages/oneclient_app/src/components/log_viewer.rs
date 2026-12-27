@@ -268,7 +268,13 @@ impl Component for LogViewer {
                     .height(Size::flex(1.))
                     // Inside the frame's border, which this fill would paint over
                     .margin(Gaps::new(0., 1., 1., 1.))
-                    .corner_radius(theme::rounded(11.))
+                    // Square under the header, round where it meets the frame's corners
+                    .corner_radius(CornerRadius::new(
+                        0.,
+                        0.,
+                        theme::rounded_px(11.),
+                        theme::rounded_px(11.),
+                    ))
                     .overflow(Overflow::Clip)
                     .background(colors::page())
                     .maybe_child((streaming && count == 0).then(|| {

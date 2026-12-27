@@ -123,6 +123,7 @@ impl Component for ClusterWorlds {
 
         let import_dispatch = dispatch.clone();
         let controls = vec![
+            layout_toggle(layout),
             open_folder_action(
                 saves,
                 folder_hint(t("oneclient.cluster.folder.tip.worlds"), shared),
@@ -195,11 +196,7 @@ impl Component for ClusterWorlds {
         });
 
         cluster_content()
-            .child(content_toolbar(
-                Some(search),
-                vec![layout_toggle(layout)],
-                controls,
-            ))
+            .child(content_toolbar(Some(search), Vec::new(), controls))
             .child(content_box(
                 worlds.len(),
                 card_layout,

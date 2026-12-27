@@ -20,8 +20,6 @@ pub(super) const CONTENT_TOP: f32 = 16.;
 pub(super) const PAGE_BACK_HEIGHT: f32 = 30.;
 /// Under the Back row on Browse, Versions and the mod pages
 pub(crate) const PAGE_TOP_GAP: f32 = 10.;
-/// Statistics centers its body at this width
-const STATISTICS_MAX_WIDTH: f32 = 1060.;
 
 #[derive(Clone, Copy)]
 pub(super) struct WorkspaceLayout {
@@ -715,19 +713,12 @@ fn statistics(layout: WorkspaceLayout, page: impl IntoElement) -> Rect {
                 .vertical()
                 .width(Size::fill())
                 .height(Size::flex(1.))
-                .cross_align(Alignment::Center)
                 .padding(Gaps::new(
                     CONTENT_TOP,
                     layout.padding,
                     layout.padding,
                     layout.padding,
                 ))
-                .child(
-                    rect()
-                        .width(Size::fill())
-                        .max_width(Size::px(STATISTICS_MAX_WIDTH))
-                        .height(Size::fill())
-                        .child(page),
-                ),
+                .child(page),
         )
 }

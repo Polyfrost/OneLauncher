@@ -70,7 +70,8 @@ pub(super) fn use_content_view() -> PersistedView {
     use_view_state_with_default(INSTANCE_CONTENT_VIEW_KEY, ViewLayout::List)
 }
 
-/// Search and its filters wrap together with the action group based on their actual widths.
+/// Filters stay beside the search they narrow. The view and actions go to the right edge, or wrap
+/// below when the row is too narrow.
 #[derive(PartialEq)]
 struct ContentToolbar {
     search: Option<State<String>>,
@@ -84,10 +85,18 @@ impl Component for ContentToolbar {
         let (available, _) = ClusterShell::workspace_pane_size();
         // Start at the same width on every tab so there is no layout change after mounting.
         let search_width = (available * 0.30).clamp(SEARCH_MIN_W, SEARCH_MAX_W);
+        let mut stacked = use_state(|| false);
         let mut row_width = use_state(|| available);
+        let mut find_width = use_state(|| 0f32);
         let mut buttons_width = use_state(|| 0f32);
-        let buttons = *buttons_width.read();
-        let between = (*row_width.read() - search_width - buttons - 2. * CONTROL_GAP - 1.).max(0.);
+        // On two lines nothing is squeezed, so these are the widths one line would need
+        let mut rejoin = move || {
+            let needed = *find_width.peek() + CONTROL_GAP + *buttons_width.peek();
+            if *stacked.peek() && needed <= *row_width.peek() {
+                stacked.set(false);
+            }
+        };
+        let two_lines = *stacked.read();
         let search = TextInput::new(self.search.unwrap_or(empty_search))
             .search()
             .clearable()
@@ -110,30 +119,53 @@ impl Component for ContentToolbar {
         };
         rect()
             .width(Size::fill())
-            .horizontal()
-            .content(Content::Wrap {
-                wrap_spacing: Some(CONTROL_GAP),
-            })
-            .spacing(CONTROL_GAP)
-            .min_height(Size::px(CONTROL_H))
+            .maybe(two_lines, |el| el.vertical())
+            .maybe(!two_lines, |el| el.horizontal().content(Content::Flex))
             .on_sized(move |event: Event<SizedEventData>| {
                 row_width.set_if_modified(event.area.width());
+                rejoin();
             })
-            .child(group().child(search))
-            // Pushes the buttons to the right edge, or takes no room once they wrap below
-            .child(rect().width(Size::px(between)).height(Size::px(1.)))
-            .maybe_child(
-                (!self.filters.is_empty() || !self.actions.is_empty()).then(|| {
-                    group()
-                        .on_sized(move |event: Event<SizedEventData>| {
-                            buttons_width.set_if_modified(event.area.width());
-                        })
-                        // Placed on the next frame, once their width is known
-                        .opacity(if buttons > 0. { 1. } else { 0. })
-                        .children(self.filters.clone())
-                        .children(self.actions.clone())
-                }),
+            .child(
+                group()
+                    .on_sized(move |event: Event<SizedEventData>| {
+                        find_width.set_if_modified(event.area.width());
+                        rejoin();
+                    })
+                    .child(search)
+                    .children(self.filters.clone()),
             )
+            .maybe_child((!self.actions.is_empty()).then(|| {
+                if two_lines {
+                    rect().height(Size::px(CONTROL_GAP))
+                } else {
+                    // Takes the room the buttons leave, and none once they are squeezed
+                    rect().width(Size::flex(1.)).height(Size::px(1.)).on_sized(
+                        move |event: Event<SizedEventData>| {
+                            if event.area.width() < CONTROL_GAP - 0.5 {
+                                stacked.set_if_modified(true);
+                            }
+                        },
+                    )
+                }
+            }))
+            .maybe_child((!self.actions.is_empty()).then(|| {
+                // At the right edge on a line of its own too
+                rect()
+                    .horizontal()
+                    .maybe(two_lines, |el| {
+                        el.width(Size::fill()).main_align(Alignment::End)
+                    })
+                    .child(
+                        group()
+                            .on_sized(move |event: Event<SizedEventData>| {
+                                buttons_width.set_if_modified(event.area.width());
+                                rejoin();
+                            })
+                            // Shown on the next frame, once it is known whether they fit
+                            .opacity(if *buttons_width.read() > 0. { 1. } else { 0. })
+                            .children(self.actions.clone()),
+                    )
+            }))
     }
 }
 

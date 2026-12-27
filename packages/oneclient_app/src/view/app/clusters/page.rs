@@ -667,7 +667,7 @@ pub(crate) fn toolbar(
         .height(Size::px(TOOLBAR_HEIGHT_PX))
         .cross_align(Alignment::Center)
         .content(Content::Flex)
-        .spacing(12.)
+        .spacing(8.)
         .child(edge_line(
             Edge::Bottom,
             colors::component_border(),

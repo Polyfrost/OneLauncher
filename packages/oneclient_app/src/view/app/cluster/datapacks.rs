@@ -319,8 +319,10 @@ impl Component for ClusterDataPacks {
         cluster_content()
             .child(content_toolbar(
                 Some(search),
-                vec![picker, layout_toggle(layout)],
-                controls,
+                vec![picker],
+                std::iter::once(layout_toggle(layout))
+                    .chain(controls)
+                    .collect(),
             ))
             .child(content_box(
                 packs.len(),

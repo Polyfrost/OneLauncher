@@ -5,7 +5,6 @@
 #![recursion_limit = "256"]
 
 use freya::prelude::*;
-use freya::winit::dpi::LogicalSize;
 use oneclient_app::state::{AppState, LauncherInit};
 use oneclient_app::{
     Actions, ConfirmLinkOverlay, DisableConfirmState, DisableDependentsOverlay,

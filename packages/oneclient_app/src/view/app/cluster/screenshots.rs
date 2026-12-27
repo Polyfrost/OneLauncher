@@ -96,14 +96,15 @@ impl Component for ClusterScreenshots {
             viewing.set(None);
         }
 
-        let actions = toolbar_actions(
+        let mut actions = vec![layout_toggle(view_mode)];
+        actions.extend(toolbar_actions(
             order.clone(),
             folder.clone(),
             selection,
             selected.clone(),
             confirm_delete,
-        );
-        let toolbar = content_toolbar(Some(search), vec![layout_toggle(view_mode)], actions);
+        ));
+        let toolbar = content_toolbar(Some(search), Vec::new(), actions);
 
         let content: Element = if shots.is_empty() {
             if query_is_loading(&query) {

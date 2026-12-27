@@ -389,20 +389,17 @@ pub(super) fn toolbar_bar(
 ) -> Element {
     let local_tab = matches!(selected, Tab::Local);
 
-    let view_controls = if bulk.active() {
+    let find_filters = if bulk.active() {
         Vec::new()
     } else {
-        vec![
-            filter_button(sort, current_sort, filters, show, hidden).into_element(),
-            layout_toggle(layout),
-        ]
+        vec![filter_button(sort, current_sort, filters, show, hidden).into_element()]
     };
 
     let actions = if bulk.active() {
         bulk.controls()
     } else {
         let shared = scope.as_ref().is_some_and(|scope| scope.shared);
-        let mut controls = Vec::new();
+        let mut controls = vec![layout_toggle(layout)];
         controls.push(copy_list_button(
             dispatch.clone(),
             export.len(),
@@ -431,7 +428,7 @@ pub(super) fn toolbar_bar(
         .vertical()
         .width(Size::fill())
         .spacing(8.)
-        .child(content_toolbar(Some(search), view_controls, actions))
+        .child(content_toolbar(Some(search), find_filters, actions))
         .maybe_child((tabs.len() > 1).then(|| {
             rect()
                 .horizontal()
@@ -1402,7 +1399,7 @@ impl Component for PackageCategoryTab {
             .padding(Gaps::new_symmetric(0., 12.))
             .corner_radius(rounded(8.))
             .background(if selected {
-                colors::brand().with_a(if colors::is_light() { 34 } else { 67 })
+                colors::brand().with_a(if colors::is_light() { 62 } else { 67 })
             } else if hovered() {
                 colors::component_bg_hover()
             } else {

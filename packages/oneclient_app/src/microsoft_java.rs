@@ -180,11 +180,12 @@ pub async fn offer_for_pinned_cluster(actions: &Actions, cluster_id: ClusterId) 
                 return None;
             }
 
-            Some((major, Switch::plan(pinned.major, major, installed)))
+            let too_old = pinned.major < major;
+            Some((major, too_old, Switch::plan(pinned.major, major, installed)))
         }
     })
     .await;
-    let Some((major, switch)) = offer else {
+    let Some((major, too_old, switch)) = offer else {
         return OfferOutcome::Launch;
     };
 
@@ -196,7 +197,13 @@ pub async fn offer_for_pinned_cluster(actions: &Actions, cluster_id: ClusterId) 
         Ok(Some(chosen)) => match chosen.value {
             MicrosoftJavaAnswer::Install => match switch {
                 Switch::Installed => {
-                    unpin_to_automatic(&state, cluster_id, major, true, ui_refresh_channel()).await;
+                    let refresh = ui_refresh_channel();
+                    if !unpin_to_automatic(&state, cluster_id, major, true, refresh).await
+                        && too_old
+                    {
+                        release_ask(cluster_id);
+                        return OfferOutcome::Abort;
+                    }
                 }
                 Switch::BeforeLaunch => {
                     let events = &state.services.events;

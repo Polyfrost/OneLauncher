@@ -28,10 +28,7 @@ pub(crate) fn close_launcher() {
     crate::platform::close();
 }
 
-pub fn window_controls_with(
-    foreground: Option<Color>,
-    on_close: fn(),
-) -> Option<impl IntoElement> {
+pub fn window_controls_with(foreground: Option<Color>, on_close: fn()) -> Option<impl IntoElement> {
     if use_settings_snapshot().settings.hide_title_bar_buttons {
         return None;
     }
@@ -95,14 +92,29 @@ impl Component for MaximizeButton {
                 t("oneclient.components.navbar.maximize"),
             )
         };
-        navbar_button(self.foreground)
+        let button = navbar_button(self.foreground)
             .alt(name)
-            .tooltip(name)
+            // Windows shows its snap layouts there
+            .maybe(!cfg!(target_os = "windows"), |button| button.tooltip(name))
             .child(Icon::new(icon).size(20.))
             .on_press(|_| {
                 Platform::get().with_window(Platform::window_id(), |win| {
                     win.set_maximized(!win.is_maximized());
                 });
-            })
+            });
+        #[cfg(target_os = "windows")]
+        let button = {
+            use crate::platform::frame;
+
+            let owner = use_hook(frame::MaximizeArea::next);
+            let main = crate::platform::main_window() == Some(Platform::window_id());
+            use_drop(move || owner.clear());
+            rect()
+                .maybe(main, |el| {
+                    el.on_sized(move |event: Event<SizedEventData>| owner.set(event.area))
+                })
+                .child(button)
+        };
+        button
     }
 }

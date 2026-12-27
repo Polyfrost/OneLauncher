@@ -248,7 +248,7 @@ async fn install_files(
                     use std::os::unix::fs::PermissionsExt;
                     tokio::fs::set_permissions(&dest, std::fs::Permissions::from_mode(0o755))
                         .await
-                        .map_err(polyio::IOError::from)?;
+                        .map_err(polyio::IOError::at_path(&dest))?;
                 }
                 #[cfg(not(unix))]
                 let _ = executable;

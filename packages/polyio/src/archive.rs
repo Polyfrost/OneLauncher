@@ -259,7 +259,9 @@ async fn extract_entries<R: AsyncBufRead + AsyncSeek + Unpin>(
                 use std::os::unix::fs::PermissionsExt;
 
                 let mode = (mode & 0o777) | 0o600;
-                tokio::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).await?;
+                tokio::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode))
+                    .await
+                    .map_err(IOError::at_path(&path))?;
             }
         }
     }

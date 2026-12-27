@@ -449,32 +449,39 @@ impl AuthService {
     /// Returns whether any account was newly marked signed out or renamed
     #[tracing::instrument(level = "debug", skip_all)]
     pub async fn check_sessions(&self) -> bool {
-        let accounts: Vec<MinecraftAccount> = self
-            .store()
-            .await
-            .users
-            .values()
-            .filter(|a| a.is_microsoft() && !a.needs_sign_in())
-            .cloned()
-            .collect();
-
+        let ids: Vec<Uuid> = self.store().await.users.keys().copied().collect();
         let mut changed = false;
-        for account in accounts {
-            let id = account.id;
-            let result = if account.is_expired() {
-                self.renew_token(id, false)
-                    .await
-                    .map(|renewed| renewed.username != account.username)
-            } else {
-                self.refresh_username(&account).await
-            };
-            match result {
-                Ok(renamed) => changed |= renamed,
-                Err(AuthError::SessionExpired { .. }) => changed = true,
-                Err(err) => tracing::warn!(%id, "session check failed: {err}"),
-            }
+        for id in ids {
+            changed |= self.check_session(id).await;
         }
         changed
+    }
+
+    #[tracing::instrument(level = "debug", skip(self), fields(%id))]
+    pub async fn check_session(&self, id: Uuid) -> bool {
+        let Some(account) = self
+            .get_account(id)
+            .await
+            .filter(|a| a.is_microsoft() && !a.needs_sign_in())
+        else {
+            return false;
+        };
+
+        let result = if account.is_expired() {
+            self.renew_token(id, false)
+                .await
+                .map(|renewed| renewed.username != account.username)
+        } else {
+            self.refresh_username(&account).await
+        };
+        match result {
+            Ok(renamed) => renamed,
+            Err(AuthError::SessionExpired { .. }) => true,
+            Err(err) => {
+                tracing::warn!("session check failed: {err}");
+                false
+            }
+        }
     }
 
     async fn refresh_username(&self, account: &MinecraftAccount) -> AuthResult<bool> {

@@ -61,7 +61,6 @@ const APP_LAUNCH_START: Duration = Duration::from_secs(10);
 /// The core ends a failed launch with `Exited` and the app's failure message
 /// follows it
 const FAILURE_GRACE: Duration = Duration::from_secs(2);
-const SESSION_CHECK_LIMIT: Duration = Duration::from_secs(10);
 
 /// Waits for a launch the app runs: Ok once the game is running, the app's
 /// message when it fails. Answers to the app's dialogs have no time limit
@@ -192,6 +191,11 @@ pub(super) async fn launch(
         ));
     }
 
+    tokio::spawn({
+        let (auth, id) = (state.auth.clone(), account.id);
+        async move { auth.check_session(id).await }
+    });
+
     super::share::before_launch(state, &cluster, out).await;
     prepare(state, &cluster, out).await?;
 
@@ -222,7 +226,6 @@ pub(super) async fn launch(
     ));
 
     if args.detach {
-        let _ = tokio::time::timeout(SESSION_CHECK_LIMIT, state.auth.check_sessions()).await;
         return Ok(());
     }
 
@@ -248,7 +251,6 @@ pub(super) async fn launch(
     tokio::time::sleep(Duration::from_secs(2)).await;
     out.line(format!("{} closed", cluster.name));
     super::share::cloud_sync_synced(state, &cluster, out).await;
-    let _ = tokio::time::timeout(SESSION_CHECK_LIMIT, state.auth.check_sessions()).await;
     if crashed(&mut launches, cluster.id) {
         bail!("{} crashed", cluster.name);
     }

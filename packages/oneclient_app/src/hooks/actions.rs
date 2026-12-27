@@ -2669,6 +2669,15 @@ async fn launch(actions: &Actions, cluster_id: ClusterId, extra_jvm_arg: Option<
         }
     };
 
+    spawn_global({
+        let (auth, id) = (state.auth.clone(), account.id);
+        async move {
+            if off_ui(async move { auth.check_session(id).await }).await {
+                super::invalidate_auth_queries(None).await;
+            }
+        }
+    });
+
     // The renewal may have just renamed the account or signed it out or back in
     // the accounts page and the status bar must pick that up while the game
     // still starts

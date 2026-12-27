@@ -11,6 +11,7 @@ pub(crate) mod natives;
 mod preflight;
 mod process;
 mod reattach;
+pub mod sandbox;
 mod session;
 mod shared_dir;
 mod tail;

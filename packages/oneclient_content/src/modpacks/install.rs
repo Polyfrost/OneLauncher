@@ -25,7 +25,7 @@ use crate::bundles::{BundleFile, BundleFileKind};
 use crate::ctx::ContentCtx;
 use crate::error::{ContentError, ContentResult};
 use crate::packages::PackageError;
-use crate::packages::store::{self, PackageStore};
+use crate::packages::store::{self, OldVersions, PackageStore};
 use crate::packages::types::ExternalFile;
 use oneclient_common::domain::{ContentType, ProviderId};
 use oneclient_common::paths;
@@ -169,6 +169,7 @@ pub async fn install_modpack(
         cluster_id,
         bundle_name,
         true,
+        OldVersions::Drop,
         progress,
         Some(meta),
         ctx,

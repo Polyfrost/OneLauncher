@@ -86,12 +86,7 @@ impl<V: ServerCertVerifier> ServerCertVerifier for FallbackVerifier<V> {
             ocsp_response,
             now,
         ) {
-            // `Other` holds the Windows errors rustls has no name for, such as a partial chain.
-            Err(
-                error @ Error::InvalidCertificate(
-                    CertificateError::UnknownIssuer | CertificateError::Other(_),
-                ),
-            ) => error,
+            Err(error @ Error::InvalidCertificate(CertificateError::UnknownIssuer)) => error,
             result => return result,
         };
 
@@ -126,6 +121,8 @@ impl<V: ServerCertVerifier> ServerCertVerifier for FallbackVerifier<V> {
 
 #[cfg(test)]
 mod tests {
+    use rustls::OtherError;
+
     use super::*;
 
     #[derive(Debug)]
@@ -213,12 +210,15 @@ mod tests {
             CertificateError::NotValidForName,
             CertificateError::Revoked,
             CertificateError::Expired,
+            CertificateError::BadSignature,
         ] {
             assert_eq!(
                 verify(Some(error.clone()), || panic!("fallback used")),
                 Err(Error::InvalidCertificate(error))
             );
         }
+        let other = CertificateError::Other(OtherError(Arc::new(std::fmt::Error)));
+        assert!(verify(Some(other), || panic!("fallback used")).is_err());
     }
 
     #[test]

@@ -81,6 +81,7 @@ pub async fn unzip_bytes_filtered(
         filter_entries,
         None::<fn(&str) -> String>,
         None,
+        false,
     )
     .await
 }
@@ -149,6 +150,7 @@ pub async fn extract_zip_filtered(
         filter_entries,
         modify_entry_name,
         None,
+        false,
     )
     .await
 }
@@ -171,6 +173,7 @@ pub async fn extract_zip_limited(
     zip_path: impl AsRef<std::path::Path>,
     dest_path: impl AsRef<std::path::Path>,
     max_bytes: u64,
+    verify_checksums: bool,
     filter: impl Fn(&str) -> bool + Send + Sync + 'static,
 ) -> PolyIOResult<()> {
     let zip_path = zip_path.as_ref().to_path_buf();
@@ -184,6 +187,7 @@ pub async fn extract_zip_limited(
             Some(filter),
             None::<fn(&str) -> String>,
             Some(max_bytes),
+            verify_checksums,
         )
         .await
     })
@@ -196,6 +200,7 @@ async fn extract_entries<R: AsyncBufRead + AsyncSeek + Unpin>(
     filter_entries: Option<impl Fn(&str) -> bool>,
     modify_entry_name: Option<impl Fn(&str) -> String>,
     max_bytes: Option<u64>,
+    verify_checksums: bool,
 ) -> PolyIOResult<()> {
     let entries = reader.file().entries().to_vec();
     let mut written = 0u64;
@@ -224,16 +229,22 @@ async fn extract_entries<R: AsyncBufRead + AsyncSeek + Unpin>(
 
             let file = tokio::fs::File::create(&path).await?;
             let writer = tokio::io::BufWriter::new(file);
-            let entry_reader = reader.reader_without_entry(index).await?;
+            let mut entry_reader = reader.reader_without_entry(index).await?;
 
             match max_bytes {
                 Some(max) => {
                     let remaining = max.saturating_sub(written);
-                    let limited = futures_lite::AsyncReadExt::take(entry_reader, remaining + 1);
+                    let limited =
+                        futures_lite::AsyncReadExt::take(&mut entry_reader, remaining + 1);
                     written += futures_lite::io::copy(limited, &mut writer.compat_write()).await?;
                     if written > max {
                         return Err(IOError::IOError(std::io::Error::other(format!(
                             "the archive unpacks to more than the {max} bytes it declares"
+                        ))));
+                    }
+                    if verify_checksums && entry_reader.compute_hash() != entry.crc32() {
+                        return Err(IOError::IOError(std::io::Error::other(format!(
+                            "the archive is damaged: '{old_name}' doesn't match its checksum"
                         ))));
                     }
                 }
@@ -468,6 +479,19 @@ pub async fn zip_entry_names(zip_path: impl AsRef<std::path::Path>) -> PolyIORes
         .collect())
 }
 
+pub async fn zip_entry_names_lossy(
+    zip_path: impl AsRef<std::path::Path>,
+) -> PolyIOResult<Vec<String>> {
+    let reader = open_zip_file(zip_path.as_ref()).await?;
+
+    Ok(reader
+        .file()
+        .entries()
+        .iter()
+        .map(|entry| entry_name(entry).into_owned())
+        .collect())
+}
+
 const ZIP_END_SIGNATURE: &[u8] = b"PK\x05\x06";
 const ZIP_END_MIN_LEN: u64 = 22;
 const ZIP_COMMENT_MAX_LEN: u64 = u16::MAX as u64;
@@ -679,19 +703,50 @@ mod limit_tests {
             600
         );
         assert!(
-            extract_zip_limited(&zip, dir.join("small"), 1000, |_| true)
+            extract_zip_limited(&zip, dir.join("small"), 1000, true, |_| true)
                 .await
                 .is_err()
         );
-        extract_zip_limited(&zip, dir.join("exact"), 1200, |_| true)
+        extract_zip_limited(&zip, dir.join("exact"), 1200, true, |_| true)
             .await
             .unwrap();
         assert_eq!(std::fs::read(dir.join("exact/b.bin")).unwrap().len(), 600);
-        extract_zip_limited(&zip, dir.join("only-a"), 600, |name| name == "a.bin")
+        extract_zip_limited(&zip, dir.join("only-a"), 600, true, |name| name == "a.bin")
             .await
             .unwrap();
         assert!(dir.join("only-a/a.bin").is_file());
         assert!(!dir.join("only-a/b.bin").exists());
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn a_damaged_entry_fails_the_extraction() {
+        let dir = std::env::temp_dir().join(format!("polyio-damaged-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let zip = dir.join("archive.zip");
+
+        let file = tokio::fs::File::create(&zip).await.unwrap();
+        let mut writer = async_zip::tokio::write::ZipFileWriter::with_tokio(file);
+        let entry = async_zip::ZipEntryBuilder::new(
+            "region.mca".to_string().into(),
+            async_zip::Compression::Stored,
+        );
+        writer.write_entry_whole(entry, b"chunks").await.unwrap();
+        writer.close().await.unwrap();
+        extract_zip_limited(&zip, dir.join("whole"), 6, true, |_| true)
+            .await
+            .unwrap();
+
+        let mut bytes = std::fs::read(&zip).unwrap();
+        let at = bytes.windows(6).position(|w| w == b"chunks").unwrap();
+        bytes[at] ^= 1;
+        std::fs::write(&zip, &bytes).unwrap();
+        assert!(
+            extract_zip_limited(&zip, dir.join("damaged"), 6, true, |_| true)
+                .await
+                .is_err()
+        );
 
         std::fs::remove_dir_all(&dir).ok();
     }

@@ -588,6 +588,9 @@ pub(super) async fn run(
             for row in &report.imported {
                 out.line(format!("Added {}", bold(&row.file_name)));
             }
+            if report.filed_as_packs > 0 {
+                out.line(dim("Packs were added as packs, not mods"));
+            }
             for (path, err) in &report.failed {
                 out.error(format!(
                     "{} {}: {err}",

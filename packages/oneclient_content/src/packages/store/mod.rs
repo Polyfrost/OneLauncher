@@ -5,7 +5,7 @@ pub mod manifest;
 pub mod undo;
 mod paths;
 
-pub(crate) use download::{CachedCopy, cached_copy, store_release_dependencies};
+pub(crate) use download::{CachedCopy, cached_copy, refile_pack, store_release_dependencies};
 pub use download::{
     DownloadMeta, DownloadReason, download_external, download_version_file, ensure_artifact_file,
 };
@@ -41,7 +41,18 @@ use oneclient_common::paths as common_paths;
 use oneclient_common::strip_formatting;
 use oneclient_events::GroupedProgressChild;
 use polyio::{normalize_hash, sha1_file};
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
+
+/// What an install does with the project's other versions in the instance
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OldVersions<'a> {
+    Keep,
+    Drop,
+    /// Also switches the ones listed here off in every instance sharing the
+    /// pack folder, or those would put them back
+    DropShared(&'a HashSet<String>),
+}
 
 pub struct PackageStore;
 
@@ -51,6 +62,7 @@ pub struct PackageStore;
 pub struct LocalImportReport {
     pub imported: Vec<ArtifactRow>,
     pub failed: Vec<(PathBuf, ContentError)>,
+    pub filed_as_packs: usize,
 }
 
 impl PackageStore {
@@ -103,7 +115,15 @@ impl PackageStore {
             }
             let sha1 = normalize_hash(&file.sha1);
             if let CachedCopy::Intact(row) =
-                download::cached_version_file(provider_id, &project.id, version, &sha1, ctx).await?
+                download::cached_version_file(
+                    provider_id,
+                    &project.id,
+                    version,
+                    project.content_type,
+                    &sha1,
+                    ctx,
+                )
+                .await?
             {
                 return Ok(row);
             }
@@ -154,6 +174,7 @@ impl PackageStore {
             cluster_id,
             skip_compatibility,
             force_download,
+            OldVersions::Drop,
             None,
             child,
             ctx,
@@ -173,6 +194,7 @@ impl PackageStore {
         cluster_id: i64,
         skip_compatibility: bool,
         force_download: bool,
+        old: OldVersions<'_>,
         meta: Option<&DownloadMeta>,
         child: Option<&GroupedProgressChild>,
         ctx: &ContentCtx,
@@ -202,8 +224,17 @@ impl PackageStore {
         let (enabled, added_at) =
             Self::link_artifact_recording_addition(&artifact, &cluster, None, ctx).await?;
 
-        Self::replace_other_versions(cluster_id, provider_id, &project.id, &artifact.hash, ctx)
+        if old != OldVersions::Keep {
+            Self::replace_other_versions(
+                cluster_id,
+                provider_id,
+                &project.id,
+                &artifact.hash,
+                old,
+                ctx,
+            )
             .await?;
+        }
 
         let live = if enabled {
             link::try_link_materialized(&cluster, &artifact, &artifact.file_name).await
@@ -222,6 +253,7 @@ impl PackageStore {
         provider: ProviderId,
         project_id: &str,
         keep_hash: &str,
+        old: OldVersions<'_>,
         ctx: &ContentCtx,
     ) -> ContentResult<()> {
         let others = artifact_dao::list_cluster_artifacts_for_project(
@@ -251,7 +283,7 @@ impl PackageStore {
                 hash = %link.hash,
                 "dropping a superseded version of the project"
             );
-            Self::unlink_superseded(cluster_id, &link.hash, ctx).await?;
+            Self::unlink_superseded(cluster_id, &link.hash, old, ctx).await?;
         }
 
         Ok(())
@@ -261,13 +293,25 @@ impl PackageStore {
     /// `packages` must not depend on `bundles` and its override reconciliation
     /// does not apply here
     #[tracing::instrument(level = "debug", skip(ctx))]
-    async fn unlink_superseded(cluster_id: i64, hash: &str, ctx: &ContentCtx) -> ContentResult<()> {
+    async fn unlink_superseded(
+        cluster_id: i64,
+        hash: &str,
+        old: OldVersions<'_>,
+        ctx: &ContentCtx,
+    ) -> ContentResult<()> {
         let cluster = Self::get_cluster(cluster_id, ctx).await?;
         let content_type = artifact_dao::get_artifact_by_hash(&ctx.db, hash)
             .await?
             .and_then(|artifact| ContentType::from_repr(artifact.content_type as u8));
         let link = artifact_dao::get_cluster_artifact(&ctx.db, cluster_id, hash).await?;
 
+        // Before the unlink, so stopping in between cannot leave the others on
+        if matches!(old, OldVersions::DropShared(hashes) if hashes.contains(hash))
+            && content_type.is_some_and(|content_type| link::shares_content(&cluster, content_type))
+        {
+            let sharing = sharing_with(&ctx.db, &cluster).await?;
+            artifact_dao::set_enabled_for_hash(&ctx.db, hash, 0, &sharing).await?;
+        }
         artifact_dao::unlink_cluster_artifact(&ctx.db, cluster_id, hash).await?;
 
         if let (Some(content_type), Some(link)) = (content_type, &link) {
@@ -589,7 +633,7 @@ impl PackageStore {
         let cluster = Self::get_cluster(cluster_id, ctx).await?;
         let row = store_local_file(path, hash, content_type, &cluster, ctx).await?;
 
-        describe_imports(&[(row.clone(), content_type)], ctx).await;
+        describe_imports(&[(row.clone(), stored_type(&row, content_type))], ctx).await;
         Ok(row)
     }
 
@@ -612,7 +656,13 @@ impl PackageStore {
         for (path, content_type) in files {
             match store_local_file(path, None, *content_type, &cluster, ctx).await {
                 Ok(row) => {
-                    stored.push((row.clone(), *content_type));
+                    let stored_type = stored_type(&row, *content_type);
+                    if *content_type == ContentType::Mod
+                        && matches!(stored_type, ContentType::ResourcePack | ContentType::Shader)
+                    {
+                        report.filed_as_packs += 1;
+                    }
+                    stored.push((row.clone(), stored_type));
                     report.imported.push(row);
                 }
                 Err(err) => {
@@ -698,6 +748,10 @@ pub(crate) async fn ensure_mods_unlocked(
     Ok(())
 }
 
+fn stored_type(row: &ArtifactRow, requested: ContentType) -> ContentType {
+    ContentType::from_repr(row.content_type as u8).unwrap_or(requested)
+}
+
 /// Copies the file into the cache unless an identical one is already there and
 /// links it to the cluster working out what it is comes after
 async fn store_local_file(
@@ -707,6 +761,7 @@ async fn store_local_file(
     cluster: &ClusterRow,
     ctx: &ContentCtx,
 ) -> ContentResult<ArtifactRow> {
+    let content_type = local_manifest::settle_content_type(path, content_type).await;
     ensure_takes_mods(content_type, cluster)?;
 
     let row = match hash {
@@ -740,7 +795,7 @@ async fn cache_hashed_file(
 
     let cached = cached_copy(hash, ctx).await?;
     if let CachedCopy::Intact(row) = cached {
-        return Ok(row);
+        return download::refile_pack(row, content_type, ctx).await;
     }
 
     let dest = cache_file_path(

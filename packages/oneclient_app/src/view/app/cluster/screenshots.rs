@@ -838,6 +838,8 @@ mod tests {
     }
 
     fn assert_windowed(app: fn() -> Element) {
+        let runtime = tokio::runtime::Runtime::new().expect("runtime");
+        let _guard = runtime.enter();
         let mut test = launch_test(app);
         for _ in 0..4 {
             test.sync_and_update();

@@ -5,7 +5,7 @@ use freya::query::{Query, QueryCapability, UseQuery, use_query};
 use oneclient_core::LauncherError;
 
 const IMAGE_STALE: Duration = Duration::from_secs(60 * 60);
-const IMAGE_CLEAN: Duration = Duration::from_secs(6 * 60 * 60);
+const IMAGE_CLEAN: Duration = Duration::from_secs(5 * 60);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct CachedImageQuery;

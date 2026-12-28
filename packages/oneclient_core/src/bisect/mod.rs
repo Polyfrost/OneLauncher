@@ -1,7 +1,7 @@
 mod imcs;
-mod meta;
+pub(crate) mod meta;
 mod resolve;
-mod version;
+pub(crate) mod version;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};

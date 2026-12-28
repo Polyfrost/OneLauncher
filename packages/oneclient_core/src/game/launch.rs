@@ -11,13 +11,14 @@ use tokio::process::Command;
 
 use crate::ClusterStage;
 use crate::LauncherResult;
+use crate::bisect::version::Version;
 use crate::clusters::Cluster;
 use crate::game::diagnosis::{CrashDiagnosis, CrashWatch};
 use crate::game::mod_problems::{
     InstalledJar, attach_bundled, attach_jar, has_unmatched, has_unmatched_missing,
 };
 use crate::game::session::SessionRecorder;
-use crate::game::shared_dir::{cluster_mods, jar_bundled_mod_ids, jar_mod_id};
+use crate::game::shared_dir::{cluster_mods, jar_bundled_mod_ids, jar_meta, jar_mod_id};
 use crate::game::tail::spawn_log_tail;
 use crate::game::{DirBusy, GameError};
 use crate::settings::GameSettingsProfile;
@@ -1151,12 +1152,13 @@ pub async fn crash_mod_issues(
         return mod_issues;
     }
 
-    let mc_version = PackageStore::get_cluster(cluster_id, &services.content())
+    let loader = PackageStore::get_cluster(cluster_id, &services.content())
         .await
-        .map(|cluster| cluster.mc_version)
+        .ok()
+        .and_then(|cluster| GameLoader::from_repr(cluster.mc_loader as u8))
         .unwrap_or_default();
 
-    let jars: Vec<InstalledJar> = cluster_mods(services, cluster_id)
+    let mut jars: Vec<InstalledJar> = cluster_mods(services, cluster_id)
         .await
         .into_iter()
         .map(|jar| InstalledJar {
@@ -1165,11 +1167,13 @@ pub async fn crash_mod_issues(
             name: jar.name,
             id: None,
             version: jar.version,
+            manifest_version: Version::Unknown,
         })
         .collect();
 
-    for jar in &jars {
-        attach_jar(&mut mod_issues, jar, &mc_version);
+    for jar in &mut jars {
+        read_offered_version(services, &mod_issues, jar).await;
+        attach_jar(&mut mod_issues, jar, loader);
     }
 
     for jar in &jars {
@@ -1178,15 +1182,13 @@ pub async fn crash_mod_issues(
         }
 
         if let Some(found) = jar_mod_id(services, &jar.hash).await {
-            attach_jar(
-                &mut mod_issues,
-                &InstalledJar {
-                    id: Some(found.id),
-                    version: found.version.or_else(|| jar.version.clone()),
-                    ..jar.clone()
-                },
-                &mc_version,
-            );
+            let mut jar = InstalledJar {
+                id: Some(found.id),
+                version: found.version.or_else(|| jar.version.clone()),
+                ..jar.clone()
+            };
+            read_offered_version(services, &mod_issues, &mut jar).await;
+            attach_jar(&mut mod_issues, &jar, loader);
         }
     }
 
@@ -1196,22 +1198,44 @@ pub async fn crash_mod_issues(
         }
 
         for found in jar_bundled_mod_ids(services, &jar.hash).await {
-            attach_bundled(
-                &mut mod_issues,
-                jar,
-                &InstalledJar {
-                    hash: jar.hash.clone(),
-                    enabled: jar.enabled,
-                    name: None,
-                    id: Some(found.id),
-                    version: found.version,
-                },
-                &mc_version,
-            );
+            let mut bundled = InstalledJar {
+                hash: jar.hash.clone(),
+                enabled: jar.enabled,
+                name: None,
+                id: Some(found.id),
+                version: found.version,
+                manifest_version: Version::Unknown,
+            };
+            read_offered_version(services, &mod_issues, &mut bundled).await;
+            attach_bundled(&mut mod_issues, jar, &bundled, loader);
         }
     }
 
     mod_issues
+}
+
+async fn read_offered_version(
+    services: &LauncherServices,
+    issues: &[CrashModIssue],
+    jar: &mut InstalledJar,
+) {
+    if jar.enabled || !issues.iter().any(|issue| jar.is(&issue.target)) {
+        return;
+    }
+    let Some(meta) = jar_meta(services, &jar.hash).await else {
+        return;
+    };
+
+    let found = match &jar.id {
+        Some(id) => std::iter::once(&meta).chain(&meta.nested).find(|found| {
+            found.id.eq_ignore_ascii_case(id)
+                || found.provides.iter().any(|it| it.eq_ignore_ascii_case(id))
+        }),
+        None => Some(&meta),
+    };
+    if let Some(found) = found {
+        jar.manifest_version = found.version.clone();
+    }
 }
 
 #[tracing::instrument(skip(state), level = "debug")]

@@ -257,7 +257,7 @@ impl Component for CrashModRow {
                 })
                 .text(t("oneclient.components.crash_dialog.mods.enable"))
                 .into_element(),
-            CrashModAction::Install { mod_id, range } => {
+            CrashModAction::Install { mod_id, wanted } => {
                 let name = self.name.clone();
                 Button::new()
                     .secondary()
@@ -268,7 +268,7 @@ impl Component for CrashModRow {
                             cluster_id,
                             mod_id.clone(),
                             name.clone(),
-                            range.clone(),
+                            wanted.clone(),
                         );
                     })
                     .text(if installing {

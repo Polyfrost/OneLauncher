@@ -5,6 +5,7 @@ use indicatif::{MultiProgress, ProgressBar, ProgressStyle};
 use oneclient_events::{
     Answer, ChoiceInput, CrashModAction, CrashModIssueKind, CrashRemedy, Event, EventReceiver,
     GameCrash, GameEvent, GroupedProgressEvent, Level, Notification, ProgressEvent, PromptRequest,
+    VersionRange,
 };
 use uuid::Uuid;
 
@@ -186,6 +187,26 @@ pub fn spawn(mut events: EventReceiver) {
     });
 }
 
+fn range_flag(ranges: &[VersionRange]) -> String {
+    let text: Vec<String> = ranges.iter().map(range_text).collect();
+    format!(" --range \"{}\"", text.join(" or version "))
+}
+
+fn range_text(range: &VersionRange) -> String {
+    let kind = |inclusive| if inclusive { "inclusive" } else { "exclusive" };
+    let equals = |inclusive| if inclusive { "=" } else { "" };
+    match (&range.min, &range.max) {
+        (Some(min), Some(max)) => format!(
+            "between {min} ({}) and {max} ({})",
+            kind(range.min_inclusive),
+            kind(range.max_inclusive)
+        ),
+        (Some(min), None) => format!(">{}{min}", equals(range.min_inclusive)),
+        (None, Some(max)) => format!("<{}{max}", equals(range.max_inclusive)),
+        (None, None) => String::new(),
+    }
+}
+
 fn crash_report(crash: &GameCrash) -> String {
     let id = crash.cluster_id;
     let mut lines = vec![
@@ -231,8 +252,9 @@ fn crash_report(crash: &GameCrash) -> String {
                 CrashModAction::Enable { hash } => {
                     format!("oneclient cluster {id} package enable {hash}")
                 }
-                CrashModAction::Install { mod_id, .. } => {
-                    format!("oneclient cluster {id} package add {mod_id} --mod-id")
+                CrashModAction::Install { mod_id, wanted } => {
+                    let range: String = wanted.iter().map(|ranges| range_flag(ranges)).collect();
+                    format!("oneclient cluster {id} package add {mod_id} --mod-id{range}")
                 }
             }));
         }
@@ -323,5 +345,34 @@ fn read_line(prompt: &str) -> Option<String> {
     match std::io::stdin().lock().read_line(&mut line) {
         Ok(0) | Err(_) => None,
         Ok(_) => Some(line.trim().to_string()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use oneclient_core::game::mod_problems::wanted_ranges;
+
+    use super::range_flag;
+
+    #[test]
+    fn package_add_reads_the_range_a_crash_prints() {
+        for wanted in [
+            "1.4.29 or later",
+            "newer than 1.4",
+            "2.0 or earlier",
+            "older than 2.0",
+            "1.2.0",
+            "1.4 to below 2.0",
+            "any 1.2.x version",
+            "older than 1.2, any 1.4.x version or version 1.6 or later",
+        ] {
+            let ranges = wanted_ranges(wanted).unwrap();
+            let flag = range_flag(&ranges);
+            let text = flag
+                .strip_prefix(" --range \"")
+                .and_then(|rest| rest.strip_suffix('"'))
+                .unwrap();
+            assert_eq!(wanted_ranges(text), Some(ranges), "{flag}");
+        }
     }
 }

@@ -9,6 +9,7 @@ use oneclient_db::dao::cluster as cluster_dao;
 use oneclient_db::dao::cluster_bundle as bundle_dao;
 
 use crate::LauncherResult;
+use crate::bisect::meta::{ModMeta, read_mod};
 use crate::clusters::Cluster;
 use crate::game::GameError;
 use crate::state::{LauncherServices, LauncherState};
@@ -2221,6 +2222,10 @@ async fn mod_jar_path(services: &LauncherServices, hash: &str) -> Option<PathBuf
 
 pub(crate) async fn jar_mod_id(services: &LauncherServices, hash: &str) -> Option<JarModId> {
     cached_mod_id(hash, &mod_jar_path(services, hash).await?).await
+}
+
+pub(crate) async fn jar_meta(services: &LauncherServices, hash: &str) -> Option<ModMeta> {
+    read_mod(&mod_jar_path(services, hash).await?, "").await
 }
 
 pub(crate) async fn jar_bundled_mod_ids(services: &LauncherServices, hash: &str) -> Vec<JarModId> {

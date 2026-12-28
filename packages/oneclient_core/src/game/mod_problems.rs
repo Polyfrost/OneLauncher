@@ -1,5 +1,9 @@
-use oneclient_content::packages::{narrow_range, outside_range};
+use std::cmp::Ordering;
+
+use oneclient_common::domain::GameLoader;
 use oneclient_events::{CrashMod, CrashModAction, CrashModIssue, CrashModIssueKind, VersionRange};
+
+use crate::bisect::version::{Version, maven_version};
 
 pub(crate) const MAX_PROBLEMS: usize = 256;
 const MAX_DESCRIBED: usize = 4;
@@ -348,13 +352,11 @@ pub fn problem_issues(problems: &[ModProblem]) -> Vec<CrashModIssue> {
             .find(|(kind, known, _)| *kind == problem.kind && *known == key)
         {
             issue.sources.extend(source);
-            if let Some(CrashModAction::Install { range, .. }) = &mut issue.target.action
-                && let Some(wanted) = problem.wanted.as_deref().and_then(wanted_range)
+            if let Some(CrashModAction::Install { wanted, .. }) = &mut issue.target.action
+                && let Some(ranges) = problem.wanted.as_deref().and_then(wanted_ranges)
+                && !wanted.contains(&ranges)
             {
-                *range = Some(match range.take() {
-                    Some(range) => narrow_range(range, wanted),
-                    None => wanted,
-                });
+                wanted.push(ranges);
             }
             continue;
         }
@@ -379,7 +381,12 @@ pub fn problem_issues(problems: &[ModProblem]) -> Vec<CrashModIssue> {
                     action: (problem.kind == ModProblemKind::Missing && !problem.is_platform())
                         .then(|| CrashModAction::Install {
                             mod_id: problem.dependency.key(),
-                            range: problem.wanted.as_deref().and_then(wanted_range),
+                            wanted: problem
+                                .wanted
+                                .as_deref()
+                                .and_then(wanted_ranges)
+                                .into_iter()
+                                .collect(),
                         }),
                     ..problem.dependency.row(note)
                 },
@@ -398,10 +405,11 @@ pub(crate) struct InstalledJar {
     pub name: Option<String>,
     pub id: Option<String>,
     pub version: Option<String>,
+    pub manifest_version: Version,
 }
 
 impl InstalledJar {
-    fn is(&self, row: &CrashMod) -> bool {
+    pub(crate) fn is(&self, row: &CrashMod) -> bool {
         let same = |a: &str, b: &str| a.trim().eq_ignore_ascii_case(b.trim());
 
         match (&row.id, &self.id) {
@@ -415,16 +423,45 @@ impl InstalledJar {
     }
 }
 
-fn enabling_is_no_fix(row: &CrashMod, jar: &InstalledJar, mc_version: &str) -> bool {
-    match (&row.action, &jar.version) {
-        (
-            Some(CrashModAction::Install {
-                range: Some(range), ..
-            }),
-            Some(version),
-        ) => !jar.enabled && jar.is(row) && outside_range(range, version, mc_version),
-        _ => false,
+fn enabling_is_no_fix(row: &CrashMod, jar: &InstalledJar, loader: GameLoader) -> bool {
+    let Some(CrashModAction::Install { wanted, .. }) = &row.action else {
+        return false;
+    };
+
+    !jar.enabled
+        && jar.is(row)
+        && wanted.iter().any(|ranges| {
+            ranges
+                .iter()
+                .all(|range| outside(range, &jar.manifest_version, loader))
+        })
+}
+
+fn outside(range: &VersionRange, version: &Version, loader: GameLoader) -> bool {
+    let read = |raw: &str| {
+        let version = match loader {
+            GameLoader::Forge | GameLoader::NeoForge => Version::parse(&maven_version(raw)),
+            _ => Version::parse(raw),
+        };
+        matches!(version, Version::Semantic(_)).then_some(version)
+    };
+    if !matches!(version, Version::Semantic(_)) {
+        return *version != Version::Unknown
+            && matches!(loader, GameLoader::Fabric | GameLoader::Ornithe)
+            && [&range.min, &range.max]
+                .into_iter()
+                .flatten()
+                .any(|bound| read(bound).is_some());
     }
+    let past = |bound: &Option<String>, inclusive: bool, outside: Ordering| {
+        bound.as_deref().and_then(read).is_some_and(|bound| {
+            let ordering = version.compare(&bound);
+            ordering == outside || (ordering.is_eq() && !inclusive)
+        })
+    };
+
+    past(&range.min, range.min_inclusive, Ordering::Less)
+        || past(&range.max, range.max_inclusive, Ordering::Greater)
 }
 
 fn is_platform_row(row: &CrashMod) -> bool {
@@ -453,7 +490,7 @@ pub(crate) fn has_unmatched_missing(issues: &[CrashModIssue]) -> bool {
         .any(|issue| issue.kind == CrashModIssueKind::Missing && is_unmatched(&issue.target))
 }
 
-pub(crate) fn attach_jar(issues: &mut [CrashModIssue], jar: &InstalledJar, mc_version: &str) {
+pub(crate) fn attach_jar(issues: &mut [CrashModIssue], jar: &InstalledJar, loader: GameLoader) {
     let fill = |row: &mut CrashMod| {
         if !is_unmatched(row) || !jar.is(row) {
             return None;
@@ -468,7 +505,7 @@ pub(crate) fn attach_jar(issues: &mut [CrashModIssue], jar: &InstalledJar, mc_ve
     };
 
     for issue in issues {
-        let enabled = if enabling_is_no_fix(&issue.target, jar, mc_version) {
+        let enabled = if enabling_is_no_fix(&issue.target, jar, loader) {
             issue.target.note = "Disabled, wrong version".to_string();
             None
         } else {
@@ -497,7 +534,7 @@ pub(crate) fn attach_bundled(
     issues: &mut [CrashModIssue],
     container: &InstalledJar,
     bundled: &InstalledJar,
-    mc_version: &str,
+    loader: GameLoader,
 ) {
     let container_name = container
         .name
@@ -519,7 +556,7 @@ pub(crate) fn attach_bundled(
     };
 
     for issue in issues {
-        if !enabling_is_no_fix(&issue.target, bundled, mc_version)
+        if !enabling_is_no_fix(&issue.target, bundled, loader)
             && fill(&mut issue.target)
             && issue.kind == CrashModIssueKind::Missing
         {
@@ -537,13 +574,6 @@ pub(crate) fn attach_bundled(
         for source in &mut issue.sources {
             fill(source);
         }
-    }
-}
-
-#[cfg(test)]
-pub(crate) fn attach_installed(issues: &mut [CrashModIssue], installed: &[InstalledJar]) {
-    for jar in installed {
-        attach_jar(issues, jar, "26.3");
     }
 }
 
@@ -600,11 +630,17 @@ pub(crate) fn without_rejected_builds(mut problems: Vec<ModProblem>) -> Vec<ModP
 }
 
 #[must_use]
-pub fn wanted_range(wanted: &str) -> Option<VersionRange> {
+pub fn wanted_ranges(wanted: &str) -> Option<Vec<VersionRange>> {
+    wanted
+        .replace(" or version ", ", version ")
+        .replace(" or any ", ", any ")
+        .split(", ")
+        .map(|part| wanted_range(&fabric_version(part)))
+        .collect()
+}
+
+fn wanted_range(wanted: &str) -> Option<VersionRange> {
     let wanted = wanted.trim();
-    if wanted.contains(" or version ") || wanted.contains(" or any ") {
-        return None;
-    }
 
     let open_ended = |min: Option<&str>, min_inclusive, max: Option<&str>, max_inclusive| {
         Some(VersionRange {
@@ -692,7 +728,9 @@ fn fold_fabric_api(mut problem: ModProblem) -> ModProblem {
         problem.dependency.name = FABRIC_API_NAME.to_string();
     } else if is_fabric_api_part(&key) {
         problem.dependency = ModRef::with_id(FABRIC_API_NAME, FABRIC_API_ID);
-        problem.wanted = None;
+        if key != FABRIC_API_LEGACY_ID {
+            problem.wanted = None;
+        }
     }
 
     problem
@@ -925,8 +963,19 @@ fn top_level_entries(list: &str) -> Vec<&str> {
 
 fn maven_range(range: &str) -> Option<String> {
     let range = range.trim();
-    if range.is_empty() || range == "*" {
+    if !range.starts_with(['[', '(']) {
         return None;
+    }
+
+    if let Some((first, rest)) = range
+        .find([']', ')'])
+        .and_then(|end| Some((&range[..=end], range[end + 1..].trim().strip_prefix(',')?)))
+    {
+        return Some(format!(
+            "{} or version {}",
+            maven_range(first)?,
+            maven_range(rest)?
+        ));
     }
 
     let inclusive_low = range.starts_with('[');
@@ -948,6 +997,14 @@ fn maven_range(range: &str) -> Option<String> {
         (false, true) => format!("newer than {low}"),
         (true, false) if inclusive_high => format!("{high} or earlier"),
         (true, false) => format!("older than {high}"),
+        (false, false) if !inclusive_low => {
+            let kind = if inclusive_high {
+                "inclusive"
+            } else {
+                "exclusive"
+            };
+            format!("between {low} (exclusive) and {high} ({kind})")
+        }
         (false, false) if inclusive_high => format!("{low} to {high}"),
         (false, false) => format!("{low} to below {high}"),
     })
@@ -956,6 +1013,18 @@ fn maven_range(range: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn attach_installed(issues: &mut [CrashModIssue], installed: &[InstalledJar]) {
+        for jar in installed {
+            attach_jar(issues, jar, GameLoader::Fabric);
+        }
+    }
+
+    fn issues_with(problems: &[ModProblem], installed: &[InstalledJar]) -> Vec<CrashModIssue> {
+        let mut issues = problem_issues(problems);
+        attach_installed(&mut issues, installed);
+        issues
+    }
 
     type Brief = (
         ModProblemKind,
@@ -1139,7 +1208,13 @@ mod tests {
 
         assert_eq!(
             brief(&problems_in(line)),
-            vec![expect(Missing, "Fabric API", Some("modmenu"), None, None)]
+            vec![expect(
+                Missing,
+                "Fabric API",
+                Some("modmenu"),
+                Some(">=0.29.0"),
+                None
+            )]
         );
     }
 
@@ -1411,6 +1486,7 @@ mod tests {
             name: Some(name.to_string()),
             id: Some(id.to_string()),
             version: Some(version.to_string()),
+            manifest_version: Version::parse(version),
         }
     }
 
@@ -1528,7 +1604,7 @@ mod tests {
             issues[0].target.action,
             Some(CrashModAction::Install {
                 mod_id: "sodium".to_string(),
-                range: None,
+                wanted: Vec::new(),
             })
         );
         assert_eq!(issues[0].sources[0].action, None);
@@ -1554,10 +1630,13 @@ mod tests {
     const TEKST_NEEDS_POLYDIUM: &str = " - Mod 'Tekst' (tekst) 2.4.0+1.21.11 requires version 1.4.29 or \
          later of polydium, which is missing!";
 
-    fn install(mod_id: &str, range: VersionRange) -> Option<CrashModAction> {
+    fn install(mod_id: &str, wanted: &[&str]) -> Option<CrashModAction> {
         Some(CrashModAction::Install {
             mod_id: mod_id.to_string(),
-            range: Some(range),
+            wanted: wanted
+                .iter()
+                .map(|wanted| wanted_ranges(wanted).unwrap())
+                .collect(),
         })
     }
 
@@ -1569,17 +1648,31 @@ mod tests {
 
     #[test]
     fn a_disabled_dependency_that_is_too_old_offers_an_install() {
-        let mut issues = problem_issues(&problems_in(TEKST_NEEDS_POLYDIUM));
-        attach_installed(
-            &mut issues,
+        let issues = issues_with(
+            &problems_in(TEKST_NEEDS_POLYDIUM),
             &[jar("old-hash", false, "Polydium", "polydium", "1.4.23")],
         );
 
         assert_eq!(
             issues[0].target.action,
-            install("polydium", VersionRange::at_least("1.4.29"))
+            install("polydium", &["1.4.29 or later"])
         );
         assert_eq!(issues[0].target.note, "Disabled, wrong version");
+    }
+
+    #[test]
+    fn a_disabled_fabric_api_has_to_fit_its_old_id_too() {
+        let line =
+            " - Mod 'Foo' (foo) 1.0 requires version 0.92.0 or later of fabric, which is missing!";
+
+        for (version, expected) in [
+            ("0.90.0+1.20.1", install("fabric-api", &["0.92.0 or later"])),
+            ("0.92.2+1.20.1", enable("api-hash")),
+        ] {
+            let installed = jar("api-hash", false, "Fabric API", "fabric-api", version);
+            let issues = issues_with(&problems_in(line), &[installed]);
+            assert_eq!(issues[0].target.action, expected, "{version}");
+        }
     }
 
     #[test]
@@ -1588,8 +1681,7 @@ mod tests {
         let new = jar("new-hash", false, "Polydium", "polydium", "1.5.3");
 
         for installed in [[old.clone(), new.clone()], [new, old]] {
-            let mut issues = problem_issues(&problems_in(TEKST_NEEDS_POLYDIUM));
-            attach_installed(&mut issues, &installed);
+            let issues = issues_with(&problems_in(TEKST_NEEDS_POLYDIUM), &installed);
 
             assert_eq!(issues[0].target.action, enable("new-hash"));
             assert_eq!(issues[0].target.version.as_deref(), Some("1.5.3"));
@@ -1598,34 +1690,117 @@ mod tests {
     }
 
     #[test]
-    fn a_disabled_dependency_with_an_unreadable_version_still_offers_an_enable() {
-        let mut issues = problem_issues(&problems_in(TEKST_NEEDS_POLYDIUM));
-        attach_installed(
-            &mut issues,
-            &[jar("dev-hash", false, "Polydium", "polydium", "dev")],
-        );
-
-        assert_eq!(issues[0].target.action, enable("dev-hash"));
-    }
-
-    #[test]
     fn a_disabled_dependency_has_to_fit_every_mod_that_needs_it() {
         let wants =
             |by: &str, wanted: Option<&str>| problem(Missing, "polydium", Some(by), wanted, None);
-        let mut issues = problem_issues(&[
+        let problems = [
             wants("Foo", None),
             wants("Bar", Some("1.4.20 or later")),
             wants("Tekst", Some("1.4.29 or later")),
-        ]);
-        attach_installed(
-            &mut issues,
+        ];
+        let issues = issues_with(
+            &problems,
             &[jar("old-hash", false, "Polydium", "polydium", "1.4.23")],
         );
 
         assert_eq!(
             issues[0].target.action,
-            install("polydium", VersionRange::at_least("1.4.29"))
+            install("polydium", &["1.4.20 or later", "1.4.29 or later"])
         );
+    }
+
+    #[test]
+    fn a_disabled_dependency_fits_any_of_the_wanted_ranges() {
+        let either = "any 1.4.x version or any 1.5.x version";
+        let line = format!(
+            " - Mod 'Tekst' (tekst) 2.4.0 requires {either} of polydium, which is missing!"
+        );
+        let problems = problems_in(&line);
+
+        for (version, fits) in [("1.3.0", false), ("1.4.9", true), ("1.5.3", true)] {
+            let installed = jar("hash", false, "Polydium", "polydium", version);
+            let issues = issues_with(&problems, &[installed]);
+            let expected = if fits {
+                enable("hash")
+            } else {
+                install("polydium", &[either])
+            };
+            assert_eq!(issues[0].target.action, expected, "{version}");
+        }
+    }
+
+    #[test]
+    fn a_disabled_dependency_is_judged_as_its_loader_does() {
+        use GameLoader::{Fabric, NeoForge, Quilt};
+
+        for (loader, wanted, version, outside) in [
+            (Fabric, "1.4.29 or later", "1.4.23+1.21.11", true),
+            (Fabric, "1.4.29 or later", "1.4.29+1.21.11", false),
+            (Fabric, "1.4.29 or later", "1.21.11-1.4.23", false),
+            (Fabric, "1.4.29 or later", "1.4.29-1.21.11", true),
+            (Quilt, "1.4.29 or later", "1.4.29-fabric", true),
+            (NeoForge, "1.4.29 or later", "1.4.23+1.21.11", true),
+            (NeoForge, "1.4.29 or later", "1.21.11-1.4.23", false),
+            (NeoForge, "1.4.29 or later", "1.4.29-1.21.11", false),
+            (Fabric, "1.4.29 or later", "v1.5.3", true),
+            (NeoForge, "1.4.29 or later", "dev", false),
+            (NeoForge, "1.21.1-0.6.0 or later", "1.21.1-0.5.5", true),
+            (NeoForge, "1.21.1-0.6.0 or later", "1.21.1-0.6.1", false),
+        ] {
+            let range = wanted_range(wanted).unwrap();
+            let read = match loader {
+                NeoForge => Version::parse(&maven_version(version)),
+                _ => Version::parse(version),
+            };
+            assert_eq!(
+                super::outside(&range, &read, loader),
+                outside,
+                "{version} for {wanted} on {loader:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn maven_ranges_become_readable_versions() {
+        for (range, expected) in [
+            ("[1.0,)", Some("1.0 or later")),
+            ("[1.0, 2.0)", Some("1.0 to below 2.0")),
+            (
+                "(1.0,2.0)",
+                Some("between 1.0 (exclusive) and 2.0 (exclusive)"),
+            ),
+            ("[1.0]", Some("1.0")),
+            ("1.0", None),
+            ("*", None),
+            (
+                "[1.0,1.2),[1.5,)",
+                Some("1.0 to below 1.2 or version 1.5 or later"),
+            ),
+        ] {
+            assert_eq!(maven_range(range).as_deref(), expected, "{range}");
+        }
+
+        let exclusive = wanted_range(&maven_range("(1.0,2.0)").unwrap()).unwrap();
+        for (version, is_outside) in [("1.0", true), ("1.1", false), ("2.0", true)] {
+            assert_eq!(
+                outside(&exclusive, &Version::parse(version), GameLoader::Forge),
+                is_outside,
+                "{version}"
+            );
+        }
+
+        let ranges = wanted_ranges("1.0 to below 1.2 or version 1.5 or later").unwrap();
+        for (version, fits) in [("1.1", true), ("1.3", false), ("1.6", true)] {
+            assert_eq!(
+                !ranges.iter().all(|range| outside(
+                    range,
+                    &Version::parse(version),
+                    GameLoader::Fabric
+                )),
+                fits,
+                "{version}"
+            );
+        }
     }
 
     #[test]
@@ -1633,10 +1808,7 @@ mod tests {
         let container = jar("pack-hash", false, "Pack", "pack", "9.0");
 
         for (version, expected) in [
-            (
-                "1.4.23",
-                install("polydium", VersionRange::at_least("1.4.29")),
-            ),
+            ("1.4.23", install("polydium", &["1.4.29 or later"])),
             ("1.5.3", enable("pack-hash")),
         ] {
             let mut issues = problem_issues(&problems_in(TEKST_NEEDS_POLYDIUM));
@@ -1647,7 +1819,7 @@ mod tests {
                     name: None,
                     ..jar("pack-hash", false, "", "polydium", version)
                 },
-                "1.21.11",
+                GameLoader::Fabric,
             );
 
             assert_eq!(issues[0].target.action, expected, "{version}");
@@ -1782,11 +1954,18 @@ mod tests {
                 "any 1.x version",
                 Some(range(Some("1-"), true, Some("2-"), false)),
             ),
-            ("any 1.2.x version or any 1.4.x version", None),
-            ("older than 1.2 or version 1.4 or later", None),
         ] {
             assert_eq!(wanted_range(wanted), expected, "{wanted}");
         }
+
+        assert_eq!(
+            wanted_ranges("older than 1.2, any 1.4.x version or version 1.6 or later"),
+            Some(vec![
+                range(None, false, Some("1.2"), false),
+                range(Some("1.4-"), true, Some("1.5-"), false),
+                VersionRange::at_least("1.6"),
+            ])
+        );
     }
 
     #[test]
@@ -1799,7 +1978,7 @@ mod tests {
             issues[0].target.action,
             Some(CrashModAction::Install {
                 mod_id: "terrablender".to_string(),
-                range: Some(VersionRange::at_least("26.3.0.0.6")),
+                wanted: vec![vec![VersionRange::at_least("26.3.0.0.6")]],
             })
         );
     }
@@ -1863,8 +2042,9 @@ mod tests {
                 name: None,
                 id: Some("cloth-config".to_string()),
                 version: Some("14.0.0".to_string()),
+                manifest_version: Version::parse("14.0.0"),
             },
-            "26.3",
+            GameLoader::Fabric,
         );
 
         assert_eq!(
@@ -1896,8 +2076,9 @@ mod tests {
                 name: None,
                 id: Some("cloth-config".to_string()),
                 version: Some("15.0.0".to_string()),
+                manifest_version: Version::parse("15.0.0"),
             },
-            "26.3",
+            GameLoader::Fabric,
         );
 
         assert_eq!(
@@ -1934,12 +2115,12 @@ mod tests {
         attach_jar(
             &mut issues,
             &jar("iris-hash", true, "Iris", "iris", "1.8.0"),
-            "26.3",
+            GameLoader::Fabric,
         );
         attach_jar(
             &mut issues,
             &jar("sodium-hash", false, "Sodium", "sodium", "0.6.13"),
-            "26.3",
+            GameLoader::Fabric,
         );
 
         assert!(!has_unmatched(&issues));

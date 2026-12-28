@@ -516,7 +516,7 @@ fn prompt_body(
         let (datapacks, packages): (Vec<_>, Vec<_>) = rest
             .into_iter()
             .partition(|(_, ct)| *ct == ContentType::DataPack);
-        dispatch.import_local_files(cluster_id, packages);
+        dispatch.import_local_files(cluster_id, packages, true);
         if !world_zips.is_empty() {
             let zips: Vec<PathBuf> = world_zips.into_iter().map(|(path, _)| path).collect();
             spawn_world_imports(dispatch.clone(), cluster_id, zips);

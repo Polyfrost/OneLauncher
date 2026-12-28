@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::time::Instant;
 
 use chrono::DateTime;
@@ -23,8 +24,8 @@ use crate::error::ContentResult;
 use crate::packages::dependencies::artifact_path;
 use crate::packages::read_jar_dependencies;
 use crate::packages::store::{
-    CachedCopy, DownloadMeta, LiveSync, OldVersions, PackageStore, cached_copy, drop_unmanaged_mod,
-    evict_if_unused, sharing_with, try_unlink_materialized,
+    CachedCopy, DownloadMeta, LiveSync, LocalImportReport, OldVersions, PackageStore, cached_copy,
+    drop_unmanaged_mod, evict_if_unused, sharing_with, try_unlink_materialized,
 };
 use crate::packages::types::{ExternalFile, LinkedArtifactInfo, VersionDetail};
 use oneclient_common::domain::{ContentType, GameLoader, ProviderId};
@@ -1901,6 +1902,47 @@ pub async fn set_artifact_enabled_to(
     }
 
     Ok(live)
+}
+
+/// `switch_on` is for files the user named. A scan of a whole folder leaves it
+/// off, so what the user turned off stays off
+#[tracing::instrument(level = "debug", skip(files, ctx), fields(files = files.len()))]
+pub async fn import_local_files_live(
+    files: &[(PathBuf, ContentType)],
+    cluster_id: i64,
+    switch_on: bool,
+    ctx: &ContentCtx,
+) -> ContentResult<(LocalImportReport, bool)> {
+    let report = PackageStore::import_local_files(files, cluster_id, ctx).await?;
+
+    let mut deferred = false;
+    for row in &report.imported {
+        let live = if switch_on && off_in_any_sharing(cluster_id, &row.hash, ctx).await? {
+            set_artifact_enabled_to(cluster_id, &row.hash, true, ctx).await
+        } else {
+            PackageStore::sync_live_content(cluster_id, row, ctx).await
+        };
+        match live {
+            Ok(live) => deferred |= live == LiveSync::Deferred,
+            Err(err) => {
+                tracing::warn!(hash = %row.hash, error = %format!("{err:#}"), "could not apply the imported file");
+            }
+        }
+    }
+
+    Ok((report, deferred))
+}
+
+async fn off_in_any_sharing(cluster_id: i64, hash: &str, ctx: &ContentCtx) -> ContentResult<bool> {
+    for id in override_scope(cluster_id, hash, ctx).await? {
+        if artifact_dao::get_cluster_artifact(&ctx.db, id, hash)
+            .await?
+            .is_some_and(|link| link.enabled == 0)
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 // which clusters have to record what the user just did

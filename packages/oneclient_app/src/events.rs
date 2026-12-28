@@ -375,6 +375,7 @@ impl EventPump {
                     *prompt = Some(pending);
                 }
             }
+            guard.hush_silenced();
         }
 
         if folded.clusters {

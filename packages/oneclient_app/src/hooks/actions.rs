@@ -122,6 +122,7 @@ impl Actions {
                 .clone()
                 .write_channel(AppChannel::Notifications);
             mutate(&mut guard);
+            guard.hush_silenced();
         }
         self.nudge(PumpSignal::Reconcile);
     }
@@ -816,6 +817,20 @@ impl Actions {
                 .notifications
                 .dismiss_toast(&mut state.inbox, entry_id)
         });
+    }
+
+    pub fn silence_notification(&self, title: &str) {
+        let id = crate::notifications::silence_id(title);
+        self.edit_settings(|settings| {
+            if !settings.silenced_notifications.contains(&id) {
+                settings.silenced_notifications.push(id);
+            }
+        });
+        self.with_engine(|_| {});
+    }
+
+    pub fn restore_notification(&self, id: &str) {
+        self.edit_settings(|settings| settings.silenced_notifications.retain(|kept| kept != id));
     }
 
     pub fn mark_notification_read(&self, entry_id: u64) {

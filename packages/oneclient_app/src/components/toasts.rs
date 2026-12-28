@@ -335,19 +335,40 @@ fn ttl_bar(entry: &InboxEntry, pct: f32) -> impl IntoElement {
 }
 
 fn close_button(dispatch: crate::Actions, id: u64) -> impl IntoElement {
+    corner_button(8., IconType::XClose, t("oneclient.common.dismiss"), move || {
+        dispatch.dismiss_toast(id)
+    })
+}
+
+fn silence_button(entry: &InboxEntry, dispatch: crate::Actions, top: f32) -> impl IntoElement {
+    let title = entry.title.clone();
+    corner_button(
+        top,
+        IconType::VolumeX,
+        t("oneclient.components.toasts.silence"),
+        move || dispatch.silence_notification(&title),
+    )
+}
+
+fn corner_button(
+    top: f32,
+    icon: IconType,
+    tooltip: &'static str,
+    on_press: impl Fn() + 'static,
+) -> impl IntoElement {
     rect()
-        .position(Position::new_absolute().top(8.).right(8.))
+        .position(Position::new_absolute().top(top).right(8.))
         .child(
             Button::new()
                 .ghost()
                 .size(ButtonSize::Icon)
                 .width(Size::px(28.))
                 .height(Size::px(28.))
-                .tooltip(t("oneclient.common.dismiss"))
+                .tooltip(tooltip)
                 .tooltip_placement(TooltipPlacement::Left)
-                .on_press(move |_| dispatch.dismiss_toast(id))
+                .on_press(move |_| on_press())
                 .child(
-                    Icon::new(IconType::XClose)
+                    Icon::new(icon)
                         .size(16.)
                         .color(colors::fg_secondary()),
                 ),
@@ -367,7 +388,10 @@ fn message_card(entry: &InboxEntry, dispatch: crate::Actions, id: u64, ttl_pct: 
                 .child(icon_badge(entry))
                 .child(header(entry)),
         )
-        .child(close_button(dispatch, id))
+        .child(close_button(dispatch.clone(), id))
+        .maybe(entry.silenceable(), |el| {
+            el.child(silence_button(entry, dispatch, 36.))
+        })
         .child(ttl_bar(entry, ttl_pct))
 }
 
@@ -394,12 +418,18 @@ fn action_card(
                         .content(Content::Flex)
                         .spacing(16.)
                         .cross_align(Alignment::Center)
+                        .maybe(entry.silenceable(), |el| {
+                            el.padding(Gaps::new(0., 25., 0., 0.))
+                        })
                         .child(icon_badge(entry))
                         .child(header(entry)),
                 )
                 .child(divider())
-                .child(action_row(action, dispatch, confirm_link, id)),
+                .child(action_row(action, dispatch.clone(), confirm_link, id)),
         )
+        .maybe(entry.silenceable(), |el| {
+            el.child(silence_button(entry, dispatch, 8.))
+        })
         .child(ttl_bar(entry, ttl_pct))
 }
 

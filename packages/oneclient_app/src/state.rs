@@ -98,6 +98,15 @@ pub struct AppState {
     pub shares: HashMap<i64, ShareProgress>,
 }
 
+impl AppState {
+    pub fn hush_silenced(&mut self) {
+        self.notifications.hush(
+            &mut self.inbox,
+            &self.settings.settings.silenced_notifications,
+        );
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum ShareProgress {
     Working,

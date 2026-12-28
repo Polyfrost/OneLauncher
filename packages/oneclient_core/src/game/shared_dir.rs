@@ -265,7 +265,7 @@ pub async fn materialize_content(
 
     if !damaged.is_empty() {
         let (title, body) = damaged_notice(&damaged);
-        services.events.notify(title).body(body).send();
+        services.events.notify(title).body(body).error().send();
     }
 
     let shared_packs = if isolated {

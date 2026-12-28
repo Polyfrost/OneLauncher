@@ -15,10 +15,57 @@ use tokio::sync::oneshot;
 use uuid::Uuid;
 
 use crate::components::IconType;
-use crate::i18n::{t, tf};
+use crate::i18n::{self, t, tf};
 use crate::transfer::{TransferMeter, TransferStats};
 
 pub const MESSAGE_TOAST_TTL: Duration = Duration::from_secs(5);
+
+const NAMED_TITLES: [&str; 11] = [
+    "oneclient.actions.external_import.summary.title.other",
+    "oneclient.actions.release_migration.builds_added.title",
+    "oneclient.actions.release_migration.migrated.title",
+    "oneclient.actions.share.ended.title",
+    "oneclient.actions.share.moved.title",
+    "oneclient.components.lobby.toast.invite_cancelled",
+    "oneclient.components.lobby.toast.invite_received",
+    "oneclient.components.lobby.toast.invited",
+    "oneclient.components.lobby.toast.joined",
+    "oneclient.components.lobby.toast.kicked",
+    "oneclient.components.lobby.toast.promoted",
+];
+
+pub fn silence_id(title: &str) -> String {
+    i18n::key_of(title)
+        .or_else(|| {
+            NAMED_TITLES
+                .into_iter()
+                .find(|key| i18n::fits(t(key), title))
+        })
+        .unwrap_or(title)
+        .to_string()
+}
+
+pub fn silenced_label(id: &str) -> String {
+    match i18n::source().get_key_value(id) {
+        Some((key, _)) => tf(key, &[&"…"]),
+        None => id.to_string(),
+    }
+}
+
+fn is_silenced(title: &str, silenced: &[String]) -> bool {
+    silenced
+        .iter()
+        .any(|id| match i18n::source().get_key_value(id) {
+            Some((key, source)) => {
+                i18n::fits(t(key), title)
+                    || i18n::fits(source, title)
+                    || i18n::source()
+                        .iter()
+                        .any(|(twin, text)| text == source && t(twin) == title)
+            }
+            None => id == title,
+        })
+}
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct NotificationAction {
@@ -287,6 +334,16 @@ impl InboxEntry {
 
     pub fn click_dismissable(&self) -> bool {
         self.dismissable() && self.actions.is_empty()
+    }
+
+    pub fn silenceable(&self) -> bool {
+        self.dismissable()
+            && self.progress.is_none()
+            && self.level != Level::Error
+            && !self
+                .actions
+                .iter()
+                .any(|action| matches!(action.kind, NotificationActionKind::OpenChat(_)))
     }
 }
 
@@ -946,6 +1003,21 @@ impl NotificationState {
         {
             self.forget_entry(inbox, entry_id);
         }
+    }
+
+    pub fn hush(&mut self, inbox: &mut [InboxEntry], silenced: &[String]) {
+        self.active_toasts.retain(|toast| {
+            let Some(entry) = inbox.iter_mut().find(|entry| {
+                entry.id == toast.entry_id
+                    && entry.silenceable()
+                    && is_silenced(&entry.title, silenced)
+            }) else {
+                return true;
+            };
+            entry.read = true;
+            entry.toast_only = false;
+            false
+        });
     }
 
     pub fn mark_read(&mut self, inbox: &mut [InboxEntry], entry_id: u64) {
@@ -1755,6 +1827,88 @@ mod package_update_tests {
             inbox.iter().any(|e| e.id == id),
             "the inbox entry must stay"
         );
+    }
+
+    #[test]
+    fn a_silenced_notice_skips_the_toast_but_stays_in_the_inbox() {
+        let mut state = NotificationState::default();
+        let mut inbox = Vec::new();
+
+        let quiet = state.push_custom(&mut inbox, spec("quiet"));
+        let loud = state.push_custom(&mut inbox, spec("loud"));
+        let mut failed = spec("quiet");
+        failed.level = Level::Error;
+        let failed = state.push_custom(&mut inbox, failed);
+        let mut chat = spec("quiet");
+        chat.actions.push(NotificationAction {
+            label: String::new(),
+            kind: NotificationActionKind::OpenChat(None),
+        });
+        let chat = state.push_custom(&mut inbox, chat);
+        let brief = state.push_custom(&mut inbox, toast_only("quiet"));
+
+        state.hush(&mut inbox, &["quiet".into()]);
+
+        assert_eq!(state.active_toast_entry_ids(), vec![loud, failed, chat]);
+        assert_eq!(inbox.len(), 5);
+        assert!(inbox.iter().all(|e| !e.toast_only));
+        assert!(
+            inbox
+                .iter()
+                .all(|e| e.read == [quiet, brief].contains(&e.id))
+        );
+    }
+
+    #[test]
+    fn a_finished_progress_card_cannot_be_silenced() {
+        let mut state = NotificationState::default();
+        let mut inbox = Vec::new();
+        let mut done = spec("quiet");
+        done.progress = Some((1, 1));
+        state.push_custom(&mut inbox, done);
+
+        assert!(!inbox[0].is_loading);
+        assert!(!inbox[0].silenceable());
+    }
+
+    #[test]
+    fn a_silenced_title_is_kept_by_key_and_covers_every_name() {
+        for key in NAMED_TITLES {
+            assert_eq!(i18n::arity(&i18n::EN_US[key]), 1, "{key}");
+            let id = silence_id(&tf(key, &[&"Alex"]));
+            assert_eq!(id, key);
+            assert!(is_silenced(&tf(key, &[&"Sam"]), &[id]));
+        }
+
+        let sent = "oneclient.components.lobby.toast.invited";
+        assert_eq!(silenced_label(sent), "Invite sent to …");
+        assert!(!is_silenced("Joined Alex's party", &[sent.into()]));
+
+        let copied = silence_id(t("oneclient.components.button.copied"));
+        assert!(i18n::EN_US.contains_key(&copied));
+        assert!(is_silenced(
+            t("oneclient.components.button.copied"),
+            &[copied]
+        ));
+
+        assert_eq!(silence_id("Content disabled"), "Content disabled");
+        assert!(is_silenced(
+            "Content disabled",
+            &["Content disabled".into()]
+        ));
+    }
+
+    #[test]
+    fn a_silenced_title_survives_a_language_change() {
+        let shown = "oneclient.updater.available.title";
+        let id = silence_id(&i18n::EN_US[shown]);
+        assert_ne!(id, shown, "the title must share its English text");
+
+        i18n::install(Some(HashMap::from([(shown.into(), "Neue Version".into())])));
+        let silenced = is_silenced("Neue Version", &[id]);
+        i18n::install(None);
+
+        assert!(silenced);
     }
 
     #[test]

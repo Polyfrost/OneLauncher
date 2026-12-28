@@ -187,6 +187,16 @@ const CORRUPT_ARCHIVE_MARKERS: [&str; 7] = [
     "Incompatible magic value",
 ];
 
+const KOTLIN_STDLIB_LISTED: &str = "org_jetbrains_kotlin_kotlin-stdlib ";
+
+const KOTLIN_CORE_CLASSES: [&str; 5] = [
+    "kotlin/Lazy",
+    "kotlin/Metadata",
+    "kotlin/Result",
+    "kotlin/Unit",
+    "kotlin/jvm/internal/Intrinsics",
+];
+
 const OUT_OF_MEMORY_MARKERS: [&str; 1] = ["java.lang.OutOfMemoryError"];
 
 const NATIVE_OUT_OF_MEMORY_MARKERS: [&str; 3] = [
@@ -802,6 +812,7 @@ struct Watched {
     problems: Vec<ModProblem>,
     diagnosis: Option<CrashDiagnosis>,
     load_failed: bool,
+    kotlin_listed: bool,
     excerpt: Option<Vec<String>>,
     pending_after: usize,
     lines: VecDeque<String>,
@@ -1000,7 +1011,10 @@ impl Watched {
                 experimental,
             })
             .or_else(|| diagnose(line))
-            .or_else(|| broken_class.then_some(CrashDiagnosis::CorruptArchive { file: None }))
+            .or_else(|| {
+                (broken_class || self.listed_kotlin_missing(line))
+                    .then_some(CrashDiagnosis::CorruptArchive { file: None })
+            })
         else {
             return;
         };
@@ -1038,6 +1052,16 @@ impl Watched {
         tracing::warn!(?diagnosis, "recognised a crash cause in the game log");
 
         self.anchor(diagnosis, line);
+    }
+
+    fn listed_kotlin_missing(&mut self, line: &str) -> bool {
+        self.kotlin_listed |= line.contains(KOTLIN_STDLIB_LISTED);
+
+        self.kotlin_listed
+            && missing_class(line).is_some_and(|found| {
+                matches!(found.missing, MissingTarget::Class(class)
+                    if KOTLIN_CORE_CLASSES.contains(&class.as_str()))
+            })
     }
 
     fn after_skipped_pack(&self) -> bool {
@@ -1351,6 +1375,43 @@ mod tests {
             diagnosis.and_then(|diagnosis| diagnosis.remedy()),
             Some(CrashRemedy::VerifyFiles)
         );
+    }
+
+    #[test]
+    fn a_listed_kotlin_without_its_core_classes_is_a_damaged_file() {
+        let watch = CrashWatch::new();
+
+        for line in [
+            "\t- fabric-language-kotlin 1.14.4+kotlin.2.5.0",
+            "\t   |-- org_jetbrains_kotlin_kotlin-stdlib 2.5.0",
+            "java.lang.RuntimeException: Failed to instantiate language adapter: polyplus-early",
+            "Caused by: java.lang.reflect.InvocationTargetException",
+            "Caused by: java.lang.NoClassDefFoundError: kotlin/Result",
+        ] {
+            watch.observe(line);
+        }
+
+        let diagnosis = watch.take();
+        assert_eq!(
+            diagnosis,
+            Some(CrashDiagnosis::CorruptArchive { file: None })
+        );
+        assert_eq!(
+            diagnosis.and_then(|diagnosis| diagnosis.remedy()),
+            Some(CrashRemedy::VerifyFiles)
+        );
+    }
+
+    #[test]
+    fn a_kotlin_class_missing_without_damage_is_not_a_damaged_file() {
+        let absent = CrashWatch::new();
+        absent.observe("java.lang.NoClassDefFoundError: kotlin/Result");
+        assert_eq!(absent.take(), None);
+
+        let outdated = CrashWatch::new();
+        outdated.observe("\t   |-- org_jetbrains_kotlin_kotlin-stdlib 1.9.0");
+        outdated.observe("java.lang.NoClassDefFoundError: kotlin/time/Clock");
+        assert_eq!(outdated.take(), None);
     }
 
     #[test]

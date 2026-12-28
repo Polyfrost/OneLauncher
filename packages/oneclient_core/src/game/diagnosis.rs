@@ -1012,7 +1012,7 @@ impl Watched {
             })
             .or_else(|| diagnose(line))
             .or_else(|| {
-                (broken_class || self.listed_kotlin_missing(line))
+                (broken_class || self.listed_kotlin_missing(raw))
                     .then_some(CrashDiagnosis::CorruptArchive { file: None })
             })
         else {
@@ -1399,6 +1399,23 @@ mod tests {
         assert_eq!(
             diagnosis.and_then(|diagnosis| diagnosis.remedy()),
             Some(CrashRemedy::VerifyFiles)
+        );
+    }
+
+    #[test]
+    fn a_censored_name_inside_kotlin_does_not_hide_the_damage() {
+        let watch = CrashWatch::new();
+
+        for line in [
+            "\t   |-- org_jetbrains_kotlin_kotlin-stdlib 2.5.0",
+            "Caused by: java.lang.NoClassDefFoundError: kotlin/Result",
+        ] {
+            watch.observe_censored(line, &line.replace("lin", "[censored]"));
+        }
+
+        assert_eq!(
+            watch.take(),
+            Some(CrashDiagnosis::CorruptArchive { file: None })
         );
     }
 

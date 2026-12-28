@@ -241,7 +241,8 @@ async fn install_files(
                     raw.size,
                     None,
                 )
-                .await?;
+                .await
+                .map_err(JavaError::downloading_to(&dest))?;
 
                 #[cfg(unix)]
                 if executable {

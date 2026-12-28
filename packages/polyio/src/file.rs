@@ -214,16 +214,14 @@ where
     Fut: std::future::Future<Output = Result<(), E>>,
 {
     let path = path.as_ref();
-    let file = tokio::fs::File::create(path)
-        .await
-        .map_err(IOError::at_path(path))?;
+    let file = tokio::fs::File::create(path).await.map_err(IOError::from)?;
     let mut writer = tokio::io::BufWriter::new(file);
 
     let write_result = f(&mut writer).await;
 
     let flush_result = tokio::io::AsyncWriteExt::flush(&mut writer)
         .await
-        .map_err(IOError::at_path(path));
+        .map_err(IOError::from);
 
     write_result?;
     flush_result?;
@@ -254,21 +252,19 @@ where
     let tmp = temp_sibling(path);
 
     let write = async {
-        let file = tokio::fs::File::create(&tmp)
-            .await
-            .map_err(IOError::at_path(&tmp))?;
+        let file = tokio::fs::File::create(&tmp).await.map_err(IOError::from)?;
         let mut writer = tokio::io::BufWriter::with_capacity(write_buffer_size(size_hint), file);
 
         while let Some(chunk_result) = futures_lite::StreamExt::next(&mut stream).await {
             let chunk = chunk_result?;
             tokio::io::AsyncWriteExt::write_all(&mut writer, &chunk)
                 .await
-                .map_err(IOError::at_path(&tmp))?;
+                .map_err(IOError::from)?;
         }
 
         tokio::io::AsyncWriteExt::flush(&mut writer)
             .await
-            .map_err(IOError::at_path(&tmp))?;
+            .map_err(IOError::from)?;
 
         Ok::<_, E>(())
     }
@@ -1203,26 +1199,6 @@ mod tests {
         );
 
         std::fs::remove_dir_all(&dir).unwrap();
-    }
-
-    #[tokio::test]
-    async fn write_stream_names_the_file_it_could_not_create() {
-        let dir = scratch("stream-blocked");
-        let parent = dir.join("missing");
-
-        let err = write_stream::<_, IOError>(
-            parent.join("object.bin"),
-            failing_stream(vec![b"partial"]),
-            Some(64),
-        )
-        .await
-        .unwrap_err();
-        std::fs::remove_dir_all(&dir).unwrap();
-
-        assert!(
-            matches!(&err, IOError::PathIOError { path, .. } if Path::new(path).parent() == Some(&parent)),
-            "{err}"
-        );
     }
 
     #[tokio::test]

@@ -1,3 +1,6 @@
+use std::path::Path;
+
+use oneclient_net::RequestError;
 use thiserror::Error;
 
 pub type JavaResult<T> = Result<T, JavaError>;
@@ -8,7 +11,7 @@ pub enum JavaError {
     Store(#[from] crate::store::StoreError),
 
     #[error(transparent)]
-    Request(#[from] oneclient_net::RequestError),
+    Request(#[from] RequestError),
 
     #[error(transparent)]
     Events(#[from] oneclient_events::EventError),
@@ -28,6 +31,12 @@ pub enum JavaError {
 
     #[error("IO Error: {0}")]
     PolyIOError(#[from] polyio::IOError),
+
+    #[error("Error writing the download to '{path}': {reason}")]
+    DownloadFile {
+        reason: std::io::Error,
+        path: String,
+    },
 
     #[error("no java package found for major version {major}")]
     PackageNotFound { major: u32 },
@@ -63,6 +72,19 @@ pub enum JavaError {
 }
 
 impl JavaError {
+    pub(crate) fn downloading_to(path: &Path) -> impl Fn(RequestError) -> Self + '_ {
+        |err| match err {
+            RequestError::IOError(
+                polyio::IOError::IOError(reason)
+                | polyio::IOError::PathIOError { source: reason, .. },
+            ) => Self::DownloadFile {
+                reason,
+                path: path.to_string_lossy().to_string(),
+            },
+            err => err.into(),
+        }
+    }
+
     #[must_use]
     pub fn is_invalid_installation(&self) -> bool {
         matches!(
@@ -81,7 +103,8 @@ impl JavaError {
         match self {
             JavaError::PackageNotFound { .. } | JavaError::Cancelled => true,
             JavaError::RuntimeCheckError { source, .. }
-            | JavaError::ArchiveExtract { source, .. } => is_transient_io(source),
+            | JavaError::ArchiveExtract { source, .. }
+            | JavaError::DownloadFile { reason: source, .. } => is_transient_io(source),
             JavaError::PolyIOError(polyio::IOError::IOError(source))
             | JavaError::PolyIOError(polyio::IOError::PathIOError { source, .. }) => {
                 is_transient_io(source)

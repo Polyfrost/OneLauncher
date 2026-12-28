@@ -2,4 +2,4 @@
 default: patch
 ---
 
-# The launcher log names the file that was blocked when downloading or unpacking Java fails
+# The "Java setup failed" message now names the file that was blocked

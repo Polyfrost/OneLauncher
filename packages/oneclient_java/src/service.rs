@@ -793,6 +793,10 @@ fn install_failure(major: u32, source: &str, err: &JavaError) -> String {
     let mut cause: &dyn std::error::Error = err;
     while let Some(next) = cause.source() {
         cause = next;
+        // Its own source is only the OS message, without the path
+        if cause.is::<polyio::IOError>() {
+            break;
+        }
     }
     format!("Setting up Java {major} from {source} failed: {cause}")
 }
@@ -1081,6 +1085,23 @@ mod tests {
             install_failure(21, "Adoptium", &err),
             "Setting up Java 21 from Adoptium failed: No space left on device"
         );
+    }
+
+    #[test]
+    fn an_install_failure_names_the_blocked_file() {
+        let blocked = || polyio::IOError::PathIOError {
+            source: std::io::Error::other("Access is denied. (os error 5)"),
+            path: "C:\\java\\bin\\java.dll".to_string(),
+        };
+        let unpacking = JavaError::PolyIOError(blocked());
+        let downloading = JavaError::Request(oneclient_net::RequestError::IOError(blocked()));
+        for err in [unpacking, downloading] {
+            assert_eq!(
+                install_failure(21, "Adoptium", &err),
+                "Setting up Java 21 from Adoptium failed: An error occurred whilst accessing path \
+                 'C:\\java\\bin\\java.dll': Access is denied. (os error 5)"
+            );
+        }
     }
 
     #[test]

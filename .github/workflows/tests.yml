@@ -34,3 +34,7 @@ jobs:
       - name: Discord status tests
         if: ${{ !cancelled() }}
         run: cargo test --locked --no-fail-fast -p oneclient_discord
+
+      - name: Java and file tests
+        if: ${{ !cancelled() }}
+        run: cargo test --locked --no-fail-fast -p oneclient_java -p polyio

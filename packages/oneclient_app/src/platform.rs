@@ -790,10 +790,10 @@ pub mod frame {
         DefWindowProcW, GWL_STYLE, GetClientRect, GetCursorPos, GetWindowLongPtrW, HTBOTTOMRIGHT,
         HTLEFT, HTMAXBUTTON, IsIconic, IsZoomed, MINMAXINFO, STYLESTRUCT, SWP_FRAMECHANGED,
         SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetWindowLongPtrW, SetWindowPos,
-        WINDOWPOS, WM_DPICHANGED, WM_GETMINMAXINFO, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
-        WM_NCCALCSIZE, WM_NCDESTROY, WM_NCHITTEST, WM_NCLBUTTONDBLCLK, WM_NCLBUTTONDOWN,
-        WM_NCLBUTTONUP, WM_NCMOUSELEAVE, WM_NCMOUSEMOVE, WM_SIZE, WM_STYLECHANGING,
-        WM_WINDOWPOSCHANGING, WS_CAPTION, WS_THICKFRAME,
+        WINDOWPOS, WM_DPICHANGED, WM_EXITSIZEMOVE, WM_GETMINMAXINFO, WM_LBUTTONDOWN, WM_LBUTTONUP,
+        WM_MOUSEMOVE, WM_NCCALCSIZE, WM_NCDESTROY, WM_NCHITTEST, WM_NCLBUTTONDBLCLK,
+        WM_NCLBUTTONDOWN, WM_NCLBUTTONUP, WM_NCMOUSELEAVE, WM_NCMOUSEMOVE, WM_SIZE,
+        WM_STYLECHANGING, WM_WINDOWPOSCHANGING, WS_CAPTION, WS_THICKFRAME,
     };
 
     use super::fit::Area as ScreenArea;
@@ -831,7 +831,7 @@ pub mod frame {
             let Some(hwnd) = hwnd(window) else {
                 return;
             };
-            keep_minimized_on_dpi_change(hwnd);
+            install_window_fixes(hwnd);
             if window.is_decorated() {
                 return;
             }
@@ -1065,13 +1065,13 @@ pub mod frame {
         tracing::info!("dropped the window frame styles for {gpu} on OpenGL");
     }
 
-    fn keep_minimized_on_dpi_change(hwnd: HWND) {
-        if !unsafe { SetWindowSubclass(hwnd, Some(minimized_dpi_subclass), 2, 0) }.as_bool() {
-            tracing::warn!("failed to subclass the window to keep it minimized on DPI changes");
+    fn install_window_fixes(hwnd: HWND) {
+        if !unsafe { SetWindowSubclass(hwnd, Some(window_fixes), 2, 0) }.as_bool() {
+            tracing::warn!("failed to subclass the window for the DPI and drag fixes");
         }
     }
 
-    unsafe extern "system" fn minimized_dpi_subclass(
+    unsafe extern "system" fn window_fixes(
         hwnd: HWND,
         msg: u32,
         wparam: WPARAM,
@@ -1094,8 +1094,15 @@ pub mod frame {
                     pos.flags |= SWP_NOMOVE | SWP_NOSIZE;
                     DefSubclassProc(hwnd, msg, wparam, lparam)
                 }
+                WM_NCLBUTTONDOWN => {
+                    let result = DefSubclassProc(hwnd, msg, wparam, lparam);
+                    // The drag is over by now. If the button was let go before Windows could start
+                    // it, winit never hears that and ignores every later drag
+                    DefSubclassProc(hwnd, WM_EXITSIZEMOVE, WPARAM(0), LPARAM(0));
+                    result
+                }
                 WM_NCDESTROY => {
-                    let _ = RemoveWindowSubclass(hwnd, Some(minimized_dpi_subclass), 2);
+                    let _ = RemoveWindowSubclass(hwnd, Some(window_fixes), 2);
                     DefSubclassProc(hwnd, msg, wparam, lparam)
                 }
                 _ => DefSubclassProc(hwnd, msg, wparam, lparam),

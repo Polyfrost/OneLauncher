@@ -20,13 +20,16 @@
   <launchable type="desktop-id">org.polyfrost.OneClient.desktop</launchable>
   <screenshots>
     <screenshot type="default">
-      <image>https://raw.githubusercontent.com/imide/flathub/refs/heads/oneclient-submission/media/Home.png</image>
+      <image>https://raw.githubusercontent.com/Polyfrost/OneLauncher/refs/heads/main/.github/media/Home.png</image>
+      <caption>The home screen of the app</caption>
     </screenshot>
     <screenshot>
-      <image>https://raw.githubusercontent.com/imide/flathub/refs/heads/oneclient-submission/media/Browse.png</image>
+      <image>https://raw.githubusercontent.com/Polyfrost/OneLauncher/refs/heads/main/.github/media/Browse.png</image>
+      <caption>Mod browsing and installation</caption>
     </screenshot>
     <screenshot>
-      <image>https://raw.githubusercontent.com/imide/flathub/refs/heads/oneclient-submission/media/Versions.png</image>
+      <image>https://raw.githubusercontent.com/Polyfrost/OneLauncher/refs/heads/main/.github/media/Versions.png</image>
+      <caption>Instance and version management</caption>
     </screenshot>
   </screenshots>
   <url type="homepage">https://polyfrost.org/projects/oneclient</url>
@@ -36,4 +39,8 @@
   <provides>
     <binary>oneclient_app</binary>
   </provides>
+
+  <releases>
+  	<release version="@VERSION@" date="@DATE@" />
+  </releases>
 </component>

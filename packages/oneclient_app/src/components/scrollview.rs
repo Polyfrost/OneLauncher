@@ -298,7 +298,7 @@ impl ScrollArea {
     }
 
     pub fn lazy_grid(
-        mut self,
+        self,
         count: usize,
         item_height: f32,
         gap: f32,
@@ -306,10 +306,28 @@ impl ScrollArea {
         max_cols: usize,
         render: impl Fn(usize) -> Element + 'static,
     ) -> Self {
+        self.lazy_grid_with(
+            count,
+            item_height,
+            gap,
+            move |width| {
+                (((width + gap) / (min_width + gap)).floor() as usize).clamp(1, max_cols.max(1))
+            },
+            render,
+        )
+    }
+
+    pub fn lazy_grid_with(
+        mut self,
+        count: usize,
+        item_height: f32,
+        gap: f32,
+        cols_for_width: impl Fn(f32) -> usize + 'static,
+        render: impl Fn(usize) -> Element + 'static,
+    ) -> Self {
         let slot = (item_height + gap).max(1.);
         self.builder = Some(Box::new(move |ctx: ScrollAreaCtx| {
-            let cols = (((ctx.viewport_w + gap) / (min_width + gap)).floor() as usize)
-                .clamp(1, max_cols.max(1));
+            let cols = cols_for_width(ctx.viewport_w).max(1);
             let rows_total = count.div_ceil(cols);
 
             let first =

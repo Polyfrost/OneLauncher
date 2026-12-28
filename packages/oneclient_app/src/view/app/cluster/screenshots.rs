@@ -1,4 +1,5 @@
 use std::path::PathBuf;
+use std::rc::Rc;
 
 use freya::prelude::*;
 use oneclient_core::ScreenshotInfo;
@@ -16,7 +17,7 @@ use crate::hooks::{
 use crate::i18n::{t, tf};
 use crate::layout::cluster_content;
 use crate::theme::{colors, rounded, text_size};
-use crate::ui::{border_all_color, flow_grid, fmt_date, grid_columns_for_width};
+use crate::ui::{border_all_color, fmt_date, grid_columns_for_width};
 use crate::utils::{format_res, format_size};
 
 use super::cluster_not_found;
@@ -27,6 +28,26 @@ const THUMB_EDGE: u32 = 480;
 const MAX_COL_W: f32 = 400.;
 const GRID_GAP: f32 = 16.;
 const TILE_PREVIEW_H: f32 = 168.;
+const PREVIEW_MARGIN: f32 = 1.;
+const TILE_PAD: f32 = 12.;
+const TILE_TEXT_GAP: f32 = 6.;
+const TILE_NAME_SIZE: f32 = 16.;
+const TILE_META_SIZE: f32 = 11.;
+const LINE_HEIGHT: f32 = 1.5;
+const LIST_THUMB_H: f32 = 40.;
+const LIST_PAD_Y: f32 = 8.;
+const LIST_ROW_H: f32 = LIST_THUMB_H + 2. * LIST_PAD_Y;
+const LIST_GAP: f32 = 6.;
+
+fn line_height(size: f32) -> f32 {
+    (text_size(size) * LINE_HEIGHT).ceil()
+}
+
+fn tile_height() -> f32 {
+    let preview = TILE_PREVIEW_H + 2. * PREVIEW_MARGIN;
+    let text = line_height(TILE_NAME_SIZE) + TILE_TEXT_GAP + line_height(TILE_META_SIZE);
+    preview + 2. * TILE_PAD + text
+}
 
 #[derive(PartialEq)]
 pub struct ClusterScreenshots {
@@ -46,22 +67,21 @@ impl Component for ClusterScreenshots {
         use_screenshot_folder_watch(folder.clone(), query);
         let action = use_screenshot_action();
 
-        let shots = try_cluster_screenshots(&query).unwrap_or_default();
+        let shots = Rc::new(try_cluster_screenshots(&query).unwrap_or_default());
 
         let view_mode = use_view_state("cluster.screenshots").layout;
         let menu_dispatch = use_dispatch();
 
         let selection = use_selection::<PathBuf>();
-        let mut viewing = use_state(|| None::<usize>);
+        let viewing = use_state(|| None::<usize>);
         let mut confirm_delete = use_state(|| false);
-        let grid_width = use_state(|| 0f32);
         let mut menu = use_state(|| None::<(f32, f32, PathBuf)>);
 
         if cluster.is_none() {
             return cluster_not_found();
         }
 
-        let order: Vec<PathBuf> = shots.iter().map(|s| s.path.clone()).collect();
+        let order: Rc<[PathBuf]> = shots.iter().map(|s| s.path.clone()).collect();
         let selected = selection.selected_in(&order);
         let editing = selection.is_active();
 
@@ -75,72 +95,24 @@ impl Component for ClusterScreenshots {
             confirm_delete,
         );
 
-        let content: Element = if shots.is_empty() {
-            empty_state(query_is_loading(&query)).into_element()
+        let body: Element = if shots.is_empty() {
+            ScrollArea::new()
+                .width(Size::fill())
+                .height(Size::flex(1.0))
+                .scrollbar_gutter(true)
+                .child(empty_state(query_is_loading(&query)))
+                .into_element()
         } else {
-            let covered = viewing.read().is_some() || menu.read().is_some();
-            let mut items: Vec<Element> = Vec::new();
-            for (idx, info) in shots.iter().enumerate() {
-                let info = info.clone();
-                let is_selected = selected.contains(&info.path);
-
-                let activate_path = info.path.clone();
-                let activate_order = order.clone();
-                let on_activate = move |_| {
-                    if editing || selection.modifier_held() {
-                        selection.click(activate_path.clone(), &activate_order);
-                    } else {
-                        viewing.set(Some(idx));
-                    }
-                };
-
-                let ctx_path = info.path.clone();
-                let on_context: EventHandler<(f32, f32)> = (move |(x, y)| {
-                    menu.set(Some((x, y, ctx_path.clone())));
-                })
-                .into();
-
-                items.push(match *view_mode.read() {
-                    ViewLayout::Grid => ScreenshotTile {
-                        info,
-                        selected: is_selected,
-                        edit_mode: editing,
-                        covered,
-                        on_activate: on_activate.into(),
-                        on_context,
-                    }
-                    .into_element(),
-
-                    ViewLayout::List => ScreenshotRow {
-                        info,
-                        selected: is_selected,
-                        edit_mode: editing,
-                        on_activate: on_activate.into(),
-                        on_context,
-                    }
-                    .into_element(),
-                });
+            ScreenshotList {
+                shots: shots.clone(),
+                order: order.clone(),
+                layout: *view_mode.read(),
+                selection,
+                viewing,
+                menu,
             }
-
-            match *view_mode.read() {
-                ViewLayout::Grid => {
-                    let cols = grid_columns_for_width(*grid_width.read(), MAX_COL_W, GRID_GAP);
-                    flow_grid(items, cols, grid_width, GRID_GAP)
-                }
-                ViewLayout::List => rect()
-                    .vertical()
-                    .width(Size::fill())
-                    .spacing(6.)
-                    .children(items)
-                    .into_element(),
-            }
+            .into_element()
         };
-
-        let body = ScrollArea::new()
-            .width(Size::fill())
-            .height(Size::flex(1.0))
-            .scrollbar_gutter(true)
-            .children(vec![content]);
 
         let confirm_overlay = confirm_delete.read().then(|| {
             let paths = selected.clone();
@@ -232,12 +204,95 @@ impl Component for ClusterScreenshots {
                     .child(body),
             )
             .maybe_child((*viewing.read()).map(|start| {
-                ScreenshotViewer::new(shots.clone(), start, move |_| viewing.clone().set(None))
+                ScreenshotViewer::new(shots.to_vec(), start, move |_| viewing.clone().set(None))
                     .into_element()
             }))
             .maybe_child(confirm_overlay)
             .maybe_child(menu_overlay)
             .into_element()
+    }
+}
+
+#[derive(PartialEq)]
+struct ScreenshotList {
+    shots: Rc<Vec<ScreenshotInfo>>,
+    order: Rc<[PathBuf]>,
+    layout: ViewLayout,
+    selection: Selection<PathBuf>,
+    viewing: State<Option<usize>>,
+    menu: State<Option<(f32, f32, PathBuf)>>,
+}
+
+impl Component for ScreenshotList {
+    fn render(&self) -> impl IntoElement {
+        let shots = self.shots.clone();
+        let order = self.order.clone();
+        let layout = self.layout;
+        let selection = self.selection;
+        let viewing = self.viewing;
+        let menu = self.menu;
+
+        let count = shots.len();
+        let editing = selection.is_active();
+        let covered = viewing.read().is_some() || menu.read().is_some();
+
+        let item = move |idx: usize| {
+            let info = shots[idx].clone();
+            let selected = selection.is_selected(&info.path);
+
+            let activate_path = info.path.clone();
+            let activate_order = order.clone();
+            let on_activate = move |_| {
+                if editing || selection.modifier_held() {
+                    selection.click(activate_path.clone(), &activate_order);
+                } else {
+                    viewing.clone().set(Some(idx));
+                }
+            };
+
+            let ctx_path = info.path.clone();
+            let on_context: EventHandler<(f32, f32)> = (move |(x, y)| {
+                menu.clone().set(Some((x, y, ctx_path.clone())));
+            })
+            .into();
+
+            match layout {
+                ViewLayout::Grid => ScreenshotTile {
+                    info,
+                    selected,
+                    edit_mode: editing,
+                    covered,
+                    on_activate: on_activate.into(),
+                    on_context,
+                }
+                .into_element(),
+
+                ViewLayout::List => ScreenshotRow {
+                    info,
+                    selected,
+                    edit_mode: editing,
+                    on_activate: on_activate.into(),
+                    on_context,
+                }
+                .into_element(),
+            }
+        };
+
+        let area = ScrollArea::new()
+            .width(Size::fill())
+            .height(Size::flex(1.0))
+            .scrollbar_gutter(true);
+
+        match layout {
+            ViewLayout::Grid => area.lazy_grid_with(
+                count,
+                tile_height(),
+                GRID_GAP,
+                |width| grid_columns_for_width(width, MAX_COL_W, GRID_GAP),
+                item,
+            ),
+            ViewLayout::List => area.lazy(count, LIST_ROW_H, LIST_GAP, item),
+        }
     }
 }
 
@@ -511,7 +566,7 @@ fn preview_box(
         )
         .maybe_child(res_badge(res))
         .maybe_child(overlay)
-        .margin(1.)
+        .margin(PREVIEW_MARGIN)
         .into_element()
 }
 
@@ -555,7 +610,8 @@ impl Component for ScreenshotTile {
 
         rect()
             .vertical()
-            .width(Size::flex(1.0))
+            .width(Size::fill())
+            .height(Size::fill())
             .max_width(Size::px(MAX_COL_W))
             .corner_radius(rounded(10.))
             .background(colors::card())
@@ -606,12 +662,13 @@ impl Component for ScreenshotTile {
                 rect()
                     .vertical()
                     .width(Size::fill())
-                    .padding(Gaps::new_all(12.))
-                    .spacing(6.)
+                    .padding(Gaps::new_all(TILE_PAD))
+                    .spacing(TILE_TEXT_GAP)
                     .child(
                         label()
                             .text(info.name.clone())
-                            .font_size(text_size(16.))
+                            .height(Size::px(line_height(TILE_NAME_SIZE)))
+                            .font_size(text_size(TILE_NAME_SIZE))
                             .font_weight(FontWeight::MEDIUM)
                             .max_lines(1)
                             .width(Size::fill())
@@ -624,7 +681,8 @@ impl Component for ScreenshotTile {
                                 format_size(info.size_bytes),
                                 fmt_date(info.created)
                             ))
-                            .font_size(text_size(11.))
+                            .height(Size::px(line_height(TILE_META_SIZE)))
+                            .font_size(text_size(TILE_META_SIZE))
                             .color(colors::fg_secondary()),
                     ),
             )
@@ -651,7 +709,7 @@ impl Component for ScreenshotRow {
 
         let thumb = rect()
             .width(Size::px(64.))
-            .height(Size::px(40.))
+            .height(Size::px(LIST_THUMB_H))
             .corner_radius(rounded(6.))
             .overflow(Overflow::Clip)
             .background(colors::component_bg())
@@ -667,7 +725,7 @@ impl Component for ScreenshotRow {
             .content(Content::Flex)
             .cross_align(Alignment::Center)
             .spacing(12.)
-            .padding(Gaps::new_symmetric(8., 10.))
+            .padding(Gaps::new_symmetric(LIST_PAD_Y, 10.))
             .corner_radius(rounded(10.))
             .background(if *hovered.read() {
                 colors::component_bg_hover()
@@ -721,5 +779,89 @@ impl Component for ScreenshotRow {
                     .font_size(text_size(11.))
                     .color(colors::fg_secondary()),
             )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use freya_testing::prelude::*;
+    use tokio::sync::mpsc;
+
+    use super::*;
+    use crate::hooks::{Actions, use_provide_station};
+    use crate::state::AppState;
+
+    const SHOTS: usize = 3000;
+
+    fn shot(index: usize) -> ScreenshotInfo {
+        let name = format!("shot {index}");
+        ScreenshotInfo {
+            path: PathBuf::from(&name),
+            name,
+            size_bytes: 1024,
+            created: chrono::DateTime::UNIX_EPOCH,
+            resolution: Some((1920, 1080)),
+        }
+    }
+
+    fn list(layout: ViewLayout) -> Element {
+        let station = use_provide_station(AppState::default);
+        use_hook(move || {
+            let (pump, _) = mpsc::unbounded_channel();
+            let (events, _) = oneclient_events::EventBus::channel();
+            GlobalContexts::get().insert_context(Actions::new(station, pump, events));
+        });
+        let shots = use_hook(|| Rc::new((0..SHOTS).map(shot).collect::<Vec<_>>()));
+        let order = use_hook(|| shots.iter().map(|s| s.path.clone()).collect::<Rc<[_]>>());
+
+        rect()
+            .width(Size::px(1000.))
+            .height(Size::px(600.))
+            .content(Content::Flex)
+            .child(ScreenshotList {
+                shots,
+                order,
+                layout,
+                selection: use_selection(),
+                viewing: use_state(|| None),
+                menu: use_state(|| None),
+            })
+            .into_element()
+    }
+
+    fn mounted(test: &TestingRunner) -> Vec<String> {
+        test.find_many(|_, element| {
+            Label::try_downcast(element)
+                .map(|label| label.text.to_string())
+                .filter(|text| text.starts_with("shot "))
+        })
+    }
+
+    fn assert_windowed(app: fn() -> Element) {
+        let mut test = launch_test(app);
+        for _ in 0..4 {
+            test.sync_and_update();
+        }
+        let top = mounted(&test);
+        assert!(top.contains(&"shot 0".to_string()));
+        assert!(top.len() < 100, "{} screenshots mounted", top.len());
+
+        test.scroll((500., 300.), (0., -10_000_000.));
+        for _ in 0..4 {
+            test.sync_and_update();
+        }
+        let bottom = mounted(&test);
+        assert!(bottom.contains(&format!("shot {}", SHOTS - 1)));
+        assert!(!bottom.contains(&"shot 0".to_string()));
+    }
+
+    #[test]
+    fn only_the_visible_tiles_are_mounted() {
+        assert_windowed(|| list(ViewLayout::Grid));
+    }
+
+    #[test]
+    fn only_the_visible_rows_are_mounted() {
+        assert_windowed(|| list(ViewLayout::List));
     }
 }

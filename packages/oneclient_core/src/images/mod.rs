@@ -12,6 +12,10 @@ use oneclient_net::RequestError;
 use oneclient_net::{EtagPolicy, fetch_cached};
 use polyio::sha1_bytes;
 
+pub(crate) use disk::{prune_unused, wait_for_deletion};
+
+mod disk;
+
 pub const DEFAULT_IMAGE_EDGE: u32 = 1200;
 
 pub const PREVIEW_IMAGE_EDGE: u32 = 512;
@@ -103,7 +107,7 @@ impl ImageCacheStore {
 
         let path = Self::disk_path(url, max_edge)?;
 
-        if let Ok(bytes) = polyio::read(&path).await
+        if let Ok(bytes) = disk::read_used(path.clone()).await
             && !exceeds_edge(&bytes, max_edge)
         {
             let bytes = Bytes::from(bytes);
@@ -116,7 +120,7 @@ impl ImageCacheStore {
         // icon unpacked for a jar is already on disk
         let raw = match paths::local_image_path(url) {
             Some(source) => Bytes::from(polyio::read(&source).await?),
-            None => match polyio::read(&source).await {
+            None => match disk::read_used(source.clone()).await {
                 Ok(original) => Bytes::from(original),
                 Err(_) => {
                     let original = download(net, url).await?;
@@ -252,7 +256,7 @@ impl ImageCacheStore {
         max_edge: u32,
     ) -> LauncherResult<PathBuf> {
         let path = Self::disk_path(url, max_edge)?;
-        if tokio::fs::try_exists(&path).await.unwrap_or(false) {
+        if disk::claim(path.clone()).await {
             return Ok(path);
         }
 

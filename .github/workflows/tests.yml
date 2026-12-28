@@ -32,3 +32,7 @@ jobs:
         env:
           RUST_MIN_STACK: '8388608'
         run: cargo test --locked --no-fail-fast -p oneclient_core --test bundle_updates --test packs_folder --test reinstall
+
+      - name: Discord status tests
+        if: ${{ !cancelled() }}
+        run: cargo test --locked --no-fail-fast -p oneclient_discord

@@ -14,10 +14,11 @@ use crate::LauncherResult;
 use crate::clusters::Cluster;
 use crate::game::diagnosis::{CrashDiagnosis, CrashWatch};
 use crate::game::mod_problems::{
-    InstalledJar, attach_bundled, attach_jar, has_unmatched, has_unmatched_missing,
+    InstalledJar, attach_bundled, attach_jar, has_replaceable, has_unmatched,
+    has_unmatched_missing, offer_switch,
 };
 use crate::game::session::SessionRecorder;
-use crate::game::shared_dir::{cluster_mods, jar_bundled_mod_ids, jar_mod_id};
+use crate::game::shared_dir::{cluster_mods, jar_bundled_mod_ids, jar_mod_id, uses_fabric_mods};
 use crate::game::tail::spawn_log_tail;
 use crate::game::{DirBusy, GameError};
 use crate::settings::GameSettingsProfile;
@@ -26,6 +27,7 @@ use oneclient_auth::MinecraftAccount;
 use oneclient_common::domain::GameLoader;
 use oneclient_common::paths;
 use oneclient_content::bundles::BUNDLE_APPLY_BUDGET;
+use oneclient_db::dao::cluster_bisect as bisect_dao;
 use oneclient_discord::Presence;
 use oneclient_events::{CrashModIssue, CrashRemedy, GroupedProgressSession, LaunchStage};
 use oneclient_mc::{
@@ -1161,6 +1163,27 @@ pub async fn crash_mod_issues(
             version: jar.version,
         })
         .collect();
+
+    if let CrashDiagnosis::ModLoadFailure { problems } = diagnosis
+        && has_replaceable(&mod_issues)
+        && uses_fabric_mods(services, cluster_id).await
+        && matches!(
+            bisect_dao::is_active(&services.db, cluster_id).await,
+            Ok(false)
+        )
+    {
+        let mut copies = Vec::new();
+        for jar in &jars {
+            if let Some(found) = jar_mod_id(services, &jar.hash).await {
+                copies.push(InstalledJar {
+                    id: Some(found.id),
+                    version: found.version,
+                    ..jar.clone()
+                });
+            }
+        }
+        offer_switch(&mut mod_issues, problems, &copies);
+    }
 
     for jar in &jars {
         attach_jar(&mut mod_issues, jar);

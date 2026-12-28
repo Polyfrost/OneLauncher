@@ -126,16 +126,23 @@ impl Component for CrashModRows {
             let (name, icon_url) = found.unwrap_or_default();
 
             let enabled_since = match &line.row.action {
-                Some(CrashModAction::Enable { hash }) => installed
-                    .iter()
-                    .any(|info| &info.hash == hash && info.enabled),
+                Some(CrashModAction::Enable { hash } | CrashModAction::Switch { on: hash, .. }) => {
+                    installed
+                        .iter()
+                        .any(|info| &info.hash == hash && info.enabled)
+                }
                 _ => false,
             };
 
             CrashModRow {
                 cluster_id: self.cluster_id,
                 name: name.unwrap_or_else(|| line.row.name.clone()),
-                version: line.row.version.clone(),
+                version: match &line.row.action {
+                    Some(CrashModAction::Switch { version, .. }) if enabled_since => {
+                        Some(version.clone())
+                    }
+                    _ => line.row.version.clone(),
+                },
                 note: if enabled_since {
                     t("oneclient.components.crash_dialog.mods.enabled").to_string()
                 } else {
@@ -255,6 +262,18 @@ impl Component for CrashModRow {
                     });
                 })
                 .text(t("oneclient.components.crash_dialog.mods.enable"))
+                .into_element(),
+            CrashModAction::Switch { on, off, .. } => Button::new()
+                .secondary()
+                .small()
+                .on_press(move |_| {
+                    cluster.mutate(ClusterAction::SwitchArtifact {
+                        cluster_id,
+                        on: on.clone(),
+                        off: off.clone(),
+                    });
+                })
+                .text(t("oneclient.components.crash_dialog.mods.switch"))
                 .into_element(),
             CrashModAction::Install { mod_id, range } => {
                 let name = self.name.clone();

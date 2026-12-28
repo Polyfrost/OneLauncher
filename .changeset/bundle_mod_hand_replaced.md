@@ -2,4 +2,4 @@
 default: patch
 ---
 
-# When a bundled mod updates, it now replaces an older copy of it you added yourself, even if you had switched the bundled one off
+# When a mod you added is the wrong version for another mod, the crash window can now switch you to a copy you already have that works

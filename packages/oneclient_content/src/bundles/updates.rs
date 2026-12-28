@@ -39,9 +39,6 @@ use crate::bundles::types::{
 use crate::ctx::ContentCtx;
 use crate::error::{ContentError, ContentResult};
 use crate::modpacks::{MODPACK_BUNDLE_NAME, is_imported_bundle};
-use crate::packages::dependencies::artifact_path;
-use crate::packages::fabric_version;
-use crate::packages::local_manifest::{JarModId, read_jar_mod_id};
 use crate::packages::store::{DownloadMeta, OldVersions, PackageStore};
 use crate::packages::types::LinkedArtifactInfo;
 use oneclient_common::domain::{ContentType, GameLoader, ProviderId};
@@ -850,7 +847,7 @@ pub async fn apply_bundle_updates_with(
     let overrides = bundle_dao::list_overrides(&ctx.db, cluster_id).await?;
     let check =
         check_bundle_updates_inner(cluster_id, archives, ctx, &overrides, &outdated).await?;
-    let mut suppressing = overrides_outside_declined(cluster_id, archives, overrides, ctx).await?;
+    let suppressing = overrides_outside_declined(cluster_id, archives, overrides, ctx).await?;
 
     tracing::info!(
         cluster_id,
@@ -993,12 +990,13 @@ pub async fn apply_bundle_updates_with(
         }
     }
 
-    let mut own_mods = None;
     for update in check.updates_available {
-        let file_id = update.new_file.kind.package_id();
         // An update that stays off must not take the user's own copy with it
         let stays_off = !on_before.contains(&update.installed_hash)
-            && disable_was_deliberate(find_user_suppression(&suppressing, &file_id));
+            && disable_was_deliberate(find_user_suppression(
+                &suppressing,
+                &update.new_file.kind.package_id(),
+            ));
         let old = if stays_off {
             OldVersions::Keep
         } else {
@@ -1016,38 +1014,11 @@ pub async fn apply_bundle_updates_with(
         )
         .await
         {
-            Ok(hash) => reconcile_update(&update, &hash, &suppressing, &on_before, ctx)
-                .await
-                .map(|()| hash),
+            Ok(hash) => reconcile_update(&update, &hash, &suppressing, &on_before, ctx).await,
             Err(err) => Err(err),
         };
-        if stays_off
-            && !update.new_file.is_optional_offer()
-            && let Ok(hash) = &applied
-        {
-            let mine = match &mut own_mods {
-                Some(mine) => mine,
-                None => own_mods.insert(user_mod_ids(cluster_id, ctx).await.unwrap_or_else(|err| {
-                    tracing::warn!(cluster_id, error = %format!("{err:#}"), "failed to read the user's own mods");
-                    Vec::new()
-                })),
-            };
-            match take_over_older_user_copies(cluster_id, hash, &file_id, mine, ctx).await {
-                Ok(true) => suppressing.retain(|o| {
-                    o.package_id != file_id
-                        || OverrideType::parse(&o.override_type) == Some(OverrideType::Enabled)
-                }),
-                Ok(false) => {}
-                Err(err) => tracing::warn!(
-                    cluster_id,
-                    package_id = %file_id,
-                    error = %format!("{err:#}"),
-                    "failed to replace the user's older copy with the bundle's"
-                ),
-            }
-        }
         match applied {
-            Ok(_) => result.updates_applied.push(update),
+            Ok(()) => result.updates_applied.push(update),
             Err(err) => {
                 tracing::warn!(
                     cluster_id,
@@ -1248,69 +1219,6 @@ async fn reconcile_update(
     }
 
     Ok(())
-}
-
-async fn user_mod_ids(cluster_id: i64, ctx: &ContentCtx) -> ContentResult<Vec<(String, JarModId)>> {
-    let tracked: HashSet<String> = bundle_dao::list_bundle_tracked(&ctx.db, cluster_id)
-        .await?
-        .into_iter()
-        .map(|row| row.hash)
-        .collect();
-    let mut mine = Vec::new();
-    for info in PackageStore::list_linked_artifacts(cluster_id, ctx).await? {
-        if !info.enabled || info.content_type != ContentType::Mod || tracked.contains(&info.hash) {
-            continue;
-        }
-        let Some(jar) = artifact_path(&info.hash, ctx).await else {
-            continue;
-        };
-        if let Some(id) = read_jar_mod_id(&jar).await {
-            mine.push((info.hash, id));
-        }
-    }
-    Ok(mine)
-}
-
-async fn take_over_older_user_copies(
-    cluster_id: i64,
-    hash: &str,
-    package_id: &str,
-    mine: &mut Vec<(String, JarModId)>,
-    ctx: &ContentCtx,
-) -> ContentResult<bool> {
-    let Some(jar) = artifact_path(hash, ctx).await else {
-        return Ok(false);
-    };
-    let Some(JarModId {
-        id,
-        version: Some(shipped),
-    }) = read_jar_mod_id(&jar).await
-    else {
-        return Ok(false);
-    };
-
-    let mut older = Vec::new();
-    for (user_hash, user) in mine.iter() {
-        if user.id != id || user_hash == hash {
-            continue;
-        }
-        match &user.version {
-            Some(version) if fabric_version::compare(version, &shipped).is_lt() => {
-                older.push(user_hash.clone())
-            }
-            _ => return Ok(false),
-        }
-    }
-    if older.is_empty() {
-        return Ok(false);
-    }
-
-    let swapped = PackageStore::swap_enabled(cluster_id, hash, &older, package_id, ctx).await?;
-    mine.retain(|(user_hash, _)| !older.contains(user_hash));
-    if swapped {
-        tracing::info!(cluster_id, mod_id = %id, "the bundle's newer copy replaces the user's own");
-    }
-    Ok(swapped)
 }
 
 #[tracing::instrument(level = "debug", skip_all, fields(cluster_id = addition.cluster_id, bundle = %addition.bundle_name))]

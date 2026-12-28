@@ -1903,6 +1903,25 @@ pub async fn set_artifact_enabled_to(
     Ok(live)
 }
 
+#[tracing::instrument(level = "debug", skip(ctx))]
+pub async fn switch_artifact(
+    cluster_id: i64,
+    on: &str,
+    off: &[String],
+    ctx: &ContentCtx,
+) -> ContentResult<LiveSync> {
+    let mut result = set_artifact_enabled_to(cluster_id, on, true, ctx).await;
+    if result.is_ok() {
+        for hash in off {
+            if let Err(err) = set_artifact_enabled_to(cluster_id, hash, false, ctx).await {
+                result = Err(err);
+            }
+        }
+    }
+
+    result
+}
+
 // which clusters have to record what the user just did
 async fn override_scope(cluster_id: i64, hash: &str, ctx: &ContentCtx) -> ContentResult<Vec<i64>> {
     Ok(sharing_scope(cluster_id, hash, ctx)

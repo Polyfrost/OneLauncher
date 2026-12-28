@@ -92,7 +92,7 @@ pub use oneclient_content::bundles::{
     on_user_remove_artifact, pending_optional_mods, remove_artifact_from_cluster,
     resolve_optional_mods, set_artifact_enabled_to, set_bundle_package_enabled,
     set_bundle_package_opt_in, set_bundle_package_override, set_bundle_package_overrides,
-    set_bundle_package_removed, skip_optional_mods,
+    set_bundle_package_removed, skip_optional_mods, switch_artifact,
 };
 pub use oneclient_content::packages::LinkedArtifactInfo;
 pub use oneclient_content::packages::dependents::{

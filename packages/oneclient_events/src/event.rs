@@ -181,6 +181,12 @@ pub enum CrashModAction {
         mod_id: String,
         range: Option<VersionRange>,
     },
+    /// Turns on another copy of the mod in place of the ones that are on now
+    Switch {
+        on: String,
+        version: String,
+        off: Vec<String>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

@@ -227,14 +227,23 @@ fn crash_report(crash: &GameCrash) -> String {
             ));
         }
         for row in std::iter::once(&issue.target).chain(&issue.sources) {
-            fixes.extend(row.action.as_ref().map(|action| match action {
-                CrashModAction::Enable { hash } => {
-                    format!("oneclient cluster {id} package enable {hash}")
+            match &row.action {
+                Some(CrashModAction::Enable { hash }) => {
+                    fixes.push(format!("oneclient cluster {id} package enable {hash}"));
                 }
-                CrashModAction::Install { mod_id, .. } => {
-                    format!("oneclient cluster {id} package add {mod_id} --mod-id")
+                Some(CrashModAction::Install { mod_id, .. }) => {
+                    fixes.push(format!(
+                        "oneclient cluster {id} package add {mod_id} --mod-id"
+                    ));
                 }
-            }));
+                Some(CrashModAction::Switch { on, off, .. }) => {
+                    fixes.push(format!("oneclient cluster {id} package enable {on}"));
+                    fixes.extend(off.iter().map(|hash| {
+                        format!("oneclient cluster {id} package disable {hash} --force")
+                    }));
+                }
+                None => {}
+            }
         }
     }
 

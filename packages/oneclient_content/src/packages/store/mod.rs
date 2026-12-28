@@ -561,37 +561,6 @@ impl PackageStore {
         Ok(())
     }
 
-    pub async fn swap_enabled(
-        cluster_id: i64,
-        enable: &str,
-        disable: &[String],
-        package_id: &str,
-        ctx: &ContentCtx,
-    ) -> ContentResult<bool> {
-        let cluster = Self::get_cluster(cluster_id, ctx).await?;
-        let Some(rows) =
-            artifact_dao::swap_cluster_artifacts(&ctx.db, cluster_id, enable, disable, package_id)
-                .await?
-        else {
-            return Ok(false);
-        };
-
-        for row in rows {
-            let Some(artifact) = artifact_dao::get_artifact_by_hash(&ctx.db, &row.hash).await?
-            else {
-                continue;
-            };
-            if row.enabled != 0 {
-                try_link_materialized(&cluster, &artifact, &row.cluster_file_name).await;
-            } else if let Some(content_type) = ContentType::from_repr(artifact.content_type as u8) {
-                try_unlink_materialized(&cluster, content_type, &row.cluster_file_name, &ctx.db)
-                    .await;
-            }
-        }
-
-        Ok(true)
-    }
-
     /// `target` of `None` means "the opposite of whatever it is now"
     async fn write_artifact_enabled(
         cluster_id: i64,

@@ -1,13 +1,13 @@
 //! Freya emits one `FileDrop` event per file within a single batch so the shell
 //! handler accumulates them before the prompt first renders
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use freya::animation::{AnimNum, Ease, Function, OnCreation, use_animation};
 use freya::prelude::*;
-use freya::router::use_route;
+use freya::router::{RouterContext, use_route};
 use oneclient_content::modpacks::detect_format;
 use oneclient_content::packages::ContentType;
 use oneclient_core::clusters::Cluster;
@@ -16,9 +16,9 @@ use oneclient_db::models::ClusterId;
 use crate::Route;
 use crate::components::{Button, Dropdown, Icon, IconType, OverlayPopup, ScrollArea};
 use crate::hooks::{
-    add_world_datapacks, settled_or_loading, spawn_world_task, try_cluster_worlds,
-    use_active_cluster_id, use_cluster_worlds, use_clusters, use_datapack_world, use_debounced,
-    use_dispatch,
+    add_world_datapacks, settled_or_loading, spawn_world_imports, spawn_world_task,
+    try_cluster_worlds, use_active_cluster_id, use_cluster_worlds, use_clusters,
+    use_datapack_world, use_debounced, use_dispatch,
 };
 use crate::i18n::{t, tf};
 use crate::launcher::off_ui;
@@ -31,7 +31,7 @@ const FILE_ROW_H: f32 = 34.;
 const FILE_LIST_MAX_ROWS: usize = 5;
 const TYPE_DROPDOWN_W: f32 = 108.;
 
-/// Worlds are directories and modpacks have no view so both are excluded
+/// Worlds are detected from the zip's contents and modpacks have no view so both are excluded
 const IMPORTABLE: [ContentType; 4] = [
     ContentType::Mod,
     ContentType::ResourcePack,
@@ -54,6 +54,7 @@ fn content_label(content_type: ContentType) -> &'static str {
         ContentType::ResourcePack => t("oneclient.components.file_drop.content.textures"),
         ContentType::Shader => t("oneclient.components.file_drop.content.shaders"),
         ContentType::DataPack => t("oneclient.components.file_drop.content.data_packs"),
+        ContentType::World => t("oneclient.components.file_drop.content.world"),
         _ => t("oneclient.components.file_drop.content.mods"),
     }
 }
@@ -97,6 +98,36 @@ fn infer_content_type(
 
 const DROP_SETTLE: Duration = Duration::from_millis(300);
 
+#[derive(Clone, Copy)]
+struct DroppedSkin(State<Option<PathBuf>>);
+
+pub fn dropped_skin() -> State<Option<PathBuf>> {
+    GlobalContexts::get()
+        .get_context_or_insert(|| DroppedSkin(State::create_global(None)))
+        .0
+}
+
+#[derive(Clone, Copy)]
+struct DroppedWorlds(State<HashSet<PathBuf>>);
+
+/// Zips found to hold a world while the drop was probed, the prompt can't sniff
+/// that from the name
+fn dropped_worlds() -> State<HashSet<PathBuf>> {
+    GlobalContexts::get()
+        .get_context_or_insert(|| DroppedWorlds(State::create_global(HashSet::new())))
+        .0
+}
+
+enum ZipKind {
+    Modpack,
+    World,
+    Other,
+}
+
+fn is_skin(path: &Path) -> bool {
+    matches!(image::image_dimensions(path), Ok((64, 64 | 32)))
+}
+
 pub fn accept_drop(
     paths: &[PathBuf],
     mut pending: State<Vec<PathBuf>>,
@@ -105,19 +136,33 @@ pub fn accept_drop(
     for path in paths {
         match extension(path).as_deref() {
             Some("mrpack") => modpacks.write().push(path.clone()),
+            Some("png") if is_skin(path) => {
+                dropped_skin().set(Some(path.clone()));
+                let _ = RouterContext::get().push(Route::Wardrobe {});
+            }
             Some("zip") => {
                 let path = path.clone();
                 spawn(async move {
                     let probe = path.clone();
-                    let is_modpack = off_ui(async move {
-                        detect_format(&probe).await.is_ok()
+                    let kind = off_ui(async move {
+                        if detect_format(&probe).await.is_ok()
                             || oneclient_core::is_instance_archive(&probe).await
+                        {
+                            ZipKind::Modpack
+                        } else if oneclient_core::is_world_zip(&probe).await {
+                            ZipKind::World
+                        } else {
+                            ZipKind::Other
+                        }
                     })
                     .await;
-                    if is_modpack {
-                        modpacks.write().push(path);
-                    } else {
-                        pending.write().push(path);
+                    match kind {
+                        ZipKind::Modpack => modpacks.write().push(path),
+                        ZipKind::World => {
+                            dropped_worlds().write().insert(path.clone());
+                            pending.write().push(path);
+                        }
+                        ZipKind::Other => pending.write().push(path),
                     }
                 });
             }
@@ -147,12 +192,15 @@ fn use_dropped_modpack_driver(pending: State<Vec<PathBuf>>, modpacks: State<Vec<
     });
 }
 
-fn route_target(route: &Route) -> Option<(ClusterId, ContentType)> {
+fn route_target(route: &Route) -> Option<(ClusterId, Option<ContentType>)> {
     match route {
-        Route::ClusterMods { cluster_id } => Some((*cluster_id, ContentType::Mod)),
-        Route::ClusterShaders { cluster_id } => Some((*cluster_id, ContentType::Shader)),
-        Route::ClusterTextures { cluster_id } => Some((*cluster_id, ContentType::ResourcePack)),
-        Route::ClusterDataPacks { cluster_id } => Some((*cluster_id, ContentType::DataPack)),
+        Route::ClusterMods { cluster_id } => Some((*cluster_id, Some(ContentType::Mod))),
+        Route::ClusterShaders { cluster_id } => Some((*cluster_id, Some(ContentType::Shader))),
+        Route::ClusterTextures { cluster_id } => {
+            Some((*cluster_id, Some(ContentType::ResourcePack)))
+        }
+        Route::ClusterDataPacks { cluster_id } => Some((*cluster_id, Some(ContentType::DataPack))),
+        Route::ClusterWorlds { cluster_id } => Some((*cluster_id, None)),
         _ => None,
     }
 }
@@ -278,6 +326,7 @@ impl Component for DropPrompt {
         let remembered_world = use_datapack_world();
         // Absent entries fall back to the inferred type covering drops landing mid-prompt
         let overrides = use_state(HashMap::<PathBuf, ContentType>::new);
+        use_drop(|| dropped_worlds().write().clear());
 
         let clusters: Vec<Cluster> = settled_or_loading(&clusters_query).unwrap_or_default();
 
@@ -300,7 +349,7 @@ impl Component for DropPrompt {
                 &files,
                 &clusters,
                 cluster_id,
-                target.map(|(_, ct)| ct),
+                target.and_then(|(_, ct)| ct),
                 selected_cluster,
                 &worlds,
                 remembered_world,
@@ -418,16 +467,21 @@ fn prompt_body(
     let destination = clusters.get(cluster_idx);
     let mod_loader = destination.is_none_or(|c| !c.lacks_mod_loader());
 
+    let worlds_dropped = dropped_worlds();
     let mut rejected: Vec<PathBuf> = Vec::new();
     let resolved: Vec<(PathBuf, ContentType)> = files
         .iter()
         .filter_map(|path| {
-            let content_type = overrides
-                .read()
-                .get(path)
-                .copied()
-                .filter(|ct| mod_loader || !ct.needs_mod_loader())
-                .or_else(|| infer_content_type(path, route_type, mod_loader));
+            let content_type = if worlds_dropped.read().contains(path) {
+                Some(ContentType::World)
+            } else {
+                overrides
+                    .read()
+                    .get(path)
+                    .copied()
+                    .filter(|ct| mod_loader || !ct.needs_mod_loader())
+                    .or_else(|| infer_content_type(path, route_type, mod_loader))
+            };
             match content_type {
                 Some(content_type) => Some((path.clone(), content_type)),
                 None => {
@@ -455,11 +509,18 @@ fn prompt_body(
         if !can_import {
             return;
         }
-        let (datapacks, packages): (Vec<_>, Vec<_>) = import_list
+        let (world_zips, rest): (Vec<_>, Vec<_>) = import_list
             .iter()
             .cloned()
+            .partition(|(_, ct)| *ct == ContentType::World);
+        let (datapacks, packages): (Vec<_>, Vec<_>) = rest
+            .into_iter()
             .partition(|(_, ct)| *ct == ContentType::DataPack);
         dispatch.import_local_files(cluster_id, packages);
+        if !world_zips.is_empty() {
+            let zips: Vec<PathBuf> = world_zips.into_iter().map(|(path, _)| path).collect();
+            spawn_world_imports(dispatch.clone(), cluster_id, zips);
+        }
         if let Some(world) = import_world.clone()
             && !datapacks.is_empty()
         {
@@ -658,6 +719,12 @@ fn file_row(
         .map(|ct| content_label(*ct).to_string())
         .collect();
     let control = match content_type {
+        Some(ContentType::World) => label()
+            .text(content_label(ContentType::World))
+            .font_size(text_size(12.))
+            .max_lines(1)
+            .color(colors::fg_secondary())
+            .into_element(),
         Some(content_type) => Dropdown::new(content_label(content_type), options)
             .width(Size::px(TYPE_DROPDOWN_W))
             .height(Size::px(24.))
@@ -698,4 +765,26 @@ fn file_row(
                 .color(colors::fg_primary()),
         )
         .child(control)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_skin;
+
+    #[test]
+    fn only_skin_sized_pngs_are_skins() {
+        let dir = std::env::temp_dir().join(format!("oneclient-skin-drop-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let check = |width, height| {
+            let path = dir.join(format!("{width}x{height}.png"));
+            image::RgbaImage::new(width, height).save(&path).unwrap();
+            is_skin(&path)
+        };
+        assert!(check(64, 64));
+        assert!(check(64, 32));
+        assert!(!check(16, 16));
+        assert!(!check(128, 128));
+        assert!(!is_skin(&dir.join("missing.png")));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 }

@@ -4,6 +4,7 @@ use std::collections::VecDeque;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use freya::prelude::*;
+use freya::winit::dpi::LogicalSize;
 use oneclient_core::logger;
 use oneclient_core::logger::console::{self, ConsoleLine};
 use tokio::sync::broadcast::error::RecvError;
@@ -43,6 +44,8 @@ pub fn open_log_console() {
 }
 
 fn window_config() -> WindowConfig {
+    const MIN_SIZE: LogicalSize<f64> = LogicalSize::new(520., 320.);
+
     WindowConfig::new_app(LogConsoleApp)
         .with_title(t("oneclient.console.window_title"))
         .with_renderer(crate::platform::renderer())
@@ -51,11 +54,14 @@ fn window_config() -> WindowConfig {
             "../../icons/128x128.png"
         )))
         .with_size(1000., 640.)
-        .with_min_size(520., 320.)
+        .with_min_size(MIN_SIZE.width, MIN_SIZE.height)
         .with_background(colors::page())
         // Native decorations a developer tool is not worth a second bespoke titlebar
         .with_decorations(true)
-        .with_window_handle(|window| CONSOLE_WINDOW.opened(window.id()))
+        .with_window_handle(|window| {
+            CONSOLE_WINDOW.opened(window.id());
+            crate::platform::fit::fit_to_screen(window, MIN_SIZE);
+        })
         .with_on_close(|_, _| {
             CONSOLE_WINDOW.forget();
             restore_directives();

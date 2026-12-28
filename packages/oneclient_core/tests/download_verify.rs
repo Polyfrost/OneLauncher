@@ -1,3 +1,5 @@
+mod common;
+use common::serve;
 use oneclient_core::dev;
 use oneclient_core::game::download_to_path;
 use oneclient_events::{GroupedProgressSession, TaskCategory};
@@ -30,35 +32,6 @@ async fn sha1_file_handles_empty_file() {
     std::fs::write(&path, []).unwrap();
 
     assert_eq!(sha1_file(&path).await.unwrap(), sha1_bytes(&[]));
-}
-
-/// Serves `body` with a 200 declaring `content_length` however long `body` is
-/// pass a larger one to imitate a mirror holding the wrong file
-async fn serve(body: Vec<u8>, content_length: usize) -> String {
-    use tokio::io::AsyncWriteExt;
-
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-        .await
-        .expect("bind");
-    let port = listener.local_addr().expect("addr").port();
-
-    tokio::spawn(async move {
-        while let Ok((mut stream, _)) = listener.accept().await {
-            let body = body.clone();
-
-            tokio::spawn(async move {
-                let mut request = [0u8; 1024];
-                let _ = tokio::io::AsyncReadExt::read(&mut stream, &mut request).await;
-
-                let head = format!("HTTP/1.1 200 OK\r\nContent-Length: {content_length}\r\n\r\n");
-                let _ = stream.write_all(head.as_bytes()).await;
-                let _ = stream.write_all(&body).await;
-                let _ = stream.flush().await;
-            });
-        }
-    });
-
-    format!("http://127.0.0.1:{port}/artifact.jar")
 }
 
 /// Answers the first `failures` requests with `status` then serves `ok_body`

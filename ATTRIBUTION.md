@@ -106,6 +106,8 @@ SOFTWARE.
 
 ## [Server Mappings]
 
+`packages/oneclient_discord/assets/public_servers.tsv` is the `addresses` and `name` fields of <https://servermappings.lunarclientcdn.com/servers.json>, taken on 2026-12-28.
+
 ```txt
 MIT License
 

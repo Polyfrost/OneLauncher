@@ -183,6 +183,7 @@ impl Component for GalleryViewer {
 
         let close = self.on_close.clone();
         let scrim_close = self.on_close.clone();
+        let backdrop_close = self.on_close.clone();
 
         let has_prev = idx > 0;
         let has_next = idx + 1 < len;
@@ -193,11 +194,14 @@ impl Component for GalleryViewer {
             .center()
             .overflow(Overflow::Clip)
             .maybe_child(loaded.map(|(url, bytes)| {
-                ImageViewer::new((url, bytes))
-                    .width(Size::fill())
-                    .height(Size::fill())
-                    .aspect_ratio(AspectRatio::Min)
-                    .fallback(broken_image(48.))
+                // Left to size itself, so the empty space around the picture still closes
+                rect()
+                    .on_press(|e: Event<PressEventData>| e.stop_propagation())
+                    .child(
+                        ImageViewer::new((url, bytes))
+                            .aspect_ratio(AspectRatio::Min)
+                            .fallback(broken_image(48.)),
+                    )
                     .into_element()
             }))
             // A full-size fetch separate from the tile's cached copy a failed fetch is not loading
@@ -216,6 +220,7 @@ impl Component for GalleryViewer {
                     .width(Size::window_percent(100.))
                     .height(Size::window_percent(100.))
                     .center()
+                    .on_press(move |_| backdrop_close.call(()))
                     .on_global_key_down(move |e: Event<KeyboardEventData>| match &e.key {
                         Key::Named(NamedKey::ArrowLeft) if idx > 0 => index.set(idx - 1),
                         Key::Named(NamedKey::ArrowRight) if idx + 1 < len => index.set(idx + 1),
@@ -288,7 +293,7 @@ fn chevron_btn(
     if !enabled {
         return base
             .background(Color::from_argb(70, 0, 0, 0))
-            .on_press(|_| {})
+            .on_press(|e: Event<PressEventData>| e.stop_propagation())
             .child(
                 Icon::new(icon)
                     .size(26.)
@@ -297,9 +302,14 @@ fn chevron_btn(
             .into_element();
     }
 
+    let on_press: EventHandler<Event<PressEventData>> = on_press.into();
     base.background(Color::from_argb(140, 0, 0, 0))
         .cursor(CursorIcon::Pointer)
-        .on_press(on_press)
+        // The backdrop closes the viewer on any press that reaches it
+        .on_press(move |e: Event<PressEventData>| {
+            e.stop_propagation();
+            on_press.call(e);
+        })
         .child(Icon::new(icon).size(26.).color(colors::on_media()))
         .into_element()
 }
@@ -320,6 +330,7 @@ fn header_row(
         .width(Size::fill())
         .content(Content::Flex)
         .cross_align(Alignment::Center)
+        .on_press(|e: Event<PressEventData>| e.stop_propagation())
         .child(
             rect()
                 .vertical()

@@ -8,7 +8,7 @@ use oneclient_common::domain::{ContentType, GameLoader, ProviderId};
 use oneclient_content::bundles::{BundleFile, FileUpdateStatus};
 use oneclient_content::packages::types::{PackageBody, ProjectDetail};
 use oneclient_content::packages::{
-    CachedPackageMeta, LinkedArtifactInfo, LiveSync, PackageStore, SearchFilters,
+    CachedPackageMeta, LinkedArtifactInfo, LiveSync, ModLookup, PackageStore, SearchFilters,
 };
 use oneclient_core::game::FolderPack;
 use oneclient_core::{BrowserPackageUpdate, Cluster, LauncherState};
@@ -587,6 +587,9 @@ pub(super) async fn run(
             clusters_changed(state);
             for row in &report.imported {
                 out.line(format!("Added {}", bold(&row.file_name)));
+            }
+            if report.filed_as_packs > 0 {
+                out.line(dim("Packs were added as packs, not mods"));
             }
             for (path, err) in &report.failed {
                 out.error(format!(
@@ -1399,7 +1402,7 @@ async fn add_one(
 ) -> anyhow::Result<()> {
     let (id, provider, version_id) = if mod_id {
         let found = find_cluster(state, cluster).await?;
-        let target = oneclient_content::packages::find_mod_for_cluster(
+        let target = match oneclient_content::packages::find_mod_for_cluster(
             state.services.packages.get(ProviderId::Modrinth)?,
             &id,
             None,
@@ -1408,12 +1411,13 @@ async fn add_one(
             &state.services.content(),
         )
         .await?
-        .with_context(|| {
-            format!(
+        {
+            ModLookup::Found(target) => target,
+            ModLookup::NoVersion { .. } => bail!(
                 "no version of {id} for {}'s Minecraft version and loader is on Modrinth",
                 found.name
-            )
-        })?;
+            ),
+        };
         (
             target.project_id,
             ProviderId::Modrinth,

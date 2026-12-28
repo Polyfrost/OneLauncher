@@ -210,7 +210,7 @@ pub enum ClusterCommand {
         /// Cluster to copy from
         #[arg(long)]
         from: String,
-        /// Also copy the config folder
+        /// Also copy settings missing from the target: options files, servers.dat, hotbar.nbt and the config folder
         #[arg(long)]
         configs: bool,
         /// Only show what would be copied

@@ -2,4 +2,4 @@
 default: minor
 ---
 
-# Show the current server in Discord Rich Presence
+# Show the public server you are playing on in Discord Rich Presence

@@ -80,6 +80,8 @@ pub fn use_open_level(level: u8) {
 pub struct OverlayPopup {
     children: Vec<Element>,
     on_close: Option<EventHandler<()>>,
+    on_key_down: Option<EventHandler<Event<KeyboardEventData>>>,
+    a11y_label: Option<String>,
     position: Position,
     backdrop: bool,
     overlay_level: u8,
@@ -97,6 +99,8 @@ impl OverlayPopup {
         Self {
             children: Vec::new(),
             on_close: None,
+            on_key_down: None,
+            a11y_label: None,
             position: Position::new_global().top(0.).left(0.),
             backdrop: true,
             overlay_level: OVERLAY_BASE_LEVEL,
@@ -125,6 +129,19 @@ impl OverlayPopup {
 
     pub fn on_close(mut self, on_close: impl Into<EventHandler<()>>) -> Self {
         self.on_close = Some(on_close.into());
+        self
+    }
+
+    pub fn on_key_down(
+        mut self,
+        handler: impl Into<EventHandler<Event<KeyboardEventData>>>,
+    ) -> Self {
+        self.on_key_down = Some(handler.into());
+        self
+    }
+
+    pub fn a11y_label(mut self, label: impl Into<String>) -> Self {
+        self.a11y_label = Some(label.into());
         self
     }
 }
@@ -187,6 +204,10 @@ impl Component for OverlayPopup {
                     .a11y_auto_focus(true)
                     .a11y_role(AccessibilityRole::Dialog)
                     .a11y_builder(|node| node.set_modal())
+                    .map(self.a11y_label.clone(), |rect, label| rect.a11y_alt(label))
+                    .map(self.on_key_down.clone(), |rect, handler| {
+                        rect.on_key_down(move |event| handler.call(event))
+                    })
                     .layer(Layer::OverlayLevel(self.overlay_level))
                     .on_pointer_press(|e: Event<PointerEventData>| e.stop_propagation())
                     .on_global_key_down(move |e: Event<KeyboardEventData>| {

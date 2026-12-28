@@ -544,6 +544,7 @@ async fn import_external(
 
         let mut choices = ImportChoices {
             move_files,
+            improve,
             ..ImportChoices::default()
         };
         choices.skip.extend(unpublished);
@@ -645,7 +646,7 @@ async fn import_external(
         }
         if let Some(major) = report.jvm_args_dropped_for {
             out.line(dim(format!(
-                "  Java {major} could not be set up, so its JVM arguments were left out"
+                "  JVM arguments written for Java {major} were left out, as it no longer uses it"
             )));
         }
 

@@ -57,8 +57,8 @@ pub use migration::launchers::{
     ImportAlternative, ImportChoices, InstanceArchive, ScreenedInstance, UnpublishedCheck,
     UnpublishedFile, alternative_version_id, detect_all as detect_external_launchers,
     detect_folder as detect_external_folder, discard_instance_archive, find_unpublished_mods,
-    import_instance as import_external_instance, instance_mods_stamp, is_instance_archive,
-    open_instance_archive, same_folder as same_external_folder,
+    import_instance as import_external_instance, import_world_zip, instance_mods_stamp,
+    is_instance_archive, open_instance_archive, same_folder as same_external_folder,
     screen_instances as screen_external_instances, screen_modpack_file, sweep_instance_archives,
 };
 pub use migration::{
@@ -78,7 +78,8 @@ pub use oneclient_cluster::screenshots::{
 };
 pub use oneclient_cluster::worlds::{
     DataPackInfo, LEVEL_DAT, PackIcon, WORLD_ICON, WorldInfo, WorldsError, add_world_datapacks,
-    delete_world, delete_world_datapack, list_cluster_worlds, list_world_datapacks, world_size,
+    delete_world, delete_world_datapack, is_world_zip, list_cluster_worlds, list_world_datapacks,
+    world_size,
 };
 pub use oneclient_content::bundles::{
     ApplyBundleUpdatesResult, BUNDLE_APPLY_BUDGET, Bundle, BundleArchive, BundleError, BundleFile,

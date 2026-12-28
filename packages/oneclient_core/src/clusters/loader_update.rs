@@ -80,6 +80,9 @@ pub async fn set_loader_version(
     if skipped {
         set_loader_update_policy(state, cluster_id, PackageUpdateMode::Skip).await?;
     }
+    let db = &state.services.db;
+    let previous_pick = flag_dao::get(db, cluster_id, ClusterFlag::LoaderPick).await?;
+    flag_dao::set(db, cluster_id, ClusterFlag::LoaderPick, Some(&version)).await?;
     let cluster = match state
         .clusters
         .update(cluster_id, ClusterUpdate::default().loader_version(version))
@@ -87,17 +90,26 @@ pub async fn set_loader_version(
     {
         Ok(cluster) => cluster,
         Err(err) => {
+            flag_dao::set(
+                db,
+                cluster_id,
+                ClusterFlag::LoaderPick,
+                previous_pick.as_deref(),
+            )
+            .await?;
             if skipped {
                 set_loader_update_policy(state, cluster_id, PackageUpdateMode::Automatic).await?;
             }
             return Err(err.into());
         }
     };
-    if skipped
-        && matches!(available_loader_update(state, &cluster).await, Ok(None))
-        && state.clusters.get(cluster_id).await?.mc_loader_version == cluster.mc_loader_version
-    {
+    let no_newer = matches!(available_loader_update(state, &cluster).await, Ok(None))
+        && state.clusters.get(cluster_id).await?.mc_loader_version == cluster.mc_loader_version;
+    if skipped && no_newer {
         set_loader_update_policy(state, cluster_id, PackageUpdateMode::Automatic).await?;
+        if matches!(cluster.mc_loader, GameLoader::Fabric | GameLoader::Ornithe) {
+            flag_dao::clear(db, cluster_id, ClusterFlag::LoaderPick).await?;
+        }
     }
     Ok(cluster)
 }

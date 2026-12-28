@@ -7,7 +7,7 @@ use oneclient_core::versions::VersionArts;
 use freya::query::QueriesStorage;
 
 use super::use_versions;
-use super::versions::{VersionArtsKeys, VersionArtsQuery, use_version_arts};
+use super::versions::{VersionArtsKeys, VersionArtsQuery, VersionsMetadataQuery, use_version_arts};
 
 pub fn pick_version_metadata(
     list: &[VersionMetadata],
@@ -85,6 +85,13 @@ pub fn use_version_art(major: Option<u32>, key: Option<VersionKey>) -> VersionAr
 
 pub async fn refresh_version_art_gallery() {
     QueriesStorage::<VersionArtsQuery>::invalidate_matching(VersionArtsKeys).await;
+}
+
+pub async fn invalidate_version_queries() {
+    tokio::join!(
+        QueriesStorage::<VersionsMetadataQuery>::invalidate_all(),
+        QueriesStorage::<VersionArtsQuery>::invalidate_all(),
+    );
 }
 
 pub fn use_version_art_gallery() -> Vec<String> {

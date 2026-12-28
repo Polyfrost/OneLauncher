@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 use futures_util::StreamExt;
 use oneclient_events::{EventBus, GroupedProgressChild, TaskPhase};
 use polyio::{Checksum, ChecksumStream, normalize_hash};
-use reqwest::header::{ACCEPT_RANGES, CONTENT_RANGE, RANGE};
+use reqwest::header::{ACCEPT_RANGES, CONTENT_RANGE, HeaderMap, RANGE};
 use reqwest::{Method, StatusCode};
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 
@@ -58,8 +58,13 @@ fn worth_resuming(err: &reqwest::Error) -> bool {
         && crate::error::classify_network_failure(err) == crate::error::NetworkFailure::Generic
 }
 
-fn file_request(url: &str, range: Option<(u64, u64)>) -> Result<HttpRequest, RequestError> {
+fn file_request(
+    url: &str,
+    headers: &HeaderMap,
+    range: Option<(u64, u64)>,
+) -> Result<HttpRequest, RequestError> {
     let mut request = reqwest::Request::new(Method::GET, url.parse()?);
+    request.headers_mut().extend(headers.clone());
     if let Some((start, end)) = range {
         request
             .headers_mut()
@@ -104,11 +109,36 @@ pub async fn matches_on_disk(path: &Path, expected_sha1: &str) -> bool {
 
 /// `dest` is only created once the hash matches so a failed attempt leaves
 /// nothing behind for a later `exists()` check to trip over
-#[tracing::instrument(level = "debug", skip(client, events, notify), fields(%url))]
 pub async fn download_verified(
     client: &RequestClient,
     events: &EventBus,
     url: &str,
+    dest: &Path,
+    expected: Option<&Checksum>,
+    expected_size: u64,
+    notify: Option<ResponseNotifyOptions>,
+) -> Result<(), RequestError> {
+    download_verified_with_headers(
+        client,
+        events,
+        url,
+        &HeaderMap::new(),
+        dest,
+        expected,
+        expected_size,
+        notify,
+    )
+    .await
+}
+
+/// [`download_verified`] with extra headers sent on every request for the file
+#[allow(clippy::too_many_arguments)]
+#[tracing::instrument(level = "debug", skip(client, events, headers, notify), fields(%url))]
+pub async fn download_verified_with_headers(
+    client: &RequestClient,
+    events: &EventBus,
+    url: &str,
+    headers: &HeaderMap,
     dest: &Path,
     expected: Option<&Checksum>,
     expected_size: u64,
@@ -131,6 +161,7 @@ pub async fn download_verified(
             client,
             events,
             url,
+            headers,
             dest,
             expected,
             expected_size,
@@ -163,6 +194,7 @@ async fn download_attempt(
     client: &RequestClient,
     events: &EventBus,
     url: &str,
+    headers: &HeaderMap,
     dest: &Path,
     expected: Option<&Checksum>,
     expected_size: u64,
@@ -175,14 +207,14 @@ async fn download_attempt(
     }
 
     let started = Instant::now();
-    let response = client.send(file_request(url, None)?).await?;
+    let response = client.send(file_request(url, headers, None)?).await?;
     let version = response.version();
     let remote = response.remote_addr();
 
     // Without this an error body is written to disk under the requested file's name
     let status = response.status();
     if !status.is_success() {
-        let bytes = response.bytes().await?;
+        let bytes = response.bytes().await.unwrap_or_default();
         return Err(RequestError::HttpStatus {
             status: status.as_u16(),
             url: url.to_string(),
@@ -201,7 +233,7 @@ async fn download_attempt(
             .is_some_and(|value| value.as_bytes().eq_ignore_ascii_case(b"bytes"))
     {
         return download_ranged(
-            client, events, url, dest, expected, length, response, notify,
+            client, events, url, headers, dest, expected, length, response, notify,
         )
         .await;
     }
@@ -295,6 +327,7 @@ async fn download_ranged(
     client: &RequestClient,
     events: &EventBus,
     url: &str,
+    headers: &HeaderMap,
     dest: &Path,
     expected: &Checksum,
     length: u64,
@@ -331,7 +364,8 @@ async fn download_ranged(
             .map(|(start, end)| {
                 let first = if start == 0 { probe.take() } else { None };
                 download_part(
-                    client, events, url, &tmp, start, end, length, &received, first, notify,
+                    client, events, url, headers, &tmp, start, end, length, &received, first,
+                    notify,
                 )
             });
         futures_util::future::try_join_all(parts).await?;
@@ -410,6 +444,7 @@ async fn download_part(
     client: &RequestClient,
     events: &EventBus,
     url: &str,
+    headers: &HeaderMap,
     tmp: &Path,
     start: u64,
     end: u64,
@@ -439,7 +474,7 @@ async fn download_part(
             Some(response) => response,
             None => {
                 let response = match client
-                    .send(file_request(url, Some((start + got, end)))?)
+                    .send(file_request(url, headers, Some((start + got, end)))?)
                     .await
                 {
                     Ok(response) => response,
@@ -578,11 +613,52 @@ pub async fn fetch_verified(
     expected_sha1: &str,
     progress: Option<GroupedProgressChild>,
 ) -> Result<Vec<u8>, RequestError> {
+    let mut attempt = 1;
+    let bytes = loop {
+        match fetch_attempt(client, events, url, expected_sha1, progress.as_ref()).await {
+            Ok(bytes) => break bytes,
+            Err(err) if attempt < MAX_DOWNLOAD_ATTEMPTS && worth_retrying(&err) => {
+                tracing::warn!(attempt, %url, "fetch failed, retrying: {err}");
+                tokio::time::sleep(retry_delay(attempt)).await;
+                attempt += 1;
+            }
+            Err(err) => return Err(err),
+        }
+    };
+
+    if let Some(child) = progress {
+        child.finish();
+    }
+
+    Ok(bytes)
+}
+
+async fn fetch_attempt(
+    client: &RequestClient,
+    events: &EventBus,
+    url: &str,
+    expected_sha1: &str,
+    progress: Option<&GroupedProgressChild>,
+) -> Result<Vec<u8>, RequestError> {
+    if let Some(child) = progress {
+        child.set_phase(TaskPhase::Downloading);
+    }
+
     let request = reqwest::Request::new(Method::GET, url.parse()?);
     let response = client.send(request).await?;
 
+    let status = response.status();
+    if !status.is_success() {
+        let bytes = response.bytes().await.unwrap_or_default();
+        return Err(RequestError::HttpStatus {
+            status: status.as_u16(),
+            url: url.to_string(),
+            snippet: crate::error::body_snippet(&bytes),
+        });
+    }
+
     let options = ResponseOptions {
-        notify: progress.clone().map(ResponseNotifyOptions::grouped),
+        notify: progress.cloned().map(ResponseNotifyOptions::grouped),
     };
     let stream = response.stream(options, events).await?;
 
@@ -592,7 +668,7 @@ pub async fn fetch_verified(
         bytes.extend_from_slice(&chunk?);
     }
 
-    if let Some(child) = &progress {
+    if let Some(child) = progress {
         child.set_phase(TaskPhase::Verifying);
     }
 
@@ -603,10 +679,6 @@ pub async fn fetch_verified(
             expected: expected_sha1.to_string(),
             actual,
         });
-    }
-
-    if let Some(child) = progress {
-        child.finish();
     }
 
     Ok(bytes)
@@ -1008,6 +1080,7 @@ mod tests {
             &client,
             &events,
             &url,
+            &HeaderMap::new(),
             &dest,
             Some(&expected),
             0,
@@ -1082,6 +1155,90 @@ mod tests {
         format!("http://{addr}/big.jar")
     }
 
+    /// Cuts the body off halfway on the first `drops` connections
+    async fn serve_cutting_off_first(body: Arc<Vec<u8>>, drops: usize) -> String {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let served = Arc::new(AtomicUsize::new(0));
+        tokio::spawn(async move {
+            while let Ok((socket, _)) = listener.accept().await {
+                let body = body.clone();
+                let cut = served.fetch_add(1, Ordering::Relaxed) < drops;
+                tokio::spawn(async move {
+                    let mut reader = BufReader::new(socket);
+                    loop {
+                        let mut line = String::new();
+                        if reader.read_line(&mut line).await.unwrap_or(0) == 0 {
+                            return;
+                        }
+                        if line.trim_end().is_empty() {
+                            break;
+                        }
+                    }
+                    let mut socket = reader.into_inner();
+                    let head = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = socket.write_all(head.as_bytes()).await;
+                    let end = if cut { body.len() / 2 } else { body.len() };
+                    let _ = socket.write_all(&body[..end]).await;
+                });
+            }
+        });
+        format!("http://{addr}/meta.json")
+    }
+
+    fn test_events() -> EventBus {
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        EventBus::new(tx)
+    }
+
+    #[tokio::test]
+    async fn a_json_body_cut_off_mid_read_is_fetched_again() {
+        let body = Arc::new(br#"{"id":"26.3","assets":"30"}"#.to_vec());
+        let url = serve_cutting_off_first(body, 2).await;
+        let client = RequestClient::new(crate::config::NetConfig::default()).unwrap();
+
+        let value: serde_json::Value = client
+            .send_as(reqwest::Request::new(Method::GET, url.parse().unwrap()))
+            .await
+            .unwrap();
+
+        assert_eq!(value["id"], "26.3");
+    }
+
+    #[tokio::test]
+    async fn a_cut_off_post_body_is_not_sent_again() {
+        let url = serve_cutting_off_first(Arc::new(br#"{"ok":true}"#.to_vec()), 1).await;
+        let client = RequestClient::new(crate::config::NetConfig::default()).unwrap();
+
+        let result = client
+            .send_as::<serde_json::Value>(reqwest::Request::new(Method::POST, url.parse().unwrap()))
+            .await;
+
+        assert!(result.is_err());
+    }
+
+    #[tokio::test]
+    async fn a_verified_fetch_cut_off_mid_read_is_fetched_again() {
+        let body: Arc<Vec<u8>> = Arc::new((0..64 * 1024).map(|i| (i % 251) as u8).collect());
+        let url = serve_cutting_off_first(body.clone(), 2).await;
+        let client = RequestClient::new(crate::config::NetConfig::default()).unwrap();
+
+        let fetched = fetch_verified(
+            &client,
+            &test_events(),
+            &url,
+            &polyio::sha1_bytes(&body),
+            None,
+        )
+        .await
+        .unwrap();
+
+        assert!(fetched == *body);
+    }
+
     #[tokio::test]
     async fn a_dropped_connection_resumes_instead_of_restarting() {
         let body: Arc<Vec<u8>> = Arc::new(
@@ -1142,6 +1299,7 @@ mod tests {
         let addr = listener.local_addr().unwrap();
         drop(listener);
 
+        crate::install_crypto_provider();
         let err = reqwest::Client::new()
             .get(format!("http://{addr}/"))
             .send()

@@ -342,6 +342,7 @@ impl EventPump {
         }
 
         if sync_complete {
+            spawn_global(crate::hooks::invalidate_version_queries());
             self.station
                 .write_channel(AppChannel::Launcher)
                 .launcher

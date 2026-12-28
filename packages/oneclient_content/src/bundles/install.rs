@@ -1913,9 +1913,6 @@ pub async fn import_local_files_live(
     switch_on: bool,
     ctx: &ContentCtx,
 ) -> ContentResult<(LocalImportReport, bool)> {
-    if !switch_on {
-        link_switched_off_packs(files, cluster_id, ctx).await?;
-    }
     let report = PackageStore::import_local_files(files, cluster_id, ctx).await?;
 
     let mut deferred = false;
@@ -1934,45 +1931,6 @@ pub async fn import_local_files_live(
     }
 
     Ok((report, deferred))
-}
-
-/// A new link starts switched on, and one switched-on link puts a shared pack
-/// back for every instance. Packs that are off everywhere get their link here,
-/// switched off, which the import then keeps
-async fn link_switched_off_packs(
-    files: &[(PathBuf, ContentType)],
-    cluster_id: i64,
-    ctx: &ContentCtx,
-) -> ContentResult<()> {
-    let Some(sharing) = global_sharing_scope(cluster_id, ctx).await? else {
-        return Ok(());
-    };
-
-    for content_type in [ContentType::ResourcePack, ContentType::Shader] {
-        let mut off =
-            artifact_dao::list_global_artifacts(&ctx.db, content_type as i64, &sharing).await?;
-        off.retain(|pack| pack.enabled == 0);
-        if off.is_empty() {
-            continue;
-        }
-
-        for (path, _) in files.iter().filter(|(_, kind)| *kind == content_type) {
-            // The import reports a file it cannot read
-            let Ok(hash) = polyio::sha1_file(path).await else {
-                continue;
-            };
-            let hash = polyio::normalize_hash(&hash);
-            let Some(pack) = off.iter().find(|pack| pack.hash == hash) else {
-                continue;
-            };
-            artifact_dao::link_cluster_artifact(&ctx.db, cluster_id, &hash, &pack.file_name)
-                .await?;
-            artifact_dao::update_cluster_artifact(&ctx.db, cluster_id, &hash, &pack.file_name, 0)
-                .await?;
-        }
-    }
-
-    Ok(())
 }
 
 async fn off_in_any_sharing(cluster_id: i64, hash: &str, ctx: &ContentCtx) -> ContentResult<bool> {

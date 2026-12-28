@@ -2,9 +2,7 @@
 
 use oneclient_common::domain::{ContentType, GameLoader};
 use oneclient_common::paths;
-use oneclient_content::bundles::{
-    import_local_files_live, remove_artifact_from_cluster, set_artifact_enabled_to,
-};
+use oneclient_content::bundles::{import_local_files_live, set_artifact_enabled_to};
 use oneclient_content::packages::PackageStore;
 use oneclient_content::packages::store::manifest;
 use oneclient_core::clusters::{
@@ -594,7 +592,7 @@ async fn a_dropped_copy_of_a_switched_off_pack_is_left_alone() {
 }
 
 #[tokio::test]
-async fn importing_a_pack_another_instance_switched_off_keeps_it_off_until_added_by_hand() {
+async fn adding_a_pack_another_instance_switched_off_by_hand_puts_it_back() {
     let _shared_dir = SHARED_DIR.lock().await;
     let state = oneclient_core::dev::ephemeral_state().await.unwrap();
     let global = state.settings.read().global_game_settings.clone();
@@ -643,19 +641,6 @@ async fn importing_a_pack_another_instance_switched_off_keeps_it_off_until_added
     launch().await;
     assert!(!placed.exists());
 
-    let (report, _) = import_local_files_live(&files, second.id, false, &ctx)
-        .await
-        .unwrap();
-    assert_eq!(report.imported.len(), 1);
-    assert_eq!(enabled(first.id, &hash).await, Some(0));
-    assert_eq!(enabled(second.id, &hash).await, Some(0));
-    assert!(!placed.exists(), "it is not put in the running game");
-    launch().await;
-    assert!(!placed.exists(), "it stays out at the next launch");
-
-    remove_artifact_from_cluster(second.id, &hash, false, &ctx)
-        .await
-        .unwrap();
     import_local_files_live(&files, second.id, true, &ctx)
         .await
         .unwrap();

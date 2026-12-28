@@ -1,7 +1,7 @@
 name: Windows checks (test only)
 on:
   push:
-    branches: [support/test-windows-checks]
+    branches: [support/test-tls-rework]
 permissions:
   contents: read
 jobs:
@@ -11,7 +11,6 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { name: main, ref: main }
           - { name: fix, ref: support/tls-extra-roots }
     name: tls ${{ matrix.name }}
     env:
@@ -35,7 +34,7 @@ jobs:
               let mut bad = 0;
               for url in ["https://cdn.modrinth.com/", "https://plus.polyfrost.org/", "https://piston-meta.mojang.com/mc/game/version_manifest_v2.json"] {
                   match c.http().get(url).send().await {
-                      Ok(r) => println!("OK {url} {}", r.status()),
+                      Ok(r) => println!("OK {url} {} {:?}", r.status(), r.version()),
                       Err(e) => { bad += 1; println!("ERR {url} {e:?}") }
                   }
               }
@@ -43,6 +42,9 @@ jobs:
           }
           R
           cargo test --locked -p oneclient_net --test live_tls --no-run
+      - name: Live, stock Windows
+        shell: bash
+        run: cargo test --locked -p oneclient_net --test live_tls -- --nocapture
       - name: Remove Starfield G2 and turn off root updates
         shell: pwsh
         run: |
@@ -60,94 +62,3 @@ jobs:
         shell: bash
         run: cargo test --locked -p oneclient_net --test live_tls -- --nocapture
 
-  lwjgl:
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - { v: 3.3.3, arch: arm64, vc: arm64, os: windows-11-arm, suffix: '-arm64', build: true }
-    name: lwjgl ${{ matrix.v }} ${{ matrix.arch }}
-    runs-on: ${{ matrix.os }}
-    env:
-      V: ${{ matrix.v }}
-      ARCH: ${{ matrix.arch }}
-      SUFFIX: ${{ matrix.suffix }}
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
-      - uses: actions/setup-java@v4
-        with: { distribution: '${{ matrix.arch == ''arm64'' && ''microsoft'' || ''zulu'' }}', java-version: '${{ matrix.arch == ''x86'' && ''17'' || ''21'' }}', architecture: '${{ matrix.arch == ''arm64'' && ''aarch64'' || matrix.arch }}' }
-      - name: Fetch stock DLL
-        shell: bash
-        run: |
-          mkdir -p w/stock w/patched w/rebuilt w/n && cd w
-          b=https://repo1.maven.org/maven2/org/lwjgl/lwjgl/$V
-          curl -sfL -o lwjgl.jar $b/lwjgl-$V.jar
-          curl -sfL -o n.jar $b/lwjgl-$V-natives-windows$SUFFIX.jar
-          (cd n && jar xf ../n.jar)
-          cp "$(find n -name 'lwjgl.dll' | head -1)" stock/lwjgl.dll
-          sha1sum stock/lwjgl.dll
-          javac -d . ../ci-test/Churn.java
-      - name: Fetch LWJGL source
-        if: matrix.build
-        shell: bash
-        run: |
-          git clone -q --depth 1 -b $V https://github.com/LWJGL/lwjgl3 w/src
-          cd w/src
-          git fetch -q --depth 2 origin 9a485c17d5435273f940f1102e07a3fb2e58b167
-          git diff 9a485c17d5435273f940f1102e07a3fb2e58b167^ 9a485c17d5435273f940f1102e07a3fb2e58b167 > ../fix.patch
-          curl -sfL -o ../libffi.lib https://build.lwjgl.org/stable/windows/$ARCH/core/libffi.lib
-          if [ $ARCH = x86 ]; then
-            { echo "LIBRARY lwjgl.dll"; echo EXPORTS; cat modules/lwjgl/core/src/main/c/*.c modules/lwjgl/core/src/generated/c/*.c modules/lwjgl/core/src/generated/c/windows/*.c modules/lwjgl/jawt/src/generated/c/*.c | grep -E 'JNICALL +JavaCritical_\w+ *\(' | sed -E 's/^.*JNICALL +([A-Za-z0-9_]+) *\(.*/    \1/' | sort -u; } > ../lwjgl.def
-          fi
-      - name: Build, unpatched and patched
-        if: matrix.build
-        shell: cmd
-        run: |
-          for /f "usebackq delims=" %%i in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -property installationPath`) do call "%%i\VC\Auxiliary\Build\vcvarsall.bat" ${{ matrix.vc }}
-          cd w\src
-          call ..\..\ci-test\build.cmd rebuilt || exit /b 1
-          git apply ..\fix.patch || exit /b 1
-          git diff --stat
-          call ..\..\ci-test\build.cmd patched || exit /b 1
-          for %%d in (stock rebuilt patched) do dumpbin /nologo /exports ..\%%d\lwjgl.dll > ..\%%d.exp
-      - name: Compare exports
-        if: matrix.build
-        shell: bash
-        run: |
-          cd w
-          for d in stock rebuilt patched; do grep -oE '_?Java(Critical)?_\w+(@[0-9]+)?|JNI_On\w+' $d.exp | sort -u > $d.names; wc -l $d.names; done
-          diff stock.names patched.names && echo "exports identical"
-          sha256sum */lwjgl.dll
-      - name: Smoke patched DLL with stock jar
-        if: matrix.build
-        shell: bash
-        run: |
-          cd w && javac -cp lwjgl.jar -d . ../ci-test/Smoke.java
-          for d in stock patched; do java -Dorg.lwjgl.librarypath=$d -Dorg.lwjgl.system.allocator=system -Dorg.lwjgl.util.Debug=true -Dorg.lwjgl.util.DebugLoader=true -cp "lwjgl.jar;." Smoke; done
-      - name: Thread churn during load
-        shell: pwsh
-        run: |
-          cd w
-          foreach ($d in 'stock','rebuilt','patched') {
-            if (-not (Test-Path "$d/lwjgl.dll")) { continue }
-            $codes = @{}
-            foreach ($i in 1..25) {
-              $dll = (Resolve-Path "$d/lwjgl.dll").Path
-              $proc = Start-Process java -ArgumentList '-cp','.','Churn',"`"$dll`"" -NoNewWindow -PassThru -RedirectStandardOutput run.log -RedirectStandardError err.log
-              $null = $proc.Handle
-              if ($proc.WaitForExit(20000)) { $c = '0x{0:x8}' -f $proc.ExitCode } else { $proc.Kill($true); $proc.WaitForExit(); $c = 'hang' }
-              $codes[$c] = 1 + $codes[$c]
-              if ($c -ne '0x00000000' -and -not (Test-Path "$d.first.log")) { Copy-Item run.log "$d.first.log" }
-            }
-            "RESULT $env:V $env:ARCH $d : " + (($codes.GetEnumerator() | ForEach-Object { "$($_.Key) x$($_.Value)" }) -join ', ')
-          }
-          Get-ChildItem *.first.log | ForEach-Object { $_.Name; Get-Content $_ -TotalCount 12 }
-          Start-Sleep 5
-          Get-WinEvent -FilterHashtable @{LogName='Application'; Id=1000} -MaxEvents 200 -ErrorAction SilentlyContinue | Where-Object { $_.Properties[0].Value -like 'java*' } | Group-Object { "WER $($_.Properties[3].Value) code $($_.Properties[6].Value) offset $($_.Properties[7].Value)" } | ForEach-Object { "$($_.Count) $($_.Name)" }
-          Get-ChildItem hs_err*.log -ErrorAction SilentlyContinue | ForEach-Object { (Select-String -Path $_ -Pattern '^# C  |^# J |^# V ' | Select-Object -First 1).Line } | Group-Object | ForEach-Object { "$($_.Count) hs_err $($_.Name)" }
-          exit 0
-      - uses: actions/upload-artifact@v4
-        if: matrix.build
-        with:
-          name: lwjgl-${{ matrix.v }}-${{ matrix.arch }}-dllmain-backport
-          path: w/patched/lwjgl.dll

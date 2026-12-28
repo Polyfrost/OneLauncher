@@ -80,6 +80,24 @@ pub fn tf(key: &'static str, args: &[&dyn Display]) -> String {
     format_placeholders(t(key), args)
 }
 
+pub fn key_of(text: &str) -> Option<&'static str> {
+    EN_US
+        .iter()
+        .filter(|(key, source)| *source == text || t(key) == text)
+        .map(|(key, _)| key.as_str())
+        .min()
+}
+
+pub fn fits(template: &str, text: &str) -> bool {
+    let filled = format_placeholders(template, &[&'\0']);
+    match filled.split_once('\0') {
+        Some((before, after)) => text
+            .strip_prefix(before)
+            .is_some_and(|rest| rest.ends_with(after)),
+        None => filled == text,
+    }
+}
+
 pub fn format_placeholders(template: &str, args: &[&dyn Display]) -> String {
     let mut out = String::with_capacity(template.len());
     let mut rest = template;

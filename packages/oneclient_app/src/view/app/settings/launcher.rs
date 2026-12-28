@@ -29,6 +29,7 @@ impl Component for SettingsLauncher {
         let settings = use_settings_snapshot().settings;
         let defaults = LauncherSettings::default();
         let dispatch = use_dispatch();
+        let restore_dispatch = dispatch.clone();
 
         let discord_rpc = use_state({
             let v = settings.discord_enabled;
@@ -123,6 +124,23 @@ impl Component for SettingsLauncher {
             })
             .text(t("oneclient.settings.launcher.terms.review"));
 
+        let silenced = &settings.silenced_notifications;
+        let silenced_rows = silenced.iter().map(|id| {
+            let restore = id.clone();
+            let actions = restore_dispatch.clone();
+            settings_row(
+                IconType::VolumeX,
+                crate::notifications::silenced_label(id),
+                t("oneclient.settings.launcher.silenced.row"),
+                Button::new()
+                    .secondary()
+                    .small()
+                    .on_press(move |_| actions.restore_notification(&restore))
+                    .text(t("oneclient.settings.launcher.silenced.restore")),
+            )
+            .into_element()
+        });
+
         settings_page()
             .child(section_header(t(
                 "oneclient.settings.launcher.section.general",
@@ -212,6 +230,18 @@ impl Component for SettingsLauncher {
                     defaults.show_tray_icon,
                 ),
             ))
+            .child(section_header(t(
+                "oneclient.settings.launcher.section.notifications",
+            )))
+            .maybe(silenced.is_empty(), |el| {
+                el.child(settings_row(
+                    IconType::VolumeX,
+                    t("oneclient.settings.launcher.silenced.title"),
+                    t("oneclient.settings.launcher.silenced.description"),
+                    rect(),
+                ))
+            })
+            .children(silenced_rows)
             .child(section_header(t(
                 "oneclient.settings.launcher.section.folders",
             )))
@@ -665,6 +695,17 @@ inventory::submit! {
         title: "oneclient.settings.launcher.tray_icon.title",
         description: "oneclient.settings.launcher.tray_icon.description",
         keywords: &["tray", "system tray", "menu bar", "icon"],
+        route: Route::SettingsLauncher {},
+    }
+}
+
+inventory::submit! {
+    SearchItem {
+        id: "launcher.silenced",
+        icon: IconType::VolumeX,
+        title: "oneclient.settings.launcher.silenced.title",
+        description: "oneclient.settings.launcher.silenced.description",
+        keywords: &["notifications", "silence", "mute", "toast", "restore"],
         route: Route::SettingsLauncher {},
     }
 }

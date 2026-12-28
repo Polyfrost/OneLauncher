@@ -12,6 +12,8 @@ mod minecraft;
 mod storage;
 mod theme_editor;
 
+use std::borrow::Cow;
+
 use freya::prelude::*;
 
 pub use accounts::SettingsAccounts;
@@ -52,7 +54,7 @@ pub fn section_header(text: &'static str) -> impl IntoElement {
 
 pub fn settings_row(
     icon: IconType,
-    title: &'static str,
+    title: impl Into<Cow<'static, str>>,
     description: impl Into<String>,
     trailing: impl IntoElement,
 ) -> impl IntoElement {
@@ -87,7 +89,7 @@ enum RowTone {
 
 fn settings_row_inner(
     icon: IconType,
-    title: &'static str,
+    title: impl Into<Cow<'static, str>>,
     description: impl Into<String>,
     trailing: impl IntoElement,
     tone: RowTone,

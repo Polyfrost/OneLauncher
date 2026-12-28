@@ -24,6 +24,7 @@ const HIDDEN: &[&str] = &[
     "microsoft_java_migrated",
     "seen_changelog_version",
     "acknowledged_disable_warnings",
+    "silenced_notifications",
 ];
 
 const OWNED: &[(&str, &str)] = &[

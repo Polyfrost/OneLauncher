@@ -178,6 +178,7 @@ pub enum IconType {
     Terminal,
     Trash01,
     Users01,
+    VolumeX,
     XClose,
     X,
 }

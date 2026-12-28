@@ -30,3 +30,7 @@ jobs:
       - name: Bundle update tests
         if: ${{ !cancelled() }}
         run: cargo test --locked --no-fail-fast -p oneclient_core --test bundle_updates
+
+      - name: Discord status tests
+        if: ${{ !cancelled() }}
+        run: cargo test --locked --no-fail-fast -p oneclient_discord

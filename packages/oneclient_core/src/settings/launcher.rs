@@ -77,6 +77,7 @@ pub struct LauncherSettings {
     pub show_tray_icon: bool,
     pub dynamic_background_enabled: bool,
     pub start_maximized: bool,
+    pub hide_title_bar_buttons: bool,
     /// Windows only: `None` detects whether the GPU needs the frame-style workaround,
     /// `Some(true)`/`Some(false)` forces it on or off
     pub window_frame_fix: Option<bool>,
@@ -163,6 +164,7 @@ impl Default for LauncherSettings {
             show_tray_icon: true,
             dynamic_background_enabled: true,
             start_maximized: false,
+            hide_title_bar_buttons: false,
             window_frame_fix: None,
             animations_enabled: true,
             theme: "dark".to_string(),

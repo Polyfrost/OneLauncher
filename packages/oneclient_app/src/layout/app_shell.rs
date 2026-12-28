@@ -303,15 +303,14 @@ impl Component for AppHomeBackground {
         let parallax_enabled = use_settings_snapshot().settings.dynamic_background_enabled;
         let clusters_query = use_clusters();
         let active_id = use_active_cluster_id();
-        let launcher = use_launcher();
         let splash = use_splash();
 
-        // The home view is populated once these settle which releases the splash curtain
+        // The home view is populated once clusters load which releases the splash curtain
         let clusters_settled = matches!(
             &*clusters_query.read().state(),
             QueryStateData::Settled { .. }
         );
-        let home_ready = clusters_settled && !launcher.fetching;
+        let home_ready = clusters_settled;
         use_side_effect_with_deps(&home_ready, move |&ready| {
             if ready {
                 let mut flag = splash.home_ready;

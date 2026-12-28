@@ -598,11 +598,22 @@ pub async fn extract_tar_gz(
         let mut tar_archive = tokio_tar::ArchiveBuilder::new(gzip_decoder)
             .set_preserve_permissions(true)
             .build();
-        tar_archive.unpack(dest).await?;
+        tar_archive.unpack(dest).await.map_err(with_root_cause)?;
 
         Ok(())
     })
     .await
+}
+
+fn with_root_cause(err: std::io::Error) -> std::io::Error {
+    let mut cause = std::error::Error::source(&err);
+    while let Some(next) = cause.and_then(std::error::Error::source) {
+        cause = Some(next);
+    }
+    match cause {
+        Some(cause) => std::io::Error::new(err.kind(), format!("{err}: {cause}")),
+        None => err,
+    }
 }
 
 #[cfg(test)]
@@ -632,6 +643,37 @@ mod tests {
             matches!(&err, IOError::PathIOError { path, .. } if Path::new(path) == blocked),
             "{err}"
         );
+    }
+
+    #[tokio::test]
+    async fn a_blocked_tar_entry_is_named_with_the_reason() {
+        use tokio::io::AsyncWriteExt;
+
+        let dir = std::env::temp_dir().join(format!("polyio-blocked-tar-{}", std::process::id()));
+        let blocked = dir.join("out").join("java");
+        std::fs::create_dir_all(&blocked).unwrap();
+        let archive = dir.join("jdk.tar.gz");
+
+        let mut header = tokio_tar::Header::new_gnu();
+        header.set_size(4);
+        header.set_mode(0o755);
+        let mut builder = tokio_tar::Builder::new(Vec::new());
+        builder
+            .append_data(&mut header, "java", &b"java"[..])
+            .await
+            .unwrap();
+        let tar = builder.into_inner().await.unwrap();
+        let mut gzip = async_compression::tokio::write::GzipEncoder::new(Vec::new());
+        gzip.write_all(&tar).await.unwrap();
+        gzip.shutdown().await.unwrap();
+        std::fs::write(&archive, gzip.into_inner()).unwrap();
+
+        let err = extract_tar_gz(&archive, dir.join("out")).await.unwrap_err();
+        std::fs::remove_dir_all(&dir).ok();
+
+        let message = err.to_string();
+        assert!(message.contains("java`"), "{message}");
+        assert!(message.contains("(os error "), "{message}");
     }
 
     #[tokio::test]

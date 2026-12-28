@@ -97,12 +97,9 @@ pub(crate) fn spawn(client: Arc<PlusClient>) {
 }
 
 pub(crate) fn build_socket_client() -> Result<reqwest::Client, reqwest::Error> {
-    oneclient_net::install_crypto_provider();
-    let builder = oneclient_net::with_fallback_roots(reqwest::Client::builder())
+    let builder = oneclient_net::with_tls(reqwest::Client::builder(), true)
         .tcp_keepalive(Some(Duration::from_secs(15)))
         .connect_timeout(Duration::from_secs(10))
-        .http1_only()
-        .tls_backend_rustls()
         .user_agent(format!(
             "OneClient {} ({})",
             env!("CARGO_PKG_VERSION"),

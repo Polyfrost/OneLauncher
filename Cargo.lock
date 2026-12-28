@@ -5059,6 +5059,7 @@ dependencies = [
  "polyio",
  "reqwest 0.13.5",
  "rustls",
+ "rustls-platform-verifier",
  "serde",
  "serde_json",
  "thiserror 2.0.21",

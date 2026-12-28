@@ -20,6 +20,7 @@ polyio.workspace = true
 
 reqwest.workspace = true
 rustls.workspace = true
+rustls-platform-verifier.workspace = true
 webpki-root-certs.workspace = true
 tokio.workspace = true
 futures-lite.workspace = true

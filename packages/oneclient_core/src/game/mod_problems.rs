@@ -1,3 +1,4 @@
+use oneclient_content::packages::{narrow_range, outside_range};
 use oneclient_events::{CrashMod, CrashModAction, CrashModIssue, CrashModIssueKind, VersionRange};
 
 pub(crate) const MAX_PROBLEMS: usize = 256;
@@ -347,6 +348,14 @@ pub fn problem_issues(problems: &[ModProblem]) -> Vec<CrashModIssue> {
             .find(|(kind, known, _)| *kind == problem.kind && *known == key)
         {
             issue.sources.extend(source);
+            if let Some(CrashModAction::Install { range, .. }) = &mut issue.target.action
+                && let Some(wanted) = problem.wanted.as_deref().and_then(wanted_range)
+            {
+                *range = Some(match range.take() {
+                    Some(range) => narrow_range(range, wanted),
+                    None => wanted,
+                });
+            }
             continue;
         }
 
@@ -406,6 +415,18 @@ impl InstalledJar {
     }
 }
 
+fn enabling_is_no_fix(row: &CrashMod, jar: &InstalledJar, mc_version: &str) -> bool {
+    match (&row.action, &jar.version) {
+        (
+            Some(CrashModAction::Install {
+                range: Some(range), ..
+            }),
+            Some(version),
+        ) => !jar.enabled && jar.is(row) && outside_range(range, version, mc_version),
+        _ => false,
+    }
+}
+
 fn is_platform_row(row: &CrashMod) -> bool {
     ModRef {
         name: row.name.clone(),
@@ -432,7 +453,7 @@ pub(crate) fn has_unmatched_missing(issues: &[CrashModIssue]) -> bool {
         .any(|issue| issue.kind == CrashModIssueKind::Missing && is_unmatched(&issue.target))
 }
 
-pub(crate) fn attach_jar(issues: &mut [CrashModIssue], jar: &InstalledJar) {
+pub(crate) fn attach_jar(issues: &mut [CrashModIssue], jar: &InstalledJar, mc_version: &str) {
     let fill = |row: &mut CrashMod| {
         if !is_unmatched(row) || !jar.is(row) {
             return None;
@@ -447,7 +468,12 @@ pub(crate) fn attach_jar(issues: &mut [CrashModIssue], jar: &InstalledJar) {
     };
 
     for issue in issues {
-        let enabled = fill(&mut issue.target);
+        let enabled = if enabling_is_no_fix(&issue.target, jar, mc_version) {
+            issue.target.note = "Disabled, wrong version".to_string();
+            None
+        } else {
+            fill(&mut issue.target)
+        };
         if issue.kind == CrashModIssueKind::Missing {
             match enabled {
                 Some(false) => {
@@ -471,6 +497,7 @@ pub(crate) fn attach_bundled(
     issues: &mut [CrashModIssue],
     container: &InstalledJar,
     bundled: &InstalledJar,
+    mc_version: &str,
 ) {
     let container_name = container
         .name
@@ -492,7 +519,10 @@ pub(crate) fn attach_bundled(
     };
 
     for issue in issues {
-        if fill(&mut issue.target) && issue.kind == CrashModIssueKind::Missing {
+        if !enabling_is_no_fix(&issue.target, bundled, mc_version)
+            && fill(&mut issue.target)
+            && issue.kind == CrashModIssueKind::Missing
+        {
             if container.enabled {
                 issue.target.note = format!("Inside {container_name}");
                 issue.target.action = None;
@@ -513,7 +543,7 @@ pub(crate) fn attach_bundled(
 #[cfg(test)]
 pub(crate) fn attach_installed(issues: &mut [CrashModIssue], installed: &[InstalledJar]) {
     for jar in installed {
-        attach_jar(issues, jar);
+        attach_jar(issues, jar, "26.3");
     }
 }
 
@@ -572,6 +602,10 @@ pub(crate) fn without_rejected_builds(mut problems: Vec<ModProblem>) -> Vec<ModP
 #[must_use]
 pub fn wanted_range(wanted: &str) -> Option<VersionRange> {
     let wanted = wanted.trim();
+    if wanted.contains(" or version ") || wanted.contains(" or any ") {
+        return None;
+    }
+
     let open_ended = |min: Option<&str>, min_inclusive, max: Option<&str>, max_inclusive| {
         Some(VersionRange {
             min: min.map(str::to_string),
@@ -594,6 +628,15 @@ pub fn wanted_range(wanted: &str) -> Option<VersionRange> {
         };
         let ((low, low_inclusive), (high, high_inclusive)) = (bound(low), bound(high));
         return open_ended(Some(&low), low_inclusive, Some(&high), high_inclusive);
+    }
+
+    if let Some(series) = wanted
+        .strip_prefix("any ")
+        .and_then(|rest| rest.strip_suffix(".x version"))
+    {
+        let (head, last) = series.split_at(series.rfind('.').map_or(0, |dot| dot + 1));
+        let next = format!("{head}{}-", last.parse::<u64>().ok()? + 1);
+        return open_ended(Some(&format!("{series}-")), true, Some(&next), false);
     }
 
     for (prefix, inclusive) in [(">=", true), (">", false), ("<=", true), ("<", false)] {
@@ -1508,6 +1551,109 @@ mod tests {
         );
     }
 
+    const TEKST_NEEDS_POLYDIUM: &str = " - Mod 'Tekst' (tekst) 2.4.0+1.21.11 requires version 1.4.29 or \
+         later of polydium, which is missing!";
+
+    fn install(mod_id: &str, range: VersionRange) -> Option<CrashModAction> {
+        Some(CrashModAction::Install {
+            mod_id: mod_id.to_string(),
+            range: Some(range),
+        })
+    }
+
+    fn enable(hash: &str) -> Option<CrashModAction> {
+        Some(CrashModAction::Enable {
+            hash: hash.to_string(),
+        })
+    }
+
+    #[test]
+    fn a_disabled_dependency_that_is_too_old_offers_an_install() {
+        let mut issues = problem_issues(&problems_in(TEKST_NEEDS_POLYDIUM));
+        attach_installed(
+            &mut issues,
+            &[jar("old-hash", false, "Polydium", "polydium", "1.4.23")],
+        );
+
+        assert_eq!(
+            issues[0].target.action,
+            install("polydium", VersionRange::at_least("1.4.29"))
+        );
+        assert_eq!(issues[0].target.note, "Disabled, wrong version");
+    }
+
+    #[test]
+    fn a_disabled_copy_that_fits_is_found_next_to_one_that_is_too_old() {
+        let old = jar("old-hash", false, "Polydium", "polydium", "1.4.23");
+        let new = jar("new-hash", false, "Polydium", "polydium", "1.5.3");
+
+        for installed in [[old.clone(), new.clone()], [new, old]] {
+            let mut issues = problem_issues(&problems_in(TEKST_NEEDS_POLYDIUM));
+            attach_installed(&mut issues, &installed);
+
+            assert_eq!(issues[0].target.action, enable("new-hash"));
+            assert_eq!(issues[0].target.version.as_deref(), Some("1.5.3"));
+            assert_eq!(issues[0].target.note, "Disabled");
+        }
+    }
+
+    #[test]
+    fn a_disabled_dependency_with_an_unreadable_version_still_offers_an_enable() {
+        let mut issues = problem_issues(&problems_in(TEKST_NEEDS_POLYDIUM));
+        attach_installed(
+            &mut issues,
+            &[jar("dev-hash", false, "Polydium", "polydium", "dev")],
+        );
+
+        assert_eq!(issues[0].target.action, enable("dev-hash"));
+    }
+
+    #[test]
+    fn a_disabled_dependency_has_to_fit_every_mod_that_needs_it() {
+        let wants =
+            |by: &str, wanted: Option<&str>| problem(Missing, "polydium", Some(by), wanted, None);
+        let mut issues = problem_issues(&[
+            wants("Foo", None),
+            wants("Bar", Some("1.4.20 or later")),
+            wants("Tekst", Some("1.4.29 or later")),
+        ]);
+        attach_installed(
+            &mut issues,
+            &[jar("old-hash", false, "Polydium", "polydium", "1.4.23")],
+        );
+
+        assert_eq!(
+            issues[0].target.action,
+            install("polydium", VersionRange::at_least("1.4.29"))
+        );
+    }
+
+    #[test]
+    fn a_disabled_jar_with_a_nested_copy_that_is_too_old_is_not_offered() {
+        let container = jar("pack-hash", false, "Pack", "pack", "9.0");
+
+        for (version, expected) in [
+            (
+                "1.4.23",
+                install("polydium", VersionRange::at_least("1.4.29")),
+            ),
+            ("1.5.3", enable("pack-hash")),
+        ] {
+            let mut issues = problem_issues(&problems_in(TEKST_NEEDS_POLYDIUM));
+            attach_bundled(
+                &mut issues,
+                &container,
+                &InstalledJar {
+                    name: None,
+                    ..jar("pack-hash", false, "", "polydium", version)
+                },
+                "1.21.11",
+            );
+
+            assert_eq!(issues[0].target.action, expected, "{version}");
+        }
+    }
+
     #[test]
     fn an_enabled_dependency_offers_nothing() {
         let line = " - 'Iris' (iris) 1.8.0 requires any version of sodium, which is missing!";
@@ -1628,7 +1774,16 @@ mod tests {
             ),
             (">=0.29.0", Some(range(Some("0.29.0"), true, None, false))),
             ("26.3.0.0.6", Some(VersionRange::exactly("26.3.0.0.6"))),
-            ("any 1.2.x version", None),
+            (
+                "any 1.2.x version",
+                Some(range(Some("1.2-"), true, Some("1.3-"), false)),
+            ),
+            (
+                "any 1.x version",
+                Some(range(Some("1-"), true, Some("2-"), false)),
+            ),
+            ("any 1.2.x version or any 1.4.x version", None),
+            ("older than 1.2 or version 1.4 or later", None),
         ] {
             assert_eq!(wanted_range(wanted), expected, "{wanted}");
         }
@@ -1709,6 +1864,7 @@ mod tests {
                 id: Some("cloth-config".to_string()),
                 version: Some("14.0.0".to_string()),
             },
+            "26.3",
         );
 
         assert_eq!(
@@ -1741,6 +1897,7 @@ mod tests {
                 id: Some("cloth-config".to_string()),
                 version: Some("15.0.0".to_string()),
             },
+            "26.3",
         );
 
         assert_eq!(
@@ -1777,10 +1934,12 @@ mod tests {
         attach_jar(
             &mut issues,
             &jar("iris-hash", true, "Iris", "iris", "1.8.0"),
+            "26.3",
         );
         attach_jar(
             &mut issues,
             &jar("sodium-hash", false, "Sodium", "sodium", "0.6.13"),
+            "26.3",
         );
 
         assert!(!has_unmatched(&issues));

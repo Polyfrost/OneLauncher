@@ -26,6 +26,7 @@ use oneclient_auth::MinecraftAccount;
 use oneclient_common::domain::GameLoader;
 use oneclient_common::paths;
 use oneclient_content::bundles::BUNDLE_APPLY_BUDGET;
+use oneclient_content::packages::PackageStore;
 use oneclient_discord::Presence;
 use oneclient_events::{CrashModIssue, CrashRemedy, GroupedProgressSession, LaunchStage};
 use oneclient_mc::{
@@ -1150,6 +1151,11 @@ pub async fn crash_mod_issues(
         return mod_issues;
     }
 
+    let mc_version = PackageStore::get_cluster(cluster_id, &services.content())
+        .await
+        .map(|cluster| cluster.mc_version)
+        .unwrap_or_default();
+
     let jars: Vec<InstalledJar> = cluster_mods(services, cluster_id)
         .await
         .into_iter()
@@ -1163,7 +1169,7 @@ pub async fn crash_mod_issues(
         .collect();
 
     for jar in &jars {
-        attach_jar(&mut mod_issues, jar);
+        attach_jar(&mut mod_issues, jar, &mc_version);
     }
 
     for jar in &jars {
@@ -1179,6 +1185,7 @@ pub async fn crash_mod_issues(
                     version: found.version.or_else(|| jar.version.clone()),
                     ..jar.clone()
                 },
+                &mc_version,
             );
         }
     }
@@ -1199,6 +1206,7 @@ pub async fn crash_mod_issues(
                     id: Some(found.id),
                     version: found.version,
                 },
+                &mc_version,
             );
         }
     }

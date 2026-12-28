@@ -376,6 +376,49 @@ fn satisfies(range: &VersionRange, version: &str, mc_version: &str) -> bool {
     true
 }
 
+/// A version that cannot be read is not counted as outside
+#[must_use]
+pub fn outside_range(range: &VersionRange, version: &str, mc_version: &str) -> bool {
+    release_number(version, mc_version).is_some() && !satisfies(range, version, mc_version)
+}
+
+/// The versions both ranges accept
+#[must_use]
+pub fn narrow_range(a: VersionRange, b: VersionRange) -> VersionRange {
+    use std::cmp::Ordering;
+
+    let tighter = |a: (Option<String>, bool), b: (Option<String>, bool), wins: Ordering| {
+        let release = |bound: &Option<String>| release_number(bound.as_deref()?, "");
+        match (release(&a.0), release(&b.0)) {
+            (_, None) => a,
+            (None, _) => b,
+            (Some(left), Some(right)) => match compare_releases(&left, &right) {
+                Ordering::Equal => (a.0, a.1 && b.1),
+                ordering if ordering == wins => a,
+                _ => b,
+            },
+        }
+    };
+
+    let (min, min_inclusive) = tighter(
+        (a.min, a.min_inclusive),
+        (b.min, b.min_inclusive),
+        Ordering::Greater,
+    );
+    let (max, max_inclusive) = tighter(
+        (a.max, a.max_inclusive),
+        (b.max, b.max_inclusive),
+        Ordering::Less,
+    );
+
+    VersionRange {
+        min,
+        min_inclusive,
+        max,
+        max_inclusive,
+    }
+}
+
 async fn search_mod(
     provider: &dyn PackageProvider,
     mod_id: &str,
@@ -866,6 +909,57 @@ mod tests {
         }
 
         assert_eq!(release_number("beta", "26.3"), None);
+    }
+
+    #[test]
+    fn a_version_is_outside_only_when_it_can_be_read() {
+        let range = VersionRange::at_least("1.4.29");
+        assert!(outside_range(&range, "1.4.23+1.21.11", "1.21.11"));
+        assert!(outside_range(&range, "1.21.11-1.4.23", "1.21.11"));
+        assert!(!outside_range(&range, "1.5.3", "1.21.11"));
+        assert!(!outside_range(&range, "dev", "1.21.11"));
+    }
+
+    #[test]
+    fn two_ranges_narrow_to_what_both_accept() {
+        let between = |min: &str, max: &str| VersionRange {
+            min: Some(min.to_string()),
+            min_inclusive: true,
+            max: Some(max.to_string()),
+            max_inclusive: false,
+        };
+        let after = VersionRange {
+            min_inclusive: false,
+            ..VersionRange::at_least("1.4")
+        };
+
+        for (a, b, expected) in [
+            (
+                VersionRange::at_least("1.4.9"),
+                VersionRange::at_least("1.4.29"),
+                VersionRange::at_least("1.4.29"),
+            ),
+            (
+                between("1.0", "2.0"),
+                VersionRange::at_least("1.4"),
+                between("1.4", "2.0"),
+            ),
+            (
+                between("1.0", "2.0"),
+                between("1.2", "1.8"),
+                between("1.2", "1.8"),
+            ),
+            (
+                VersionRange::at_least("1.4.0"),
+                after.clone(),
+                VersionRange {
+                    min: Some("1.4.0".to_string()),
+                    ..after
+                },
+            ),
+        ] {
+            assert_eq!(narrow_range(a.clone(), b.clone()), expected);
+        }
     }
 
     #[test]

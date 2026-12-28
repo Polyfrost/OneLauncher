@@ -105,6 +105,7 @@ impl Component for CrashModRows {
         let meta = use_content_meta(&shown, &[], ContentType::Mod);
         let installed_projects: Vec<String> = installed
             .iter()
+            .filter(|info| info.enabled)
             .filter_map(|info| info.project_id.clone())
             .collect();
 

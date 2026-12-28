@@ -4,8 +4,7 @@ use crate::components::{Icon, IconType, OVERLAY_BASE_LEVEL, OverlayPopup};
 use crate::theme::{colors, rounded, text_size};
 use crate::ui::clamp_to_window;
 
-/// Panel padding and border on both axes, which the measured list sits inside of
-const PANEL_INSET: f32 = 14.;
+const PANEL_INSET: f32 = 12.;
 
 enum Entry {
     Action {
@@ -32,6 +31,7 @@ pub struct ContextMenu {
     x: f32,
     y: f32,
     upwards: bool,
+    leftwards: bool,
     title: Option<String>,
     entries: Vec<Entry>,
     on_close: EventHandler<()>,
@@ -44,6 +44,7 @@ impl ContextMenu {
             x,
             y,
             upwards: false,
+            leftwards: false,
             title: None,
             entries: Vec::new(),
             on_close: (|()| {}).into(),
@@ -58,6 +59,11 @@ impl ContextMenu {
 
     pub fn open_upwards(mut self) -> Self {
         self.upwards = true;
+        self
+    }
+
+    pub fn open_leftwards(mut self) -> Self {
+        self.leftwards = true;
         self
     }
 
@@ -181,7 +187,12 @@ impl Component for ContextMenu {
             } else {
                 self.y
             };
-            clamp_to_window(self.x, top, menu_width, menu_height)
+            let left = if self.leftwards {
+                self.x - menu_width
+            } else {
+                self.x
+            };
+            clamp_to_window(left, top, menu_width, menu_height)
         } else {
             (self.x, self.y)
         };

@@ -52,6 +52,7 @@ mod package_update_popup;
 mod pagination;
 mod pill_switch;
 mod player_model;
+pub(crate) mod skin_editor;
 mod progress_track;
 mod recents_row;
 mod release_migration_popup;

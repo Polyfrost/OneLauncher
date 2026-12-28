@@ -1,4 +1,3 @@
-use std::net::IpAddr;
 use std::sync::mpsc::{self, RecvTimeoutError, Sender};
 use std::time::{Duration, Instant};
 
@@ -75,63 +74,28 @@ pub enum Location {
     Server(String),
 }
 
-const PRIVATE_SUFFIXES: &[&str] = &[
-    "local",
-    "lan",
-    "home",
-    "internal",
-    "localhost",
-    "localdomain",
-    "intranet",
-    "corp",
-    "private",
-    "arpa",
-    "test",
-    "invalid",
-    "example",
-];
+const PUBLIC_SERVERS: &str = include_str!("../assets/public_servers.tsv");
 
 impl Location {
     pub fn server(address: &str) -> Self {
-        public_host(address).map_or(Self::Multiplayer, Self::Server)
+        public_server_name(address).map_or(Self::Multiplayer, |name| Self::Server(name.to_owned()))
     }
 }
 
-fn public_host(address: &str) -> Option<String> {
+fn public_server_name(address: &str) -> Option<&'static str> {
     let address = address.trim();
-    let host = match address.rsplit_once(':') {
-        Some((host, port)) if !host.contains(':') && port.parse::<u16>().is_ok() => host,
-        Some(_) => return None,
-        None => address,
-    };
+    let host = address.split_once(':').map_or(address, |(host, _)| host);
     let host = host.trim_end_matches('.').to_ascii_lowercase();
 
-    if host.is_empty() || host.len() > 253 || host.parse::<IpAddr>().is_ok() {
-        return None;
-    }
-    if !host
-        .bytes()
-        .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'.')
-    {
-        return None;
-    }
-    let (_, tld) = host.rsplit_once('.')?;
-    if !tld.bytes().any(|b| b.is_ascii_alphabetic()) || PRIVATE_SUFFIXES.contains(&tld) {
-        return None;
-    }
-
-    Some(host)
-}
-
-const MAX_DETAILS_CHARS: usize = 128;
-
-fn server_details(strings: &RpcStrings, host: &str) -> String {
-    let details = strings.server_details.replacen("%s", host, 1);
-    if details.chars().count() > MAX_DETAILS_CHARS {
-        strings.multiplayer_details.clone()
-    } else {
-        details
-    }
+    PUBLIC_SERVERS
+        .lines()
+        .filter_map(|line| line.split_once('\t'))
+        .filter(|(domain, _)| {
+            host.strip_suffix(domain)
+                .is_some_and(|rest| rest.is_empty() || rest.ends_with('.'))
+        })
+        .max_by_key(|(domain, _)| domain.len())
+        .map(|(_, name)| name)
 }
 
 enum Command {
@@ -325,8 +289,8 @@ impl Worker {
                 Some(Location::Multiplayer) if self.show_server => {
                     self.strings.multiplayer_details.clone()
                 }
-                Some(Location::Server(host)) if self.show_server => {
-                    server_details(&self.strings, host)
+                Some(Location::Server(name)) if self.show_server => {
+                    self.strings.server_details.replacen("%s", name, 1)
                 }
                 _ => self.strings.playing_details.clone(),
             },
@@ -411,32 +375,27 @@ mod tests {
     use super::*;
 
     #[test]
-    fn public_hosts_drop_the_port() {
-        let hypixel = Location::Server("mc.hypixel.net".into());
-        assert_eq!(Location::server("mc.hypixel.net"), hypixel);
-        assert_eq!(Location::server(" MC.Hypixel.NET.:25565 "), hypixel);
+    fn public_servers_show_by_name() {
+        let hypixel = Location::Server("Hypixel".into());
+        for address in ["hypixel.net", "mc.hypixel.net", " MC.Hypixel.NET.:25565 "] {
+            assert_eq!(Location::server(address), hypixel, "{address}");
+        }
     }
 
     #[test]
-    fn ip_literals_and_private_hosts_show_as_multiplayer() {
+    fn unlisted_servers_show_as_multiplayer() {
         for address in [
-            "127.0.0.1",
-            "192.168.1.20:25565",
+            "smp.my-friends.com",
+            "nothypixel.net",
+            "hypixel.net.my-friends.com",
+            "net",
             "203.0.113.5",
+            "192.168.1.20:25565",
             "[::1]:25565",
-            "::1",
             "2001:db8::1",
             "localhost",
-            "localhost:25565",
-            "myserver",
             "box.local",
-            "mc.lan",
-            "nas.home.arpa",
-            "1.2.3",
             "",
-            "bad host.com",
-            "host.com:notaport",
-            "café.example.com",
         ] {
             assert_eq!(
                 Location::server(address),
@@ -447,16 +406,13 @@ mod tests {
     }
 
     #[test]
-    fn overlong_server_details_fall_back_to_multiplayer() {
-        let strings = RpcStrings::default();
-        assert_eq!(
-            server_details(&strings, "mc.hypixel.net"),
-            "Playing on mc.hypixel.net"
-        );
-
-        let host = format!("{}.com", "a".repeat(120));
-        assert_eq!(Location::server(&host), Location::Server(host.clone()));
-        assert_eq!(server_details(&strings, &host), strings.multiplayer_details);
+    fn public_server_list_is_well_formed() {
+        for line in PUBLIC_SERVERS.lines() {
+            let (domain, name) = line.split_once('\t').expect(line);
+            assert!(domain.contains('.'), "{line}");
+            assert_eq!(domain, domain.to_ascii_lowercase(), "{line}");
+            assert!((1..=64).contains(&name.chars().count()), "{line}");
+        }
     }
 
     #[test]
@@ -485,7 +441,7 @@ mod tests {
         worker.set_location(playing("B", None));
         assert_eq!(worker.presence, playing("A", None));
 
-        let hypixel = Some(Location::Server("mc.hypixel.net".into()));
+        let hypixel = Some(Location::Server("Hypixel".into()));
         worker.set_location(playing("A", hypixel.clone()));
         assert_eq!(worker.presence, playing("A", hypixel.clone()));
         assert_eq!(worker.presence_since, 0);

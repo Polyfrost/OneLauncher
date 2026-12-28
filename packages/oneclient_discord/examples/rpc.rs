@@ -17,7 +17,7 @@ fn main() {
     rpc.set_presence(Presence::Playing {
         cluster: "Example Cluster".to_owned(),
         mc_version: "1.8.9".to_owned(),
-        location: Some(Location::Server("mc.hypixel.net".to_owned())),
+        location: Some(Location::server("mc.hypixel.net")),
     });
     std::thread::sleep(Duration::from_secs(10));
 

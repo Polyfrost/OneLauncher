@@ -36,13 +36,29 @@ pub fn censor(line: &str) -> Cow<'_, str> {
     censor_names(out, &names)
 }
 
-fn censor_names<'a>(mut text: Cow<'a, str>, names: &[String]) -> Cow<'a, str> {
-    for name in names {
-        if text.contains(name.as_str()) {
-            text = Cow::Owned(text.replace(name.as_str(), "[censored]"));
-        }
+/// One pass that takes the longest name at each spot since replacing them in
+/// turn leaves the end of `Steve2` behind when `Steve` goes first
+fn censor_names<'a>(text: Cow<'a, str>, names: &[String]) -> Cow<'a, str> {
+    let next = |from: usize| {
+        names
+            .iter()
+            .filter(|name| !name.is_empty())
+            .filter_map(|name| Some((from + text[from..].find(name.as_str())?, name.len())))
+            .min_by_key(|&(at, len)| (at, std::cmp::Reverse(len)))
+    };
+
+    let mut out = String::new();
+    let mut from = 0;
+    while let Some((at, len)) = next(from) {
+        out.push_str(&text[from..at]);
+        out.push_str("[censored]");
+        from = at + len;
     }
-    text
+    if from == 0 {
+        return text;
+    }
+    out.push_str(&text[from..]);
+    Cow::Owned(out)
 }
 
 pub fn parse_level(line: &str) -> Option<LogLevel> {
@@ -85,14 +101,14 @@ mod tests {
     }
 
     #[test]
-    fn redacts_names_in_registration_order_after_secrets() {
+    fn redacts_names_after_secrets() {
         let line = "--accessToken SYNTHETIC EchoGuest EchoGuest123 EchoGuest";
         let redacted = SECRET.replace_all(line, "${1}${2}${3}${4}${5}[censored]");
         let names = [String::from("EchoGuest"), String::from("EchoGuest123")];
 
         assert_eq!(
             censor_names(redacted, &names),
-            "--accessToken [censored] [censored] [censored]123 [censored]"
+            "--accessToken [censored] [censored] [censored] [censored]"
         );
     }
 
@@ -113,6 +129,16 @@ mod tests {
         assert_eq!(
             censor("Setting user: Steve, 0123456789abcdef"),
             "Setting user: Steve, [censored]"
+        );
+    }
+
+    #[test]
+    fn a_name_inside_another_name_leaves_nothing_behind() {
+        let names = ["Steve", "Steve2", "censor"].map(String::from);
+
+        assert_eq!(
+            censor_names(Cow::Borrowed("Steve2 joined, Steve left"), &names),
+            "[censored] joined, [censored] left"
         );
     }
 }

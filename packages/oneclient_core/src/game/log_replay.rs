@@ -35,14 +35,13 @@ pub(crate) fn parse_log_time(line: &str) -> Option<NaiveTime> {
         return Some(time);
     }
 
-    // Some pack-shipped log4j configs prepend the date
-    for fmt in ["%Y-%m-%d %H:%M:%S%.f", "%d.%m.%Y %H:%M:%S%.f"] {
-        if let Ok(dt) = NaiveDateTime::parse_from_str(stamp, fmt) {
-            return Some(dt.time());
-        }
+    // Forge and some pack-shipped log4j configs prepend the date, Forge as
+    // `27Dec2026` with the month in the system language
+    let (date, time) = stamp.rsplit_once(' ')?;
+    if !date.starts_with(|c: char| c.is_ascii_digit()) {
+        return None;
     }
-
-    None
+    NaiveTime::parse_from_str(time, "%H:%M:%S%.f").ok()
 }
 
 pub(crate) fn is_leave_marker(line: &str) -> bool {
@@ -202,6 +201,20 @@ mod tests {
             parse_log_time("[2026-07-16 12:29:00] [Render thread/INFO]: hi"),
             NaiveTime::from_hms_opt(12, 29, 0)
         );
+    }
+
+    #[test]
+    fn parses_the_stamp_forge_writes_in_any_language() {
+        for line in [
+            "[27Dec2026 12:29:00.123] [main/INFO] [cpw.mods.modlauncher.Launcher/MODLAUNCHER]: hi",
+            "[27dez.2026 12:29:00.123] [Render thread/INFO] [minecraft/Minecraft]: hi",
+        ] {
+            assert_eq!(
+                parse_log_time(line),
+                NaiveTime::from_hms_milli_opt(12, 29, 0, 123),
+                "{line}"
+            );
+        }
     }
 
     #[test]

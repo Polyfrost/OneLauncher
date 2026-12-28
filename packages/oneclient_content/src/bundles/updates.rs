@@ -1887,8 +1887,34 @@ fn compare_version_segment(left: &str, right: &str) -> Ordering {
         (Ok(left_num), Ok(right_num)) => left_num.cmp(&right_num),
         (Ok(_), Err(_)) => Ordering::Greater,
         (Err(_), Ok(_)) => Ordering::Less,
-        (Err(_), Err(_)) => left.cmp(right),
+        (Err(_), Err(_)) => is_prerelease_segment(right)
+            .cmp(&is_prerelease_segment(left))
+            .then_with(|| compare_worded_segment(left, right)),
     }
+}
+
+/// `beta9` before `beta10`
+fn compare_worded_segment(left: &str, right: &str) -> Ordering {
+    let (left_word, left_number) = split_trailing_number(left);
+    let (right_word, right_number) = split_trailing_number(right);
+    match (left_number.parse::<u64>(), right_number.parse::<u64>()) {
+        (Ok(left_number), Ok(right_number)) if left_word == right_word => {
+            left_number.cmp(&right_number)
+        }
+        _ => left.cmp(right),
+    }
+}
+
+fn split_trailing_number(segment: &str) -> (&str, &str) {
+    let word = segment.trim_end_matches(|c: char| c.is_ascii_digit());
+    (word, &segment[word.len()..])
+}
+
+fn is_prerelease_segment(segment: &str) -> bool {
+    matches!(
+        split_trailing_number(segment).0,
+        "alpha" | "beta" | "rc" | "pre" | "prerelease" | "preview" | "snapshot" | "dev"
+    )
 }
 
 pub(crate) fn compare_version_like(left: &str, right: &str) -> Ordering {
@@ -1911,6 +1937,9 @@ pub(crate) fn compare_version_like(left: &str, right: &str) -> Ordering {
                     return cmp;
                 }
             }
+            // `1.0.0-beta` comes before `1.0.0`, anything else added comes after it
+            (Some(extra), None) if is_prerelease_segment(extra) => return Ordering::Less,
+            (None, Some(extra)) if is_prerelease_segment(extra) => return Ordering::Greater,
             (Some(_), None) => return Ordering::Greater,
             (None, Some(_)) => return Ordering::Less,
             (None, None) => break,
@@ -2238,5 +2267,38 @@ mod tests {
             })
             .count();
         assert_eq!(finished, 1, "a skipped file must not hold its reservation");
+    }
+
+    #[test]
+    fn a_prerelease_is_older_than_the_release_it_leads_to() {
+        for (older, newer) in [
+            ("1.0.0-beta.1", "1.0.0"),
+            ("21.1.0-beta", "21.1.0"),
+            ("1.0.0-rc1", "1.0.0"),
+            ("1.0.0-alpha", "1.0.0-beta"),
+            ("1.0.0-beta9", "1.0.0-beta10"),
+            ("1.0.0-rc1", "1.0.0-fabric"),
+            ("1.0.0", "1.0.0+mc1.20"),
+            ("1.0.0", "1.0.1-beta"),
+        ] {
+            assert_eq!(
+                compare_version_like(older, newer),
+                Ordering::Less,
+                "{older} < {newer}"
+            );
+            assert_eq!(
+                compare_version_like(newer, older),
+                Ordering::Greater,
+                "{newer} > {older}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_highest_loader_version_is_the_release_not_its_beta() {
+        assert_eq!(
+            select_highest_loader_version(["21.1.0-beta", "21.1.0", "21.0.9"]).as_deref(),
+            Some("21.1.0")
+        );
     }
 }

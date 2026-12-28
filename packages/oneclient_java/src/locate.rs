@@ -1,5 +1,6 @@
 use std::cmp::Ordering;
-use std::path::PathBuf;
+use std::ffi::OsStr;
+use std::path::{Path, PathBuf};
 
 use crate::checker::{JavaCheckInfo, check_java_runtime};
 use crate::data::java_executable_relative_path;
@@ -68,153 +69,122 @@ fn version_key(info: &JavaCheckInfo) -> (u32, Vec<u32>) {
     (major, parts)
 }
 
-#[cfg(target_os = "windows")]
 #[tracing::instrument(level = "debug")]
 fn internal_locate_java() -> Vec<PathBuf> {
-    let mut java_homes = Vec::new();
-
-    let windows_paths = {
-        let mut paths = vec![
-            PathBuf::from(r"C:\Program Files\Java"),
-            PathBuf::from(r"C:\Program Files (x86)\Java"),
-            PathBuf::from(r"C:\Program Files\Eclipse Adoptium"),
-            PathBuf::from(r"C:\Program Files\Amazon Corretto"),
-            PathBuf::from(r"C:\Program Files\Zulu"),
-            PathBuf::from(r"C:\Program Files\OpenJDK"),
-            PathBuf::from(r"C:\Program Files\Microsoft"),
-            PathBuf::from(r"C:\ProgramData\chocolatey\lib"),
-        ];
-        if let Some(profile) = std::env::var_os("USERPROFILE").map(PathBuf::from) {
-            paths.push(profile.join(".jdks"));
-            paths.push(profile.join(".gradle").join("jdks"));
-            paths.push(profile.join(".m2").join("wrapper").join("dists"));
-            paths.push(profile.join("scoop").join("apps"));
+    let mut found: Vec<PathBuf> = Vec::new();
+    let mut add = |java: PathBuf| {
+        if !found.contains(&java) {
+            found.push(java);
         }
-        paths
     };
 
-    for base_path in windows_paths {
-        if let Ok(entries) = std::fs::read_dir(base_path) {
+    for root in search_roots() {
+        if let Ok(entries) = std::fs::read_dir(root) {
             for entry in entries.flatten() {
-                if entry.file_type().is_ok_and(|ft| ft.is_dir()) {
-                    let java_exe = entry.path().join(java_executable_relative_path());
-                    if java_exe.exists() {
-                        java_homes.push(java_exe);
-                    }
+                if let Some(java) = java_in_home(&entry.path()) {
+                    add(java);
                 }
             }
         }
     }
 
-    if let Ok(java_home) = std::env::var("JAVA_HOME") {
-        let java_exe = PathBuf::from(java_home).join(java_executable_relative_path());
-        if java_exe.exists() {
-            java_homes.push(java_exe);
-        }
+    if let Some(java) = std::env::var_os("JAVA_HOME").and_then(|home| java_in_home(home.as_ref())) {
+        add(java);
     }
 
-    if let Ok(path) = std::env::var("PATH") {
-        for path_entry in path.split(';') {
-            let java_exe = PathBuf::from(path_entry).join(JAVA_BIN);
-            if java_exe.exists() && !java_homes.contains(&java_exe) {
-                java_homes.push(java_exe);
-            }
-        }
+    if let Some(path) = std::env::var_os("PATH") {
+        java_on_path(&path).for_each(add);
     }
 
-    java_homes
+    found
+}
+
+/// Where the executable sits below an installation, `None` if it holds no Java
+fn java_in_home(home: &Path) -> Option<PathBuf> {
+    /// Tried after the usual place for this system
+    const LAYOUTS: [&str; 3] = [
+        // SDKMAN, and a JAVA_HOME on macOS
+        "bin",
+        // Scoop
+        "current/bin",
+        // Homebrew
+        "libexec/openjdk.jdk/Contents/Home/bin",
+    ];
+
+    std::iter::once(home.join(java_executable_relative_path()))
+        .chain(LAYOUTS.iter().map(|dir| home.join(dir).join(JAVA_BIN)))
+        .find(|java| java.is_file())
+}
+
+/// `split_paths` rather than a plain split since Windows entries may be quoted
+fn java_on_path(path: &OsStr) -> impl Iterator<Item = PathBuf> {
+    std::env::split_paths(path)
+        .map(|dir| dir.join(JAVA_BIN))
+        .filter(|java| java.is_file())
+}
+
+#[cfg(target_os = "windows")]
+fn search_roots() -> Vec<PathBuf> {
+    let mut paths = vec![
+        PathBuf::from(r"C:\Program Files\Java"),
+        PathBuf::from(r"C:\Program Files (x86)\Java"),
+        PathBuf::from(r"C:\Program Files\Eclipse Adoptium"),
+        PathBuf::from(r"C:\Program Files\Amazon Corretto"),
+        PathBuf::from(r"C:\Program Files\Zulu"),
+        PathBuf::from(r"C:\Program Files\OpenJDK"),
+        PathBuf::from(r"C:\Program Files\Microsoft"),
+        PathBuf::from(r"C:\ProgramData\chocolatey\lib"),
+    ];
+    if let Some(profile) = std::env::var_os("USERPROFILE").map(PathBuf::from) {
+        paths.push(profile.join(".jdks"));
+        paths.push(profile.join(".gradle").join("jdks"));
+        paths.push(profile.join(".m2").join("wrapper").join("dists"));
+        paths.push(profile.join("scoop").join("apps"));
+    }
+    paths
 }
 
 #[cfg(target_os = "macos")]
-#[tracing::instrument(level = "debug")]
-fn internal_locate_java() -> Vec<PathBuf> {
-    let mut found = Vec::new();
-
-    let macos_paths = {
-        let mut paths = vec![
-            PathBuf::from("/Library/Java/JavaVirtualMachines"),
-            PathBuf::from("/System/Library/Java/JavaVirtualMachines"),
-            PathBuf::from("/System/Library/Frameworks/JavaVM.framework/Versions/Current/Commands"),
-            PathBuf::from("/Library/Internet Plug-Ins/JavaAppletPlugin.plugin/Contents/Home"),
-            PathBuf::from("/opt/homebrew/Cellar"),
-            PathBuf::from("/opt/homebrew/opt"),
-            PathBuf::from("/usr/local/Cellar"),
-            PathBuf::from("/usr/local/opt"),
-        ];
-        if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
-            paths.push(
-                home.join("Library")
-                    .join("Java")
-                    .join("JavaVirtualMachines"),
-            );
-            paths.push(home.join(".jdks"));
-            paths.push(home.join(".sdkman").join("candidates").join("java"));
-        }
-        paths
-    };
-
-    for path in macos_paths {
-        if let Ok(children) = std::fs::read_dir(path) {
-            for child in children.flatten() {
-                let java_exe = child.path().join(java_executable_relative_path());
-                if java_exe.exists() {
-                    found.push(java_exe);
-                }
-            }
-        }
+fn search_roots() -> Vec<PathBuf> {
+    let mut paths = vec![
+        PathBuf::from("/Library/Java/JavaVirtualMachines"),
+        PathBuf::from("/System/Library/Java/JavaVirtualMachines"),
+        PathBuf::from("/System/Library/Frameworks/JavaVM.framework/Versions/Current/Commands"),
+        PathBuf::from("/Library/Internet Plug-Ins/JavaAppletPlugin.plugin/Contents/Home"),
+        PathBuf::from("/opt/homebrew/Cellar"),
+        PathBuf::from("/opt/homebrew/opt"),
+        PathBuf::from("/usr/local/Cellar"),
+        PathBuf::from("/usr/local/opt"),
+    ];
+    if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
+        paths.push(
+            home.join("Library")
+                .join("Java")
+                .join("JavaVirtualMachines"),
+        );
+        paths.push(home.join(".jdks"));
+        paths.push(home.join(".sdkman").join("candidates").join("java"));
     }
-
-    find_java_in_path(found)
+    paths
 }
 
 #[cfg(target_os = "linux")]
-#[tracing::instrument(level = "debug")]
-fn internal_locate_java() -> Vec<PathBuf> {
-    let mut found = Vec::new();
-
-    let linux_paths = {
-        let mut paths = vec![
-            PathBuf::from("/usr/lib/jvm"),
-            PathBuf::from("/usr/lib64/jvm"),
-            PathBuf::from("/usr/lib32/jvm"),
-            PathBuf::from("/usr/java"),
-            PathBuf::from("/opt/jdk"),
-            PathBuf::from("/opt/jdks"),
-            PathBuf::from("/app/jdk"),
-        ];
-        if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
-            paths.push(home.join(".jdks"));
-            paths.push(home.join(".gradle").join("jdks"));
-            paths.push(home.join(".sdkman").join("candidates").join("java"));
-        }
-        paths
-    };
-
-    for path in linux_paths {
-        if let Ok(children) = std::fs::read_dir(path) {
-            for child in children.flatten() {
-                let java_exe = child.path().join(java_executable_relative_path());
-                if java_exe.exists() {
-                    found.push(java_exe);
-                }
-            }
-        }
+fn search_roots() -> Vec<PathBuf> {
+    let mut paths = vec![
+        PathBuf::from("/usr/lib/jvm"),
+        PathBuf::from("/usr/lib64/jvm"),
+        PathBuf::from("/usr/lib32/jvm"),
+        PathBuf::from("/usr/java"),
+        PathBuf::from("/opt/jdk"),
+        PathBuf::from("/opt/jdks"),
+        PathBuf::from("/app/jdk"),
+    ];
+    if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
+        paths.push(home.join(".jdks"));
+        paths.push(home.join(".gradle").join("jdks"));
+        paths.push(home.join(".sdkman").join("candidates").join("java"));
     }
-
-    find_java_in_path(found)
-}
-
-#[cfg(unix)]
-fn find_java_in_path(mut found: Vec<PathBuf>) -> Vec<PathBuf> {
-    if let Ok(path) = std::env::var("PATH") {
-        for path_entry in path.split(':') {
-            let java = PathBuf::from(path_entry).join(JAVA_BIN);
-            if java.exists() && java.is_file() && !found.contains(&java) {
-                found.push(java);
-            }
-        }
-    }
-    found
+    paths
 }
 
 #[cfg(test)]
@@ -309,5 +279,49 @@ mod tests {
         let candidates = vec![candidate("/jdk-21", "21.0.3", true)];
 
         assert!(best_for_major(&candidates, 8).is_none());
+    }
+
+    fn install(root: &Path, bin: &str) -> PathBuf {
+        let dir = root.join(bin);
+        std::fs::create_dir_all(&dir).unwrap();
+        let java = dir.join(JAVA_BIN);
+        std::fs::write(&java, b"").unwrap();
+        java
+    }
+
+    #[test]
+    fn each_package_manager_layout_is_found() {
+        for bin in [
+            "bin",
+            "current/bin",
+            "libexec/openjdk.jdk/Contents/Home/bin",
+        ] {
+            let home = polyio::testing::ScratchDir::new("java-layout");
+            let java = install(home.path(), bin);
+            assert_eq!(java_in_home(home.path()), Some(java), "{bin}");
+        }
+
+        let empty = polyio::testing::ScratchDir::new("java-layout-empty");
+        assert_eq!(java_in_home(empty.path()), None);
+    }
+
+    #[test]
+    fn java_is_found_through_every_path_entry() {
+        let first = polyio::testing::ScratchDir::new("java-path-a");
+        let second = polyio::testing::ScratchDir::new("java-path-b");
+        let java = install(second.path(), "bin");
+
+        let path = std::env::join_paths([first.join("bin"), second.join("bin")]).unwrap();
+        assert_eq!(java_on_path(&path).collect::<Vec<_>>(), [java]);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_quoted_path_entry_is_unquoted() {
+        let home = polyio::testing::ScratchDir::new("java-path-quoted");
+        let java = install(home.path(), "bin");
+
+        let path = format!("\"{}\";C:\\nowhere", home.join("bin").display());
+        assert_eq!(java_on_path(path.as_ref()).collect::<Vec<_>>(), [java]);
     }
 }

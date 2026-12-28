@@ -458,11 +458,20 @@ pub async fn main_class(path: impl AsRef<std::path::Path>) -> McResult<Option<St
         result => result?,
     };
 
-    Ok(String::from_utf8_lossy(&manifest).lines().find_map(|line| {
-        line.trim()
-            .strip_prefix("Main-Class:")
-            .map(|class| class.trim().to_string())
-    }))
+    Ok(manifest_main_class(&String::from_utf8_lossy(&manifest)))
+}
+
+/// A manifest line stops at 72 bytes and goes on in the next one after a space
+fn manifest_main_class(manifest: &str) -> Option<String> {
+    manifest
+        .replace("\r\n", "\n")
+        .replace("\n ", "")
+        .lines()
+        .find_map(|line| {
+            line.trim()
+                .strip_prefix("Main-Class:")
+                .map(|class| class.trim().to_string())
+        })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -526,7 +535,9 @@ fn parse_java_argument(
     classpaths: &str,
     version: &str,
 ) -> McResult<String> {
-    argument.retain(|c| !c.is_whitespace());
+    // Fabric states `-DFabricMcEmu= net.minecraft...` with stray spaces, those of
+    // a ruled argument such as `-Dos.name=Windows 10` belong to its value
+    argument = argument.replace(DUMMY_REPLACE_NEWLINE, "");
     Ok(argument
         .replace(
             "${natives_directory}",
@@ -550,7 +561,10 @@ pub fn classpaths(
     java_arch: &str,
     updated: bool,
 ) -> McResult<String> {
-    let mut chosen: HashMap<String, (ClasspathRank, &str)> = HashMap::new();
+    // The JVM takes a class from the first jar holding it so the order the
+    // version lists its libraries in has to survive
+    let mut chosen: Vec<(ClasspathRank, &str)> = Vec::new();
+    let mut slots: HashMap<String, usize> = HashMap::new();
     for lib in libraries {
         if let Some(rules) = &lib.rules
             && !validate_rules(rules, java_arch, updated)
@@ -570,33 +584,38 @@ pub fn classpaths(
         let slot = classpath_slot(artifact);
         let rank = (!bundled, version_key(version));
 
-        match chosen.get(&slot) {
-            Some((existing, existing_name)) if *existing >= rank => {
+        match slots.get(&slot).copied() {
+            Some(index) if chosen[index].0 >= rank => {
                 tracing::debug!(
                     skipped = %lib.name,
-                    kept = %existing_name,
+                    kept = %chosen[index].1,
                     "classpath: dropping superseded library"
                 );
             }
-            _ => {
-                chosen.insert(slot, (rank, &lib.name));
+            Some(index) => chosen[index] = (rank, &lib.name),
+            None => {
+                slots.insert(slot, chosen.len());
+                chosen.push((rank, &lib.name));
             }
         }
     }
 
-    let mut classpaths = chosen
-        .values()
-        .map(|(_, name)| get_library(libraries_path, name, false))
-        .collect::<Result<HashSet<_>, _>>()?;
+    let mut classpaths = Vec::with_capacity(chosen.len() + 1);
+    for (_, name) in &chosen {
+        let library = get_library(libraries_path, name, false)?;
+        if !classpaths.contains(&library) {
+            classpaths.push(library);
+        }
+    }
 
-    classpaths.insert(polyio::canonicalize(client_path)?.display().to_string());
+    let client = polyio::canonicalize(client_path)?.display().to_string();
+    if !classpaths.contains(&client) {
+        classpaths.push(client);
+    }
 
     tracing::debug!(entries = classpaths.len(), "classpath resolved");
 
-    Ok(classpaths
-        .into_iter()
-        .collect::<Vec<_>>()
-        .join(constants::CLASSPATH_SEPARATOR))
+    Ok(classpaths.join(constants::CLASSPATH_SEPARATOR))
 }
 
 type ClasspathRank = (bool, Vec<u64>);
@@ -687,13 +706,11 @@ where
                 if validate_rules(rules, java_arch, true) {
                     match value {
                         ArgumentValue::Single(arg) => {
-                            parsed.push(parse_function(&arg.replace(' ', DUMMY_REPLACE_NEWLINE))?);
+                            parsed.push(parse_function(arg)?);
                         }
                         ArgumentValue::Many(args) => {
                             for arg in args {
-                                parsed.push(parse_function(
-                                    &arg.replace(' ', DUMMY_REPLACE_NEWLINE),
-                                )?);
+                                parsed.push(parse_function(arg)?);
                             }
                         }
                     }
@@ -710,8 +727,8 @@ mod tests {
     use super::{
         HashMap, Library, Path, SidedDataEntry, ZGC_MIN_CORES, ZGC_MIN_HEAP_MB,
         append_profile_game_arguments, classpaths, drop_repeated_arguments, flag_supported,
-        get_library, is_collector_flag, java_arguments, minecraft_arguments, performance_flags,
-        processor_arguments, split_custom_args, uses_legacy_launch,
+        get_library, is_collector_flag, java_arguments, manifest_main_class, minecraft_arguments,
+        performance_flags, processor_arguments, split_custom_args, uses_legacy_launch,
     };
     use oneclient_common::Resolution;
 
@@ -1495,5 +1512,90 @@ mod tests {
             "pre-1.6",
             &args("Player token --gameDir /game --tweakClass custom.Tweaker")
         ));
+    }
+
+    #[test]
+    fn the_classpath_keeps_the_library_order_with_the_client_last() {
+        let names = ["zeta", "alpha", "mid", "beta", "omega", "gamma"];
+        let libraries: Vec<Library> = names
+            .iter()
+            .map(|name| {
+                serde_json::from_str(&format!(r#"{{ "name": "com.example:{name}:1.0" }}"#)).unwrap()
+            })
+            .collect();
+        let dir = polyio::testing::ScratchDir::new("classpath-order");
+        for name in names {
+            let path = dir.join(format!("com/example/{name}/1.0/{name}-1.0.jar"));
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, b"").unwrap();
+        }
+        let client = dir.join("client.jar");
+        std::fs::write(&client, b"").unwrap();
+
+        let cp = classpaths(dir.path(), &libraries, &client, "x86", false).unwrap();
+        let found: Vec<String> = cp
+            .split(oneclient_common::constants::CLASSPATH_SEPARATOR)
+            .map(|jar| {
+                let name = Path::new(jar).file_stem().unwrap().to_string_lossy();
+                name.trim_end_matches("-1.0").to_string()
+            })
+            .collect();
+
+        assert_eq!(
+            found,
+            ["zeta", "alpha", "mid", "beta", "omega", "gamma", "client"]
+        );
+    }
+
+    #[test]
+    fn a_ruled_argument_keeps_the_spaces_in_its_value() {
+        // Both shapes are copied from Mojang's and Fabric's manifests
+        let jvm: Vec<interfrost::api::minecraft::Argument> = serde_json::from_str(
+            r#"[
+                { "rules": [{ "action": "allow" }],
+                  "value": ["-Dos.name=Windows 10", "-Dos.version=10.0"] },
+                "-DFabricMcEmu= net.minecraft.client.main.Main "
+            ]"#,
+        )
+        .unwrap();
+        let dir = std::env::temp_dir();
+
+        let args = java_arguments(
+            Some(&jvm),
+            &dir,
+            &dir,
+            "/libs/client.jar",
+            "1.21",
+            2048,
+            String::new(),
+            "amd64",
+            21,
+        )
+        .unwrap();
+
+        assert_eq!(
+            args[..3],
+            [
+                "-Dos.name=Windows 10",
+                "-Dos.version=10.0",
+                "-DFabricMcEmu=net.minecraft.client.main.Main",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_main_class_wrapped_onto_the_next_line_is_read_whole() {
+        let wrapped = "Manifest-Version: 1.0\r\n\
+                       Main-Class: com.example.installer.processors.with.a.long.package.name.Co\r\n \
+                       nsoleTool\r\nBuilt-By: ci\r\n";
+        assert_eq!(
+            manifest_main_class(wrapped).as_deref(),
+            Some("com.example.installer.processors.with.a.long.package.name.ConsoleTool")
+        );
+        assert_eq!(
+            manifest_main_class("Main-Class: a.Main\n").as_deref(),
+            Some("a.Main")
+        );
+        assert_eq!(manifest_main_class("Manifest-Version: 1.0\n"), None);
     }
 }

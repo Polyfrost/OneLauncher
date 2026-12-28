@@ -80,7 +80,15 @@ pub fn path_block(caption: &'static str, path: &std::path::Path) -> Element {
 }
 
 pub fn fmt_date(ts: chrono::DateTime<chrono::Utc>) -> String {
-    ts.format("%Y-%m-%d %H:%M").to_string()
+    fmt_date_in(ts, &chrono::Local)
+}
+
+fn fmt_date_in<Tz>(ts: chrono::DateTime<chrono::Utc>, zone: &Tz) -> String
+where
+    Tz: chrono::TimeZone,
+    Tz::Offset: std::fmt::Display,
+{
+    ts.with_timezone(zone).format("%Y-%m-%d %H:%M").to_string()
 }
 
 pub fn fmt_local_datetime(ts: chrono::DateTime<chrono::FixedOffset>) -> String {
@@ -98,7 +106,10 @@ pub fn fmt_local_datetime(ts: chrono::DateTime<chrono::FixedOffset>) -> String {
 /// Shortest band is a minute nothing re-renders on a timer so a seconds counter
 /// would freeze at whatever it read when the row was drawn
 pub fn relative_time(created_at: Instant) -> String {
-    let secs = created_at.elapsed().as_secs();
+    relative_label(created_at.elapsed().as_secs())
+}
+
+fn relative_label(secs: u64) -> String {
     match secs {
         0..=59 => t("oneclient.ui.relative_time.just_now").to_string(),
         60..=3599 => tf("oneclient.ui.relative_time.minutes", &[&(secs / 60)]),
@@ -108,15 +119,25 @@ pub fn relative_time(created_at: Instant) -> String {
 }
 
 pub fn relative_since(at: chrono::DateTime<chrono::Utc>) -> String {
+    // An `Instant` can't reach back past the last boot so this never goes through one
     let elapsed = (chrono::Utc::now() - at).to_std().unwrap_or_default();
-    relative_time(Instant::now().checked_sub(elapsed).unwrap_or_else(Instant::now))
+    relative_label(elapsed.as_secs())
+}
+
+/// Midnights between the two so yesterday evening is a day ago by the next morning
+fn calendar_days_between<Tz: chrono::TimeZone>(
+    then: chrono::DateTime<chrono::Utc>,
+    now: &chrono::DateTime<Tz>,
+) -> i64 {
+    let then = then.with_timezone(&now.timezone()).date_naive();
+    (now.date_naive() - then).num_days()
 }
 
 pub fn last_played_label(ts: Option<chrono::DateTime<chrono::Utc>>) -> String {
     let Some(ts) = ts else {
         return t("oneclient.ui.last_played.never").to_string();
     };
-    match (chrono::Utc::now() - ts).num_days() {
+    match calendar_days_between(ts, &chrono::Local::now()) {
         ..=0 => t("oneclient.ui.last_played.today").to_string(),
         1 => t("oneclient.ui.last_played.yesterday").to_string(),
         d @ 2..=6 => tf("oneclient.ui.last_played.days", &[&d]),
@@ -284,4 +305,47 @@ impl ImageFallbackExt for ImageViewer {
 
 pub fn window_logical_size() -> Size2D {
     *Platform::get().current_window().root_size.peek()
+}
+
+#[cfg(test)]
+mod tests {
+    use chrono::{DateTime, Duration, FixedOffset, Utc};
+
+    use super::*;
+
+    fn at(text: &str) -> DateTime<Utc> {
+        text.parse().unwrap()
+    }
+
+    #[test]
+    fn yesterday_evening_is_a_day_ago_the_next_morning() {
+        let zone = FixedOffset::west_opt(3 * 3600).unwrap();
+        let morning = at("2026-07-16T12:00:00Z").with_timezone(&zone);
+
+        // 22:00 the evening before and 00:30 the same day, both in that zone
+        assert_eq!(
+            calendar_days_between(at("2026-07-16T01:00:00Z"), &morning),
+            1
+        );
+        assert_eq!(
+            calendar_days_between(at("2026-07-16T03:30:00Z"), &morning),
+            0
+        );
+    }
+
+    #[test]
+    fn dates_are_shown_in_the_given_zone() {
+        let zone = FixedOffset::west_opt(3 * 3600).unwrap();
+        assert_eq!(
+            fmt_date_in(at("2026-07-16T01:00:00Z"), &zone),
+            "2026-07-15 22:00"
+        );
+    }
+
+    #[test]
+    fn an_age_longer_than_the_uptime_is_still_counted() {
+        let label = relative_since(Utc::now() - Duration::days(4000));
+        assert_eq!(label, relative_label(4000 * 86_400));
+        assert_ne!(label, relative_label(0));
+    }
 }

@@ -179,32 +179,18 @@ fn subsequence_span(hay: &str, needle: &str) -> Option<usize> {
         return None;
     }
 
-    // Earliest end then latest start walking back from it the tightest window
-    let mut n = 0;
-    let mut end = None;
-    for (i, c) in hay.iter().enumerate() {
-        if *c == needle[n] {
-            n += 1;
-            if n == needle.len() {
-                end = Some(i);
-                break;
-            }
-        }
-    }
-    let end = end?;
-
-    let mut n = needle.len();
-    let mut start = 0;
-    for i in (0..=end).rev() {
-        if hay[i] == needle[n - 1] {
-            n -= 1;
-            if n == 0 {
-                start = i;
-                break;
-            }
-        }
-    }
-    Some(end - start + 1)
+    // From every start the earliest end is the tightest, the best of those wins
+    (0..=hay.len() - needle.len())
+        .filter(|&start| hay[start] == needle[0])
+        .filter_map(|start| {
+            let mut left = needle.iter().peekable();
+            let len = hay[start..].iter().position(|c| {
+                left.next_if_eq(&c);
+                left.peek().is_none()
+            })?;
+            Some(len + 1)
+        })
+        .min()
 }
 
 /// Optimal string alignment distance giving up once it exceeds `max`
@@ -348,5 +334,13 @@ mod tests {
         let whole = q.score("Sodium").unwrap();
         assert_eq!(q.best_score(["Fabric API", "Sodium"]), Some(whole));
         assert_eq!(q.best_score(["Fabric API", "fabric-api.jar"]), None);
+    }
+
+    #[test]
+    fn the_tightest_window_counts_even_when_a_wider_one_ends_first() {
+        assert_eq!(subsequence_span("s-o-d-i-u-m sodxium", "sodium"), Some(7));
+        assert_eq!(subsequence_span("sodxium s-o-d-i-u-m", "sodium"), Some(7));
+        assert_eq!(subsequence_span("sodium", "sodium"), Some(6));
+        assert_eq!(subsequence_span("sodiu", "sodium"), None);
     }
 }

@@ -290,11 +290,12 @@ fn parse<T>(
 
 fn parse_memory(value: &str) -> anyhow::Result<u32> {
     let lower = value.to_lowercase();
-    let (number, scale) = match lower.strip_suffix(['g', 'm']) {
-        Some(number) if lower.ends_with('g') => (number, 1024),
-        Some(number) => (number, 1),
-        None => (lower.as_str(), 1),
-    };
+    let lower = lower.trim();
+    // Longest first, `read` prints the value back as `4096 MB`
+    let (number, scale) = [("gb", 1024), ("mb", 1), ("g", 1024), ("m", 1)]
+        .into_iter()
+        .find_map(|(unit, scale)| Some((lower.strip_suffix(unit)?, scale)))
+        .unwrap_or((lower, 1));
     let amount: u32 = number
         .trim()
         .parse()
@@ -727,5 +728,14 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn memory_takes_the_units_it_is_shown_in() {
+        for value in ["4096", "4096m", "4096 MB", "4G", "4gb", " 4 GB "] {
+            assert_eq!(parse_memory(value).unwrap(), 4096, "{value}");
+        }
+        assert!(parse_memory("GB").is_err());
+        assert!(parse_memory("4 TB").is_err());
     }
 }

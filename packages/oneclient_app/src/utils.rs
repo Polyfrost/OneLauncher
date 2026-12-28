@@ -200,8 +200,12 @@ pub fn version_label(major: u32, (minor, patch): VersionKey) -> String {
 pub fn format_size(bytes: u64) -> String {
     const KB: f64 = 1024.;
     const MB: f64 = KB * 1024.;
+    const GB: f64 = MB * 1024.;
     let b = bytes as f64;
-    if b >= MB {
+    // Each unit starts where the one below would round up to 1024
+    if b >= GB - MB * 0.05 {
+        format!("{:.1} GB", b / GB)
+    } else if b >= MB - KB * 0.5 {
         format!("{:.1} MB", b / MB)
     } else if b >= KB {
         format!("{:.0} KB", b / KB)
@@ -297,7 +301,8 @@ pub fn format_durations(secs: i64) -> String {
 /// `1500` -> `1.5K` `2_400_000` -> `2.4M`
 pub fn abbreviate_number(n: u64) -> String {
     let f = n as f64;
-    if f >= 1_000_000.0 {
+    // From here on one decimal of K would read 1000.0K
+    if f >= 999_950.0 {
         format!("{:.1}M", f / 1_000_000.0)
     } else if f >= 1_000.0 {
         format!("{:.1}K", f / 1_000.0)
@@ -618,5 +623,24 @@ mod tests {
         let clusters = [versioned(1, "1.21")];
 
         assert_eq!(line_title(line(21, None), &clusters), "1.21");
+    }
+
+    #[test]
+    fn a_number_never_rounds_up_to_a_thousand_of_its_unit() {
+        assert_eq!(abbreviate_number(999), "999");
+        assert_eq!(abbreviate_number(1_500), "1.5K");
+        assert_eq!(abbreviate_number(999_949), "999.9K");
+        assert_eq!(abbreviate_number(999_950), "1.0M");
+        assert_eq!(abbreviate_number(2_400_000), "2.4M");
+    }
+
+    #[test]
+    fn sizes_move_to_the_next_unit_and_reach_gigabytes() {
+        assert_eq!(format_size(1023), "1023 B");
+        assert_eq!(format_size(1024), "1 KB");
+        assert_eq!(format_size(1024 * 1024 - 1), "1.0 MB");
+        assert_eq!(format_size(500 * 1024 * 1024), "500.0 MB");
+        assert_eq!(format_size(1024 * 1024 * 1024 - 1), "1.0 GB");
+        assert_eq!(format_size(5 * 1024 * 1024 * 1024), "5.0 GB");
     }
 }

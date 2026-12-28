@@ -90,7 +90,7 @@ async fn from_entries(entries: Vec<(String, Vec<u8>)>, file_name: &str, depth: u
         entries
             .iter()
             .find(|(name, _)| name == wanted)
-            .and_then(|(_, bytes)| std::str::from_utf8(bytes).ok())
+            .and_then(|(_, bytes)| oneclient_content::packages::manifest_text(bytes))
     };
     let jar_version = text(JAR_MANIFEST).and_then(|manifest| {
         manifest.lines().find_map(|line| {
@@ -197,6 +197,12 @@ fn quilt_entry(value: &serde_json::Value) -> Option<(String, Vec<Predicate>, boo
                     .map(|s| Predicate::parse(s).unwrap_or_else(Predicate::any))
                     .collect(),
                 _ => vec![Predicate::any()],
+            };
+            // An empty list asks for no version in particular, like in `fabric_ranges`
+            let predicates = if predicates.is_empty() {
+                vec![Predicate::any()]
+            } else {
+                predicates
             };
             Some((dep, predicates, optional))
         }
@@ -558,5 +564,25 @@ mod tests {
         assert!(refs.contains("com/a/B"));
         assert!(refs.contains("com/c/D"));
         assert!(refs.contains("com/e/F"));
+    }
+
+    #[test]
+    fn an_empty_quilt_version_list_accepts_any_version() {
+        let meta = parse_quilt(
+            r#"{"quilt_loader":{"id":"a","version":"1","depends":[{"id":"b","versions":[]}]}}"#,
+        )
+        .unwrap();
+        assert!(
+            meta.depends["b"]
+                .iter()
+                .any(|range| range.test(&Version::parse("1.0")))
+        );
+    }
+
+    #[tokio::test]
+    async fn a_manifest_with_a_byte_order_mark_is_still_that_mod() {
+        let manifest = "\u{feff}{\"id\":\"sodium\",\"version\":\"0.5.8\"}";
+        let entries = vec![(FABRIC.to_string(), manifest.as_bytes().to_vec())];
+        assert_eq!(from_entries(entries, "sodium.jar", 0).await.id, "sodium");
     }
 }

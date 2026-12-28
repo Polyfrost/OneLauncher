@@ -1956,28 +1956,8 @@ fn github_mod_file() -> BundleFile {
     }
 }
 
-#[tokio::test]
-async fn an_outdated_github_mod_left_on_keeps_the_bundle_taking_mods() {
-    let state = oneclient_core::dev::ephemeral_state().await.unwrap();
-    oneclient_core::dev::seed_bundle_archive(
-        &state,
-        manifest(vec![
-            managed_file(true),
-            github_mod_file(),
-            newly_shipped_file(),
-        ]),
-    )
-    .await
-    .unwrap();
-    let cluster_id = cluster_with_tracked_mod(&state).await;
-
+async fn track_old_github_mod(state: &LauncherState, cluster_id: i64) {
     let db = &state.services.db;
-    artifact_dao::update_cluster_artifact(db, cluster_id, HASH, "sodium.jar", 0)
-        .await
-        .unwrap();
-    bundle_dao::save_override(db, cluster_id, BUNDLE, PROJECT_ID, OverrideType::Disabled)
-        .await
-        .unwrap();
     artifact_dao::insert_artifact(
         db,
         GITHUB_OLD_HASH,
@@ -2001,6 +1981,31 @@ async fn an_outdated_github_mod_left_on_keeps_the_bundle_taking_mods() {
     )
     .await
     .unwrap();
+}
+
+#[tokio::test]
+async fn an_outdated_github_mod_left_on_keeps_the_bundle_taking_mods() {
+    let state = oneclient_core::dev::ephemeral_state().await.unwrap();
+    oneclient_core::dev::seed_bundle_archive(
+        &state,
+        manifest(vec![
+            managed_file(true),
+            github_mod_file(),
+            newly_shipped_file(),
+        ]),
+    )
+    .await
+    .unwrap();
+    let cluster_id = cluster_with_tracked_mod(&state).await;
+
+    let db = &state.services.db;
+    artifact_dao::update_cluster_artifact(db, cluster_id, HASH, "sodium.jar", 0)
+        .await
+        .unwrap();
+    bundle_dao::save_override(db, cluster_id, BUNDLE, PROJECT_ID, OverrideType::Disabled)
+        .await
+        .unwrap();
+    track_old_github_mod(&state, cluster_id).await;
 
     let check = check_bundle_updates(
         cluster_id,
@@ -4986,24 +4991,10 @@ async fn picking_the_bundle_loader_lets_it_follow_later_bundles() {
     );
 }
 
-#[tokio::test]
-async fn migrated_cluster_updates_from_the_renamed_bundle() {
-    const RENAMED: &str = "Test Bundle 26.4.1";
-    let state = oneclient_core::dev::ephemeral_state().await.unwrap();
+const RENAMED: &str = "Test Bundle 26.4.1";
+
+async fn move_to_26_4_1(state: &LauncherState, cluster_id: i64) {
     let db = &state.services.db;
-    seed_delisted_bundle(&state).await;
-    let cluster_id = cluster_with_tracked_mod(&state).await;
-
-    let mut newer = managed_file(true);
-    if let BundleFileKind::Managed { version_id, .. } = &mut newer.kind {
-        *version_id = "v2".to_string();
-    }
-    let mut renamed = named_manifest(RENAMED, vec![newer]);
-    renamed.mc_version = "26.4.1".to_string();
-    oneclient_core::dev::seed_bundle_archive(&state, renamed)
-        .await
-        .unwrap();
-
     let source = cluster_dao::get_by_id(db, cluster_id)
         .await
         .unwrap()
@@ -5023,6 +5014,346 @@ async fn migrated_cluster_updates_from_the_renamed_bundle() {
     .await
     .unwrap()
     .unwrap();
+}
+
+fn renamed_manifest(name: &str, category: &str, files: Vec<BundleFile>) -> BundleManifest {
+    let mut m = named_manifest(name, files);
+    m.mc_version = "26.4.1".to_string();
+    m.category = category.to_string();
+    m
+}
+
+async fn sorted_overrides(state: &LauncherState, cluster_id: i64) -> Vec<(String, String, String)> {
+    let mut rows: Vec<_> = bundle_dao::list_overrides(&state.services.db, cluster_id)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|row| (row.bundle_name, row.package_id, row.override_type))
+        .collect();
+    rows.sort();
+    rows
+}
+
+#[tokio::test]
+async fn an_opted_in_mod_follows_its_new_bundle_and_dropped_mods_leave() {
+    const MOVED: &str = "Other Bundle 26.4.1";
+    let state = oneclient_core::dev::ephemeral_state().await.unwrap();
+    let db = &state.services.db;
+    seed_delisted_bundle(&state).await;
+    clusters_numbered_from(&state, 12000).await;
+    let cluster_id = cluster_with_tracked_mod(&state).await;
+    track_old_github_mod(&state, cluster_id).await;
+    bundle_dao::save_override(db, cluster_id, BUNDLE, GITHUB_MOD_ID, OverrideType::Enabled)
+        .await
+        .unwrap();
+
+    let body = vec![7u8; 4096];
+    let sha1 = polyio::sha1_bytes(&body);
+    let (url, _) = serve_jar(body, None).await;
+    let mut newer = github_mod_served(&url, &sha1, 4096);
+    newer.enabled = false;
+    seed_bundle_with_pack(
+        &state,
+        renamed_manifest(RENAMED, "test", vec![resource_pack_file()]),
+    )
+    .await;
+    seed_bundle_with_pack(&state, renamed_manifest(MOVED, "other", vec![newer])).await;
+    bundle_dao::save_override(db, cluster_id, RENAMED, "looks", OverrideType::Removed)
+        .await
+        .unwrap();
+    move_to_26_4_1(&state, cluster_id).await;
+
+    apply_and_install(&state, cluster_id).await;
+
+    assert_eq!(enabled_link(&state, cluster_id, &sha1).await, Some(true));
+    assert!(!linked(&state, cluster_id, HASH).await);
+    assert!(!linked(&state, cluster_id, GITHUB_OLD_HASH).await);
+    assert_eq!(
+        sorted_overrides(&state, cluster_id).await,
+        [
+            (
+                MOVED.to_string(),
+                GITHUB_MOD_ID.to_string(),
+                "enabled".to_string()
+            ),
+            (
+                RENAMED.to_string(),
+                "looks".to_string(),
+                "removed".to_string()
+            ),
+        ]
+    );
+
+    let check = check_bundle_updates(
+        cluster_id,
+        state.bundles.as_ref(),
+        &state.services.content(),
+    )
+    .await
+    .unwrap();
+    assert!(check.updates_available.is_empty());
+    assert!(check.removals_available.is_empty());
+}
+
+#[tokio::test]
+async fn a_mod_tracked_by_its_hash_follows_the_bundle_that_gave_it_an_id() {
+    const MOVED: &str = "Other Bundle 26.4.1";
+    let state = oneclient_core::dev::ephemeral_state().await.unwrap();
+    let db = &state.services.db;
+    seed_delisted_bundle(&state).await;
+    let cluster_id = cluster_with_tracked_mod(&state).await;
+    track_old_github_mod(&state, cluster_id).await;
+    bundle_dao::track_bundle_artifact(
+        db,
+        cluster_id,
+        GITHUB_OLD_HASH,
+        BUNDLE,
+        GITHUB_OLD_HASH,
+        GITHUB_OLD_HASH,
+    )
+    .await
+    .unwrap();
+    bundle_dao::save_override(
+        db,
+        cluster_id,
+        BUNDLE,
+        GITHUB_OLD_HASH,
+        OverrideType::Enabled,
+    )
+    .await
+    .unwrap();
+
+    let mut same = github_mod_file();
+    same.enabled = false;
+    if let BundleFileKind::External { file, .. } = &mut same.kind {
+        file.sha1 = GITHUB_OLD_HASH.to_string();
+    }
+    for renamed in [
+        renamed_manifest(RENAMED, "test", vec![managed_file(true)]),
+        renamed_manifest(MOVED, "other", vec![same]),
+    ] {
+        oneclient_core::dev::seed_bundle_archive(&state, renamed)
+            .await
+            .unwrap();
+    }
+    move_to_26_4_1(&state, cluster_id).await;
+
+    let check = check_bundle_updates(
+        cluster_id,
+        state.bundles.as_ref(),
+        &state.services.content(),
+    )
+    .await
+    .unwrap();
+
+    assert!(
+        check.removals_available.is_empty(),
+        "{:?}",
+        check.removals_available
+    );
+    assert_eq!(
+        sorted_overrides(&state, cluster_id).await,
+        [(
+            MOVED.to_string(),
+            GITHUB_MOD_ID.to_string(),
+            "enabled".to_string()
+        )]
+    );
+    let tracked = bundle_dao::get_bundle_tracked(db, cluster_id, GITHUB_OLD_HASH)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(tracked.bundle_name.as_deref(), Some(MOVED));
+}
+
+#[tokio::test]
+async fn mods_turned_off_or_deleted_stay_that_way_after_a_version_move() {
+    let state = oneclient_core::dev::ephemeral_state().await.unwrap();
+    let db = &state.services.db;
+    seed_delisted_bundle(&state).await;
+    let cluster_id = cluster_with_tracked_mod(&state).await;
+    artifact_dao::update_cluster_artifact(db, cluster_id, HASH, "sodium.jar", 0)
+        .await
+        .unwrap();
+    for (bundle, package_id, choice) in [
+        (BUNDLE, PROJECT_ID, OverrideType::Disabled),
+        (BUNDLE, "newcomer", OverrideType::Removed),
+        (BUNDLE, "looks", OverrideType::Enabled),
+        (RENAMED, "looks", OverrideType::Disabled),
+    ] {
+        bundle_dao::save_override(db, cluster_id, bundle, package_id, choice)
+            .await
+            .unwrap();
+    }
+    bundle_dao::save_bundle_choices(db, cluster_id, &[(BUNDLE.to_string(), true)])
+        .await
+        .unwrap();
+    bundle_dao::set_type_opt_out(db, cluster_id, BUNDLE, ContentType::Shader as i64, true)
+        .await
+        .unwrap();
+
+    let mut newer = managed_file(true);
+    if let BundleFileKind::Managed { version_id, .. } = &mut newer.kind {
+        *version_id = "v2".to_string();
+    }
+    oneclient_core::dev::seed_bundle_archive(
+        &state,
+        renamed_manifest(
+            RENAMED,
+            "test",
+            vec![newer, newly_shipped_file(), resource_pack_file()],
+        ),
+    )
+    .await
+    .unwrap();
+    move_to_26_4_1(&state, cluster_id).await;
+
+    let check = check_bundle_updates(
+        cluster_id,
+        state.bundles.as_ref(),
+        &state.services.content(),
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(check.updates_available.len(), 1);
+    assert_eq!(check.updates_available[0].new_version_id, "v2");
+    assert!(check.additions_available.is_empty());
+    assert!(check.removals_available.is_empty());
+    assert_eq!(
+        sorted_overrides(&state, cluster_id).await,
+        [
+            ("looks", "disabled"),
+            ("newcomer", "removed"),
+            (PROJECT_ID, "disabled")
+        ]
+        .map(|(package, choice)| (
+            RENAMED.to_string(),
+            package.to_string(),
+            choice.to_string()
+        ))
+    );
+    assert_eq!(
+        bundle_dao::list_bundle_choices(db, cluster_id)
+            .await
+            .unwrap(),
+        [(RENAMED.to_string(), true)]
+    );
+    assert_eq!(
+        bundle_dao::list_type_opt_outs(db, cluster_id)
+            .await
+            .unwrap(),
+        [(RENAMED.to_string(), ContentType::Shader as i64)]
+    );
+}
+
+#[tokio::test]
+async fn mods_wait_for_their_bundle_to_reach_the_new_version() {
+    let state = oneclient_core::dev::ephemeral_state().await.unwrap();
+    let db = &state.services.db;
+    let ctx = state.services.content();
+    seed_delisted_bundle(&state).await;
+    let cluster_id = cluster_with_tracked_mod(&state).await;
+    artifact_dao::update_cluster_artifact(db, cluster_id, HASH, "sodium.jar", 0)
+        .await
+        .unwrap();
+    bundle_dao::save_override(db, cluster_id, BUNDLE, PROJECT_ID, OverrideType::Disabled)
+        .await
+        .unwrap();
+    bundle_dao::save_bundle_choices(db, cluster_id, &[(BUNDLE.to_string(), true)])
+        .await
+        .unwrap();
+    let off = |bundle: &str| {
+        [(
+            bundle.to_string(),
+            PROJECT_ID.to_string(),
+            "disabled".to_string(),
+        )]
+    };
+
+    let other = |files| renamed_manifest("Other Bundle 26.4.1", "other", files);
+    seed_bundle_with_pack(&state, other(vec![managed_file(false)])).await;
+    move_to_26_4_1(&state, cluster_id).await;
+    apply_and_install(&state, cluster_id).await;
+    assert!(linked(&state, cluster_id, HASH).await);
+    assert_eq!(sorted_overrides(&state, cluster_id).await, off(BUNDLE));
+
+    seed_bundle_with_pack(&state, other(vec![])).await;
+    let mut opt_in = renamed_manifest(RENAMED, "test", vec![]);
+    opt_in.enabled = false;
+    seed_bundle_with_pack(&state, opt_in).await;
+    let pending = oneclient_content::bundles::pending_bundle_choices(
+        cluster_id,
+        state.bundles.as_ref(),
+        &ctx,
+    )
+    .await
+    .unwrap();
+    assert!(
+        pending.is_empty(),
+        "an accepted bundle must not ask again after a version move"
+    );
+    apply_and_install(&state, cluster_id).await;
+    assert!(!linked(&state, cluster_id, HASH).await);
+    assert_eq!(sorted_overrides(&state, cluster_id).await, off(RENAMED));
+}
+
+#[tokio::test]
+async fn a_pack_shared_from_another_version_is_not_a_version_move() {
+    let state = oneclient_core::dev::ephemeral_state().await.unwrap();
+    let db = &state.services.db;
+    seed_delisted_bundle(&state).await;
+    oneclient_core::dev::seed_bundle_archive(
+        &state,
+        renamed_manifest(RENAMED, "test", vec![newly_shipped_file()]),
+    )
+    .await
+    .unwrap();
+    let cluster_id = cluster_with_tracked_mod(&state).await;
+    remove_artifact_from_cluster(cluster_id, HASH, false, &state.services.content())
+        .await
+        .unwrap();
+    track_bundle_copy(&state, cluster_id, &resource_pack_file()).await;
+    let choices = [(BUNDLE.to_string(), true)];
+    bundle_dao::save_bundle_choices(db, cluster_id, &choices)
+        .await
+        .unwrap();
+    move_to_26_4_1(&state, cluster_id).await;
+
+    let check = check_bundle_updates(
+        cluster_id,
+        state.bundles.as_ref(),
+        &state.services.content(),
+    )
+    .await
+    .unwrap();
+
+    assert!(check.removals_available.is_empty());
+    assert_eq!(
+        bundle_dao::list_bundle_choices(db, cluster_id)
+            .await
+            .unwrap(),
+        choices
+    );
+}
+
+#[tokio::test]
+async fn migrated_cluster_updates_from_the_renamed_bundle() {
+    let state = oneclient_core::dev::ephemeral_state().await.unwrap();
+    seed_delisted_bundle(&state).await;
+    let cluster_id = cluster_with_tracked_mod(&state).await;
+
+    let mut newer = managed_file(true);
+    if let BundleFileKind::Managed { version_id, .. } = &mut newer.kind {
+        *version_id = "v2".to_string();
+    }
+    let mut renamed = named_manifest(RENAMED, vec![newer]);
+    renamed.mc_version = "26.4.1".to_string();
+    oneclient_core::dev::seed_bundle_archive(&state, renamed)
+        .await
+        .unwrap();
+
+    move_to_26_4_1(&state, cluster_id).await;
 
     let check = check_bundle_updates(
         cluster_id,
@@ -5046,12 +5377,9 @@ async fn bundles_never_update_mods_from_an_imported_modpack() {
     if let BundleFileKind::Managed { version_id, .. } = &mut newer.kind {
         *version_id = "v2".to_string();
     }
-    oneclient_core::dev::seed_bundle_archive(
-        &state,
-        named_manifest("Sibling Bundle", vec![newer]),
-    )
-    .await
-    .unwrap();
+    oneclient_core::dev::seed_bundle_archive(&state, named_manifest("Sibling Bundle", vec![newer]))
+        .await
+        .unwrap();
 
     for (tracked_under, updates) in [
         (BUNDLE, 1),
@@ -5086,7 +5414,11 @@ async fn launch_refills_a_retired_version_from_its_last_bundles() {
     for (name, id, synced_at) in [
         (BUNDLE, "kept", "2026-12-17T04:46:04.845330+00:00"),
         (SHARED_BUNDLE, "removed", "2026-12-17T04:46:04.845853+00:00"),
-        ("Dropped Earlier", "stale", "2026-12-09T21:15:02.948638+00:00"),
+        (
+            "Dropped Earlier",
+            "stale",
+            "2026-12-09T21:15:02.948638+00:00",
+        ),
     ] {
         let body = id.repeat(64).into_bytes();
         let sha1 = polyio::sha1_bytes(&body);
@@ -5094,7 +5426,10 @@ async fn launch_refills_a_retired_version_from_its_last_bundles() {
         let (url, _) = serve_jar(body, None).await;
         let mut file = github_mod_served(&url, &sha1, size);
         file.path = format!("mods/{id}.jar");
-        if let BundleFileKind::External { file: ext, id: key, .. } = &mut file.kind {
+        if let BundleFileKind::External {
+            file: ext, id: key, ..
+        } = &mut file.kind
+        {
             ext.name = format!("{id}.jar");
             *key = Some(id.to_string());
         }

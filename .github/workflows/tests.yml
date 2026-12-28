@@ -24,8 +24,8 @@ jobs:
           # Pull request caches would push the nightly and release caches out of the repo's quota
           restore-cache: false
 
-      - name: Content and database tests
-        run: cargo test --locked --no-fail-fast -p oneclient_content -p oneclient_db
+      - name: Content, database and network tests
+        run: cargo test --locked --no-fail-fast -p oneclient_content -p oneclient_db -p oneclient_net
 
       - name: Bundle update tests
         if: ${{ !cancelled() }}

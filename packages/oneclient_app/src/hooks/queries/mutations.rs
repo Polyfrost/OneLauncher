@@ -235,6 +235,11 @@ pub enum ClusterAction {
         hash: String,
         enabled: bool,
     },
+    SwitchArtifact {
+        cluster_id: ClusterId,
+        on: String,
+        off: Vec<String>,
+    },
     RemoveArtifact {
         cluster_id: ClusterId,
         hash: String,
@@ -367,6 +372,7 @@ impl MutationCapability for ClusterMutation {
         let mut created = None;
         let result = match keys {
             ClusterAction::SetArtifactEnabled { cluster_id, .. }
+            | ClusterAction::SwitchArtifact { cluster_id, .. }
             | ClusterAction::RemoveArtifact { cluster_id, .. }
             | ClusterAction::RemoveBundlePackageFromDisk { cluster_id, .. }
             | ClusterAction::DeleteBundledArtifact { cluster_id, .. }
@@ -384,6 +390,7 @@ impl MutationCapability for ClusterMutation {
                 })
             }
             ClusterAction::SetArtifactEnabled { cluster_id, .. }
+            | ClusterAction::SwitchArtifact { cluster_id, .. }
             | ClusterAction::RemoveArtifact { cluster_id, .. }
             | ClusterAction::RemoveBundlePackageFromDisk { cluster_id, .. }
             | ClusterAction::SetFolderPackEnabled { cluster_id, .. }
@@ -403,6 +410,13 @@ impl MutationCapability for ClusterMutation {
                 hash,
                 enabled,
             } => oneclient_core::set_artifact_enabled_to(*cluster_id, hash, *enabled, content)
+                .await
+                .map(|live| notify_deferred(live, *cluster_id)),
+            ClusterAction::SwitchArtifact {
+                cluster_id,
+                on,
+                off,
+            } => oneclient_core::switch_artifact(*cluster_id, on, off, content)
                 .await
                 .map(|live| notify_deferred(live, *cluster_id)),
             ClusterAction::RemoveArtifact { cluster_id, hash } => {
@@ -971,7 +985,10 @@ impl MutationCapability for ClusterMutation {
             ClusterAction::Batch(actions) => actions
                 .iter()
                 .all(|a| matches!(a, ClusterAction::SetArtifactEnabled { .. })),
-            keys => matches!(keys, ClusterAction::SetArtifactEnabled { .. }),
+            keys => matches!(
+                keys,
+                ClusterAction::SetArtifactEnabled { .. } | ClusterAction::SwitchArtifact { .. }
+            ),
         };
         if enabled_only {
             invalidate_enabled_flag_queries().await;

@@ -1,6 +1,8 @@
 // The install futures these tests await are deeper than the default layout limit
 #![recursion_limit = "256"]
 
+mod common;
+
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -5468,4 +5470,110 @@ async fn launch_refills_a_retired_version_from_its_last_bundles() {
         .await
         .unwrap();
     assert!(check.removals_available.is_empty());
+}
+
+#[tokio::test]
+async fn a_crash_over_an_old_copy_offers_the_bundled_one_that_is_off() {
+    use oneclient_core::game::{CrashDiagnosis, ModProblem, ModProblemKind, ModRef};
+    use oneclient_events::CrashModAction;
+
+    const OWN_HASH: &str = "9999999999999999999999999999999999999999";
+
+    let state = oneclient_core::dev::ephemeral_state().await.unwrap();
+    let ctx = state.services.content();
+    let db = &state.services.db;
+    let cluster_id = cluster_with_tracked_mod(&state).await;
+    remove_artifact_from_cluster(cluster_id, HASH, false, &ctx)
+        .await
+        .unwrap();
+
+    let bundled = "8888888888888888888888888888888888888888";
+    for (hash, version, enabled) in [(OWN_HASH, "0.5.1", 1), (bundled, "0.6.5", 0)] {
+        let relative = format!("artifacts/crash-switch/{version}.jar");
+        let path = oneclient_common::paths::data_dir().unwrap().join(&relative);
+        tokio::fs::create_dir_all(path.parent().unwrap())
+            .await
+            .unwrap();
+        let metadata = format!(r#"{{"schemaVersion":1,"id":"sodium","version":"{version}"}}"#);
+        common::write_archive(&path, vec![("fabric.mod.json", metadata.into_bytes())]).await;
+        artifact_dao::insert_artifact(
+            db,
+            hash,
+            ContentType::Mod as i64,
+            &relative,
+            &format!("{version}.jar"),
+            Some(1),
+        )
+        .await
+        .unwrap();
+        artifact_dao::link_cluster_artifact(db, cluster_id, hash, &format!("{version}.jar"))
+            .await
+            .unwrap();
+        artifact_dao::update_cluster_artifact(
+            db,
+            cluster_id,
+            hash,
+            &format!("{version}.jar"),
+            enabled,
+        )
+        .await
+        .unwrap();
+    }
+    bundle_dao::track_bundle_artifact(db, cluster_id, bundled, BUNDLE, "v2", PROJECT_ID)
+        .await
+        .unwrap();
+
+    let needs = |wanted: &str| CrashDiagnosis::ModLoadFailure {
+        problems: vec![ModProblem {
+            kind: ModProblemKind::WrongVersion,
+            required_by: Some(ModRef::with_id("Iris", "iris")),
+            dependency: ModRef::with_id("Sodium", "sodium").at(Some("0.5.1")),
+            wanted: Some(wanted.to_string()),
+        }],
+    };
+
+    let issues = oneclient_core::game::crash_mod_issues(
+        &state.services,
+        cluster_id,
+        &needs("0.6.0 or later"),
+    )
+    .await;
+    assert_eq!(
+        issues[0].target.action,
+        Some(CrashModAction::Switch {
+            on: bundled.to_string(),
+            version: "0.6.5".to_string(),
+            off: vec![OWN_HASH.to_string()],
+        })
+    );
+
+    let issues = oneclient_core::game::crash_mod_issues(
+        &state.services,
+        cluster_id,
+        &needs("0.7.0 or later"),
+    )
+    .await;
+    assert_eq!(issues[0].target.action, None);
+
+    let off = ["gone".to_string(), OWN_HASH.to_string()];
+    let enabled = async |hash| {
+        artifact_dao::get_cluster_artifact(db, cluster_id, hash)
+            .await
+            .unwrap()
+            .is_some_and(|link| link.enabled != 0)
+    };
+    assert!(
+        oneclient_core::switch_artifact(cluster_id, "gone", &off, &ctx)
+            .await
+            .is_err()
+    );
+    assert!(enabled(OWN_HASH).await);
+
+    assert!(
+        oneclient_core::switch_artifact(cluster_id, bundled, &off, &ctx)
+            .await
+            .is_err()
+    );
+    assert!(enabled(bundled).await);
+    assert!(!enabled(OWN_HASH).await);
 }

@@ -1,3 +1,6 @@
+use std::cmp::Ordering;
+
+use oneclient_content::packages::fabric_version::compare;
 use oneclient_events::{CrashMod, CrashModAction, CrashModIssue, CrashModIssueKind, VersionRange};
 
 pub(crate) const MAX_PROBLEMS: usize = 256;
@@ -508,6 +511,80 @@ pub(crate) fn attach_bundled(
             fill(source);
         }
     }
+}
+
+fn is_replaceable(issue: &CrashModIssue) -> bool {
+    issue.kind == CrashModIssueKind::WrongVersion && !is_platform_row(&issue.target)
+}
+
+pub(crate) fn has_replaceable(issues: &[CrashModIssue]) -> bool {
+    issues.iter().any(is_replaceable)
+}
+
+fn accepts(range: &VersionRange, version: &str) -> bool {
+    let within = |bound: &Option<String>, inclusive, outside| {
+        bound.as_deref().is_none_or(|bound| {
+            let ordering = compare(version, bound);
+            ordering != outside && (inclusive || ordering != Ordering::Equal)
+        })
+    };
+
+    within(&range.min, range.min_inclusive, Ordering::Less)
+        && within(&range.max, range.max_inclusive, Ordering::Greater)
+}
+
+/// Offers the newest copy that is off and that no mod rejecting the live one rejects too
+pub(crate) fn offer_switch(
+    issues: &mut [CrashModIssue],
+    problems: &[ModProblem],
+    jars: &[InstalledJar],
+) {
+    for issue in issues.iter_mut().filter(|issue| is_replaceable(issue)) {
+        let target = &mut issue.target;
+        let key = target
+            .id
+            .as_ref()
+            .unwrap_or(&target.name)
+            .to_ascii_lowercase();
+        let ranges = |kind| {
+            problems
+                .iter()
+                .filter(|problem| problem.kind == kind && problem.dependency.key() == key)
+                .map(|problem| problem.wanted.as_deref().and_then(wanted_range))
+                .collect::<Option<Vec<_>>>()
+        };
+        let (Some(needed), Some(broken)) = (
+            ranges(ModProblemKind::WrongVersion),
+            ranges(ModProblemKind::Incompatible),
+        ) else {
+            continue;
+        };
+
+        let (live, parked): (Vec<_>, Vec<_>) = jars
+            .iter()
+            .filter(|jar| jar.is(target))
+            .partition(|jar| jar.enabled);
+        let Some((jar, version)) = parked
+            .into_iter()
+            .filter_map(|jar| Some((jar, jar.version.as_deref()?)))
+            .filter(|(_, version)| {
+                needed.iter().all(|range| accepts(range, version))
+                    && !broken.iter().any(|range| accepts(range, version))
+            })
+            .max_by(|(_, a), (_, b)| compare(a, b))
+        else {
+            continue;
+        };
+
+        target.note = format!("{version} is disabled");
+        target.action = Some(CrashModAction::Switch {
+            on: jar.hash.clone(),
+            version: version.to_string(),
+            off: live.into_iter().map(|jar| jar.hash.clone()).collect(),
+        });
+    }
+
+    issues.sort_by_key(|issue| !matches!(issue.target.action, Some(CrashModAction::Switch { .. })));
 }
 
 #[cfg(test)]
@@ -1542,6 +1619,101 @@ mod tests {
             let issues = problem_issues(std::slice::from_ref(&problem));
             assert_eq!(issues[0].target.action, None, "{problem:?}");
         }
+    }
+
+    fn copy(hash: &str, enabled: bool, version: &str) -> InstalledJar {
+        InstalledJar {
+            hash: hash.to_string(),
+            enabled,
+            name: None,
+            id: Some("sodium".to_string()),
+            version: Some(version.to_string()),
+        }
+    }
+
+    fn switch_for(rejections: &[(ModProblemKind, &str)], jars: &[InstalledJar]) -> Option<String> {
+        let mut problems = vec![problem(
+            WrongVersion,
+            "cloth",
+            Some("other"),
+            Some("9.0"),
+            Some("8.0"),
+        )];
+        problems.extend(
+            rejections
+                .iter()
+                .enumerate()
+                .map(|(index, (kind, wanted))| {
+                    let by = format!("mod-{index}");
+                    problem(*kind, "sodium", Some(&by), Some(wanted), Some("0.5.1"))
+                }),
+        );
+        let mut issues = problem_issues(&problems);
+        offer_switch(&mut issues, &problems, jars);
+
+        match issues.remove(0).target.action {
+            Some(CrashModAction::Switch { on, off, .. }) => {
+                let live = jars.iter().filter(|jar| jar.enabled);
+                assert!(off.iter().eq(live.map(|jar| &jar.hash)));
+                Some(on)
+            }
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn a_disabled_copy_no_mod_rejects_can_replace_the_live_one() {
+        let jars = [
+            copy("own", true, "0.5.1"),
+            copy("older", false, "0.6.0"),
+            copy("bundled", false, "0.6.5"),
+            copy("test", false, "0.7.0-1"),
+        ];
+
+        for (rejections, expected) in [
+            (vec![(WrongVersion, "0.6.0 or later")], Some("test")),
+            (
+                vec![(
+                    WrongVersion,
+                    "between 0.6.0 (inclusive) and 0.7.0- (exclusive)",
+                )],
+                Some("bundled"),
+            ),
+            (
+                vec![(WrongVersion, "0.6.0 or later"), (WrongVersion, "0.6.5")],
+                Some("bundled"),
+            ),
+            (vec![(WrongVersion, "0.7.0 or later")], None),
+            (vec![(WrongVersion, "0.7a")], None),
+            (
+                vec![
+                    (WrongVersion, "0.6.0 or later"),
+                    (WrongVersion, "something else"),
+                ],
+                None,
+            ),
+            (
+                vec![
+                    (WrongVersion, "0.6.0 or later"),
+                    (Incompatible, "older than 0.6.5"),
+                ],
+                Some("test"),
+            ),
+            (
+                vec![(WrongVersion, "0.6.0"), (Incompatible, "older than 0.6.5")],
+                None,
+            ),
+        ] {
+            assert_eq!(
+                switch_for(&rejections, &jars).as_deref(),
+                expected,
+                "{rejections:?}"
+            );
+        }
+        assert_eq!(
+            switch_for(&[(WrongVersion, "0.6.5")], &jars[1..]).as_deref(),
+            Some("bundled")
+        );
     }
 
     const BOP_NEEDS_TERRABLENDER: &str = "\t - Mod 'BiomesOPlenty' (biomesoplenty) 26.3.0.0.15 requires \

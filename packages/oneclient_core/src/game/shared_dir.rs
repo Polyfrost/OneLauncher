@@ -2269,14 +2269,17 @@ pub async fn shadowed_bundle_mods(state: &LauncherState, cluster_id: i64) -> Dup
         }
     }
 
-    let loader_picks_newer = cluster_dao::get_by_id(&services.db, cluster_id)
+    let loader_picks_newer = uses_fabric_mods(services, cluster_id).await;
+    shadowed_bundle_hashes(services, cluster_id, loader_picks_newer, &mods).await
+}
+
+pub(crate) async fn uses_fabric_mods(services: &LauncherServices, cluster_id: i64) -> bool {
+    cluster_dao::get_by_id(&services.db, cluster_id)
         .await
         .ok()
         .flatten()
         .and_then(|row| GameLoader::from_repr(row.mc_loader as u8))
-        .is_some_and(|loader| matches!(loader, GameLoader::Fabric | GameLoader::Ornithe));
-
-    shadowed_bundle_hashes(services, cluster_id, loader_picks_newer, &mods).await
+        .is_some_and(|loader| matches!(loader, GameLoader::Fabric | GameLoader::Ornithe))
 }
 
 async fn shadowed_bundle_hashes(

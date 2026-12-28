@@ -788,17 +788,18 @@ pub mod frame {
     use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
     use windows::Win32::UI::WindowsAndMessaging::{
         DefWindowProcW, GWL_STYLE, GetClientRect, GetCursorPos, GetWindowLongPtrW, HTBOTTOMRIGHT,
-        HTLEFT, HTMAXBUTTON, IsIconic, IsZoomed, MINMAXINFO, STYLESTRUCT, SWP_FRAMECHANGED,
-        SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetWindowLongPtrW, SetWindowPos,
-        WINDOWPOS, WM_DPICHANGED, WM_EXITSIZEMOVE, WM_GETMINMAXINFO, WM_LBUTTONDOWN, WM_LBUTTONUP,
-        WM_MOUSEMOVE, WM_NCCALCSIZE, WM_NCDESTROY, WM_NCHITTEST, WM_NCLBUTTONDBLCLK,
+        HTCAPTION, HTLEFT, HTMAXBUTTON, IsIconic, IsZoomed, MINMAXINFO, STYLESTRUCT,
+        SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetWindowLongPtrW,
+        SetWindowPos, WINDOWPOS, WM_DPICHANGED, WM_EXITSIZEMOVE, WM_GETMINMAXINFO, WM_LBUTTONDOWN,
+        WM_LBUTTONUP, WM_MOUSEMOVE, WM_NCCALCSIZE, WM_NCDESTROY, WM_NCHITTEST, WM_NCLBUTTONDBLCLK,
         WM_NCLBUTTONDOWN, WM_NCLBUTTONUP, WM_NCMOUSELEAVE, WM_NCMOUSEMOVE, WM_SIZE,
         WM_STYLECHANGING, WM_WINDOWPOSCHANGING, WS_CAPTION, WS_THICKFRAME,
     };
 
     use super::fit::Area as ScreenArea;
 
-    static RESIZING: AtomicBool = AtomicBool::new(false);
+    /// The window is being dragged or resized
+    static ARRANGING: AtomicBool = AtomicBool::new(false);
     static MINIMIZED_DPI_CHANGE: AtomicBool = AtomicBool::new(false);
     /// The pointer is on the maximize button, which Windows counts as outside the page
     static OVER_MAXIMIZE: AtomicBool = AtomicBool::new(false);
@@ -1121,7 +1122,7 @@ pub mod frame {
 
     /// Whether Windows needs the sizing frame back for now
     fn wants_frame() -> bool {
-        RESIZING.load(Ordering::Relaxed) || SNAPPING.load(Ordering::Relaxed)
+        ARRANGING.load(Ordering::Relaxed) || SNAPPING.load(Ordering::Relaxed)
     }
 
     fn frame_styles(style: u32) -> u32 {
@@ -1226,11 +1227,16 @@ pub mod frame {
                     DefSubclassProc(hwnd, msg, wparam, lparam)
                 }
                 WM_NCCALCSIZE if !wants_frame() => DefWindowProcW(hwnd, msg, wparam, lparam),
-                WM_NCLBUTTONDOWN if (HTLEFT..=HTBOTTOMRIGHT).contains(&(wparam.0 as u32)) => {
-                    RESIZING.store(true, Ordering::Relaxed);
+                // Without a sizing frame Windows doesn't restore a maximized window that is dragged
+                // down, or snap one dragged to a screen edge
+                WM_NCLBUTTONDOWN
+                    if wparam.0 as u32 == HTCAPTION
+                        || (HTLEFT..=HTBOTTOMRIGHT).contains(&(wparam.0 as u32)) =>
+                {
+                    ARRANGING.store(true, Ordering::Relaxed);
                     restyle(hwnd);
                     let result = DefSubclassProc(hwnd, msg, wparam, lparam);
-                    RESIZING.store(false, Ordering::Relaxed);
+                    ARRANGING.store(false, Ordering::Relaxed);
                     restyle(hwnd);
                     result
                 }

@@ -132,6 +132,7 @@ fn entry_from_item(
         advanced: false,
         deleted: false,
         update_available: false,
+        wrong_game: false,
         // Offered, not installed, so there is no recency badge to show
         seen_status: SeenStatus::default(),
         bisect_role: None,

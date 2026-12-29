@@ -118,6 +118,12 @@ pub struct ResumableResponse {
     pub body: BoxStream<'static, Result<Bytes, RequestError>>,
 }
 
+impl ResumableResponse {
+    pub async fn bytes(self) -> Result<Bytes, RequestError> {
+        read_all(self.body).await
+    }
+}
+
 #[derive(Clone)]
 pub struct RequestClient {
     client: reqwest::Client,

@@ -3,13 +3,14 @@ use std::sync::LazyLock;
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
-use reqwest::{Method, StatusCode};
+use reqwest::{Method, Request, StatusCode};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use tokio::sync::Mutex;
 use uuid::Uuid;
 
 use oneclient_auth::MinecraftAccount;
+use oneclient_net::ResumableResponse;
 
 use crate::session::{build_socket_client, login, refresh};
 use crate::{PlusError, REQUEST_TIMEOUT, base_url, plus_blocked};
@@ -472,11 +473,24 @@ pub async fn delete_skin(account: &MinecraftAccount, id: i32) -> Result<(), Plus
     Ok(())
 }
 
+pub(crate) async fn send_download(
+    url: &str,
+    timeout: Duration,
+) -> Result<ResumableResponse, PlusError> {
+    if plus_blocked() {
+        return Err(PlusError::ConsentRequired);
+    }
+    let plus = crate::client().ok_or(PlusError::NotConnected)?;
+    let mut request = Request::new(Method::GET, url.parse()?);
+    *request.timeout_mut() = Some(timeout);
+    Ok(plus.net.send_resumable(request).await?)
+}
+
 pub async fn download(url: &str) -> Result<Bytes, PlusError> {
-    let response = client()?.get(url).timeout(DOWNLOAD_TIMEOUT).send().await?;
-    if !response.status().is_success() {
+    let response = send_download(url, DOWNLOAD_TIMEOUT).await?;
+    if !response.status.is_success() {
         return Err(PlusError::Api {
-            status: response.status().as_u16(),
+            status: response.status.as_u16(),
             body: String::new(),
         });
     }

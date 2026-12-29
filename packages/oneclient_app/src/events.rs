@@ -675,6 +675,7 @@ pub async fn start_launcher(
     crate::translations::sync_discord_strings();
     oneclient_polyplus::start(
         std::sync::Arc::clone(&state.auth),
+        state.services.requester.clone(),
         state.services.events.clone(),
     );
     oneclient_core::run_startup_tasks(&state);

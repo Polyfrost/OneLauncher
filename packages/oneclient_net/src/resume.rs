@@ -4,7 +4,7 @@ use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use futures_util::StreamExt;
-use futures_util::stream::{BoxStream, Stream, try_unfold};
+use futures_util::stream::{BoxStream, Stream, iter, try_unfold};
 use reqwest::header::{ACCEPT_ENCODING, CONTENT_ENCODING, CONTENT_RANGE, ETAG, HeaderValue, RANGE};
 use reqwest::{Method, Response, StatusCode};
 
@@ -185,6 +185,7 @@ impl FreezeTracker {
     /// stalls are pauses, not freezes, so it isn't cut into pieces any more
     pub(crate) fn thawed(&mut self) {
         self.thawed = true;
+        self.misses = 0;
         self.piece = None;
         self.remember(None);
     }
@@ -289,6 +290,11 @@ fn etag(response: &Response) -> Option<String> {
     Some(value.strip_prefix("W/").unwrap_or(value).to_string())
 }
 
+fn strong_etag(response: &Response) -> Option<String> {
+    let value = response.headers().get(ETAG)?.to_str().ok()?;
+    (!value.starts_with("W/")).then(|| value.to_string())
+}
+
 /// `request` limited to `piece` bytes from `from`, or all from there, on a
 /// connection of its own
 fn range_request(original: &HttpRequest, from: u64, piece: Option<u64>) -> Option<HttpRequest> {
@@ -345,7 +351,7 @@ pub(crate) async fn send_first(
         }
         // Only a body known to be the same file can be stitched together
         if served_range(&response).is_some_and(|(first, _)| first == 0)
-            && (verified || etag(&response).is_some())
+            && (verified || strong_etag(&response).is_some())
         {
             return Ok(response);
         }
@@ -371,8 +377,8 @@ struct ResumableBody {
 
 enum Opened {
     New,
-    /// The stream that stalled delivered again before a new one was ready
-    Recovered(Bytes),
+    /// The stream that stalled carried on or ended before a new one was ready
+    Recovered(Option<reqwest::Result<Bytes>>),
     Failed,
 }
 
@@ -431,9 +437,9 @@ impl ResumableBody {
                     Ok(item) => item,
                     Err(_stalled) => match self.resume(true).await? {
                         Opened::New => continue,
-                        Opened::Recovered(chunk) => {
+                        Opened::Recovered(item) => {
                             self.freezes.thawed();
-                            Some(Ok(chunk))
+                            item
                         }
                         Opened::Failed => {
                             self.request = None;
@@ -531,8 +537,11 @@ impl ResumableBody {
                 tokio::select! {
                     response = &mut connect => break response,
                     item = self.stream.next(), if alive => match item {
-                        Some(Ok(chunk)) => return Opened::Recovered(chunk),
-                        _ => alive = false,
+                        Some(Err(err)) => {
+                            alive = false;
+                            self.stream = iter([Err(err)]).boxed();
+                        }
+                        item => return Opened::Recovered(item),
                     },
                 }
             }
@@ -559,7 +568,7 @@ impl ResumableBody {
 
     fn continues(&self, response: &Response) -> Option<u64> {
         let (first, total) = served_range(response)?;
-        let same_file = match (&self.etag, etag(response)) {
+        let same_file = match (&self.etag, strong_etag(response)) {
             (Some(before), Some(now)) => *before == now,
             _ => self.verified,
         };

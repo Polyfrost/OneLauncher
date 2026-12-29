@@ -15,7 +15,7 @@ use uuid::Uuid;
 
 use oneclient_common::constants;
 use oneclient_events::EventBus;
-use oneclient_net::RequestError;
+use oneclient_net::{RequestClient, RequestError};
 
 pub use models::{
     BlockedPlayer, CursorPage, Friend, FriendRequest, GroupKind, GroupMessage, GroupSummary,
@@ -115,6 +115,7 @@ impl PlusError {
 
 pub struct PlusClient {
     auth: Arc<oneclient_auth::AuthService>,
+    net: RequestClient,
     events: EventBus,
     session_account: std::sync::Mutex<Option<Uuid>>,
     restart: tokio::sync::watch::Sender<u64>,
@@ -122,9 +123,10 @@ pub struct PlusClient {
 }
 
 impl PlusClient {
-    fn new(auth: Arc<oneclient_auth::AuthService>, events: EventBus) -> Self {
+    fn new(auth: Arc<oneclient_auth::AuthService>, net: RequestClient, events: EventBus) -> Self {
         Self {
             auth,
+            net,
             events,
             session_account: std::sync::Mutex::new(None),
             restart: tokio::sync::watch::Sender::new(0),
@@ -177,8 +179,12 @@ impl PlusClient {
     }
 }
 
-pub fn start(auth: Arc<oneclient_auth::AuthService>, events: EventBus) -> Arc<PlusClient> {
-    let client = CLIENT.get_or_init(|| Arc::new(PlusClient::new(auth, events)));
+pub fn start(
+    auth: Arc<oneclient_auth::AuthService>,
+    net: RequestClient,
+    events: EventBus,
+) -> Arc<PlusClient> {
+    let client = CLIENT.get_or_init(|| Arc::new(PlusClient::new(auth, net, events)));
 
     if !STARTED.swap(true, Ordering::SeqCst) {
         if plus_blocked() {

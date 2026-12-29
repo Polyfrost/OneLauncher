@@ -608,7 +608,8 @@ async fn download_part(
             if got - connected_at >= RESUME_PROGRESS_BYTES {
                 drops = 0;
             }
-            let starved = freezes.exhausted() && got - connected_at < MIN_PIECE;
+            let starved =
+                freezes.exhausted() && freezes.misses() > 0 && got - connected_at < MIN_PIECE;
             if drops >= MAX_PART_RESUMES || starved {
                 return Err(match dropped {
                     Some(err) => err.into(),
@@ -1089,7 +1090,9 @@ mod tests {
                 .map(|i| (i % 251) as u8)
                 .collect(),
         );
-        let url = serve(body.clone(), Arc::new(AtomicUsize::new(0)), true, None).await;
+        let ranged_hits = Arc::new(AtomicUsize::new(0));
+        let pause = Some(Duration::from_secs(3600));
+        let url = serve(body.clone(), ranged_hits.clone(), true, pause).await;
 
         let client = RequestClient::new(crate::config::NetConfig::default()).unwrap();
         let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
@@ -1100,11 +1103,14 @@ mod tests {
         let expected = Checksum::sha1(polyio::sha1_bytes(&body));
 
         let download = download_verified(&client, &events, &url, &dest, Some(&expected), 0, None);
-        assert!(
-            tokio::time::timeout(STALL_TIMEOUT / 2, download)
-                .await
-                .is_err()
-        );
+        tokio::select! {
+            result = download => panic!("the download ended early: {result:?}"),
+            () = async {
+                while ranged_hits.load(Ordering::Relaxed) == 0 {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            } => {}
+        }
 
         let mut entries = tokio::fs::read_dir(&dir).await.unwrap();
         let left = entries
@@ -1507,6 +1513,8 @@ mod tests {
         /// Where the first connection pauses for `thaw` and then carries on,
         /// in place of freezing
         pauses: &'static [usize],
+        /// Connections close after `thaw` in place of carrying on
+        closes: bool,
         range_head_delay: Duration,
     }
 
@@ -1521,6 +1529,7 @@ mod tests {
                 thaw: Duration::from_secs(3600),
                 head_delay: Duration::ZERO,
                 pauses: &[],
+                closes: false,
                 range_head_delay: Duration::ZERO,
             }
         }
@@ -1611,6 +1620,9 @@ mod tests {
                     if !held.is_empty() {
                         hits.frozen.fetch_add(1, Ordering::Relaxed);
                         tokio::time::sleep(frozen.thaw).await;
+                        if frozen.closes {
+                            return;
+                        }
                         let _ = socket.write_all(held).await;
                     }
                 });
@@ -1752,21 +1764,44 @@ mod tests {
     async fn a_json_body_is_not_continued_from_a_changed_file() {
         let text = "x".repeat(100 * 1024);
         let body = Arc::new(serde_json::to_vec(&text).unwrap());
+        for range_etag in ["\"v2\"", "W/\"v1\""] {
+            let frozen = Frozen {
+                range_etag,
+                thaw: STALL_TIMEOUT * 3,
+                ..Frozen::default()
+            };
+            let (url, hits) = serve_freezing(body.clone(), frozen).await;
+            let client = RequestClient::new(crate::config::NetConfig::default()).unwrap();
+
+            let json: String = client
+                .send_as(reqwest::Request::new(Method::GET, url.parse().unwrap()))
+                .await
+                .unwrap();
+
+            assert!(json == text);
+            assert_eq!(hits.whole.load(Ordering::Relaxed), 1);
+            assert_eq!(hits.ranged.load(Ordering::Relaxed), 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_body_cut_off_while_its_replacement_is_refused_is_an_error() {
         let frozen = Frozen {
             range_etag: "\"v2\"",
-            thaw: STALL_TIMEOUT * 3,
+            thaw: STALL_TIMEOUT * 4 / 3,
+            closes: true,
+            range_head_delay: STALL_TIMEOUT * 5 / 3,
             ..Frozen::default()
         };
-        let (url, hits) = serve_freezing(body, frozen).await;
+        let (url, hits) = serve_freezing(patterned(100 * 1024), frozen).await;
         let client = RequestClient::new(crate::config::NetConfig::default()).unwrap();
 
-        let json: String = client
-            .send_as(reqwest::Request::new(Method::GET, url.parse().unwrap()))
+        let response = client
+            .send_resumable(reqwest::Request::new(Method::GET, url.parse().unwrap()))
             .await
             .unwrap();
 
-        assert!(json == text);
-        assert_eq!(hits.whole.load(Ordering::Relaxed), 1);
+        assert!(response.bytes().await.is_err());
         assert_eq!(hits.ranged.load(Ordering::Relaxed), 1);
     }
 

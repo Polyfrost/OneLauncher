@@ -607,6 +607,11 @@ async fn start(
         java.major,
     )?;
 
+    // first, so that a library picked in the custom arguments wins
+    if let Some(arg) = crate::game::natives::openal_override(state).await {
+        jvm_args.insert(0, arg);
+    }
+
     let mods_dir = paths::cluster_mods_dir(&cluster.folder_name)?;
     if let Some(arg) = crate::game::mods_folder_argument(
         cluster.mc_loader,

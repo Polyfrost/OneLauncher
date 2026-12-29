@@ -234,6 +234,7 @@ impl Component for ScreenshotViewer {
                                         rect()
                                             .width(image_w)
                                             .height(image_h)
+                                            .a11y_focusable(false)
                                             .on_press(|e: Event<PressEventData>| {
                                                 e.stop_propagation()
                                             })
@@ -267,6 +268,7 @@ impl Component for ScreenshotViewer {
                             .content(Content::Flex)
                             .cross_align(Alignment::Center)
                             .spacing(8.)
+                            .a11y_focusable(false)
                             .on_press(|e: Event<PressEventData>| e.stop_propagation())
                             .child(details(&info, idx, len))
                             .child(control_surface().child(tools))
@@ -484,6 +486,7 @@ pub(crate) fn arrow_button(
     control_surface()
         .opacity(if enabled { 1. } else { 0.45 })
         // A press on a spent arrow must not fall through and close the viewer
+        .a11y_focusable(false)
         .on_press(|e: Event<PressEventData>| e.stop_propagation())
         .child(
             Button::new()

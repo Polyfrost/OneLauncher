@@ -318,6 +318,7 @@ fn override_dialog(
             Color::from_argb(140, 0, 0, 0),
         )))
         // Presses inside the card must not reach the click-outside backdrop beneath it.
+        .a11y_focusable(false)
         .on_press(|e: Event<PressEventData>| e.stop_propagation())
         .child(header)
         .child(control)
@@ -369,7 +370,7 @@ impl Component for OverrideRow {
         let selected = self.selected;
         let on_toggle = self.on_toggle.clone();
         let hovered = *hovering.read();
-        let focused = focus().is_focused();
+        let focused = crate::layout::own_focus_ring(focus());
 
         let (background, text) = match (selected, hovered) {
             (true, true) => (Some(colors::brand_hover()), colors::on_brand_strong()),

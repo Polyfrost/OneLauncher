@@ -17,7 +17,7 @@ impl Pressable {
     pub fn new(row: Rect) -> Self {
         Self {
             row,
-            outline: colors::brand(),
+            outline: colors::focus_ring(),
             over_radius: None,
             enabled: true,
             role: AccessibilityRole::Button,
@@ -64,7 +64,7 @@ impl Component for Pressable {
             .a11y_id(id)
             .a11y_focusable(self.enabled)
             .a11y_role(self.role)
-            .maybe(focus() == Focus::Keyboard, |el| {
+            .maybe(crate::layout::own_keyboard_ring(focus()), |el| {
                 let ring = border_all_color(1.5, self.outline).alignment(BorderAlignment::Inner);
                 match self.over_radius {
                     Some(radius) => el.child(

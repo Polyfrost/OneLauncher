@@ -95,7 +95,7 @@ pub(crate) fn onboarding_slide(content: impl IntoElement) -> impl IntoElement {
     });
 
     let anim_finished = *anim.has_run_yet().read() && !*anim.is_running().read();
-    let motion = !*reduce_motion.read();
+    let motion = !*reduce_motion.read() && !crate::motion::use_system_reduced_motion();
 
     use_side_effect_with_deps(&anim_finished, move |&finished| {
         if finished {

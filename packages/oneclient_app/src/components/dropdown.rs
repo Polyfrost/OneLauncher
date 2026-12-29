@@ -246,11 +246,12 @@ impl Component for Dropdown {
                                 selected,
                                 leading,
                                 hovering(),
-                                focus() == Focus::Keyboard,
+                                crate::layout::own_keyboard_ring(focus()),
                             ))
                             .a11y_id(a11y_id)
                             .a11y_focusable(true)
-                            .a11y_role(AccessibilityRole::Button)
+                            .a11y_role(AccessibilityRole::ComboBox)
+                            .a11y_builder(move |node| node.set_expanded(is_open))
                             .on_pointer_over(move |_| hovering.set(true))
                             .on_pointer_out(move |_| hovering.set(false))
                             .on_global_pointer_up(on_global_pointer_up)
@@ -265,6 +266,7 @@ impl Component for Dropdown {
                 rect().width(Size::px(0.)).height(Size::px(0.)).child(
                     rect()
                         .layer(Layer::Overlay)
+                        .a11y_role(AccessibilityRole::Menu)
                         .width(list_width)
                         .position(Position::new_absolute().top(top).left(0.))
                         .height(Size::px(shown_height))
@@ -366,7 +368,7 @@ impl Component for DropdownOption {
             .corner_radius(rounded(6.))
             .a11y_id(a11y_id)
             .a11y_focusable(true)
-            .a11y_role(AccessibilityRole::Button)
+            .a11y_role(AccessibilityRole::ListBoxOption)
             .background(if hovering() || focus().is_focused() {
                 colors::ghost_overlay_hover()
             } else {

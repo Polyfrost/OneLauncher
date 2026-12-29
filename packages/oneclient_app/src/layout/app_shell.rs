@@ -231,6 +231,7 @@ impl Component for LaunchErrorDialog {
                             .padding(Gaps::new_all(24.))
                             .spacing(16.)
                             .border(crate::ui::border_all_color(1., colors::component_border()))
+                            .a11y_focusable(false)
                             .on_press(|e: Event<PressEventData>| e.stop_propagation())
                             .child(
                                 rect()

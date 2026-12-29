@@ -118,7 +118,7 @@ impl Badge {
 
 fn badge_tab(badge: &Badge) -> Element {
     let (background, color) = match badge.style {
-        BadgeStyle::New => (colors::success(), colors::fg_primary()),
+        BadgeStyle::New => (colors::success(), colors::on_color(colors::success())),
         BadgeStyle::Sale => (colors::fg_primary(), colors::page()),
         BadgeStyle::Accent => (colors::brand(), colors::on_brand()),
     };
@@ -656,6 +656,7 @@ impl Component for WardrobeCard {
 
 fn shield(popup: impl IntoElement) -> Element {
     rect()
+        .a11y_focusable(false)
         .on_press(|event: Event<PressEventData>| event.stop_propagation())
         .child(popup)
         .into_element()
@@ -812,7 +813,7 @@ impl Component for SectionChip {
             } else {
                 colors::component_bg()
             })
-            .border(hairline(if focus() == Focus::Keyboard {
+            .border(hairline(if crate::layout::own_keyboard_ring(focus()) {
                 colors::fg_strong()
             } else if *hovered.read() && !self.selected {
                 colors::component_border_hover()

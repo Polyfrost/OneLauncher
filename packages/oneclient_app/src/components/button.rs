@@ -320,7 +320,7 @@ impl Component for Button {
 
         let border_color = if !enabled() {
             palette.border
-        } else if focus() == Focus::Keyboard {
+        } else if crate::layout::own_keyboard_ring(focus()) {
             palette.focus_border.or(Some(colors::fg_strong()))
         } else if pressing() {
             palette.pressed_border
@@ -410,16 +410,15 @@ fn variant_colors(variant: ButtonVariant) -> ButtonColors {
             border: Some(colors::component_border()),
             hover_border: Some(colors::component_border_hover()),
             pressed_border: Some(colors::component_border_pressed()),
-            focus_border: Some(colors::brand()),
+            focus_border: Some(colors::focus_ring()),
         },
         ButtonVariant::Danger => ButtonColors {
             background: colors::danger_fill(),
             hover_background: colors::danger_hover(),
             pressed_background: colors::danger_pressed(),
             disabled_background: colors::danger_fill(),
-            // The same red in every theme, so the same white on it
-            foreground: Color::WHITE,
-            disabled_foreground: Color::WHITE,
+            foreground: colors::on_danger(),
+            disabled_foreground: colors::on_danger(),
             border: None,
             hover_border: None,
             pressed_border: None,

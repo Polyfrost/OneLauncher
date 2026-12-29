@@ -118,7 +118,7 @@ impl Component for InstanceRow {
 
         let selected = self.selected;
         let hovered = *hovering.read();
-        let focused = focus().is_focused();
+        let focused = crate::layout::own_focus_ring(focus());
 
         let background = if selected {
             colors::brand().with_a(36)

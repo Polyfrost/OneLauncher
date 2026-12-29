@@ -577,6 +577,7 @@ impl Component for EnableButton {
                 })
                 .into_element(),
             EnableVariant::Card { height } => rect()
+                .a11y_focusable(false)
                 .on_press(|e: Event<PressEventData>| e.stop_propagation())
                 .child(
                     button

@@ -99,6 +99,7 @@ impl Component for CrashDialog {
                             .padding(Gaps::new_all(DIALOG_PADDING))
                             .spacing(DIALOG_SPACING)
                             .border(crate::ui::border_all_color(1., colors::component_border()))
+                            .a11y_focusable(false)
                             .on_press(|e: Event<PressEventData>| e.stop_propagation())
                             .child(header(&crash))
                             .child(subtitle(&crash))

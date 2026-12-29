@@ -205,10 +205,11 @@ impl Component for TabButton {
             .map(self.min_width, |el, w| el.min_width(Size::px(w)))
             .a11y_id(a11y_id)
             .a11y_focusable(true)
-            .a11y_role(AccessibilityRole::Button)
+            .a11y_role(AccessibilityRole::Tab)
+            .a11y_builder(move |node| node.set_selected(active))
             .cursor(CursorIcon::Pointer)
             // The underline alone looks the same as the tab that is already open
-            .maybe(focused, |el| {
+            .maybe(crate::layout::own_keyboard_ring(focus()), |el| {
                 el.corner_radius(rounded(6.))
                     .border(crate::ui::border_all_color(1., colors::brand()))
             });

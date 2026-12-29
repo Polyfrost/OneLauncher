@@ -41,6 +41,7 @@ pub use components::{ConfirmLinkOverlay, DisableDependentsOverlay, EssentialConf
 pub use events::EventPump;
 pub use hooks::*;
 pub use layout::DialogFocusPlugin;
+pub use motion::{use_prefs, use_provide_system_prefs};
 pub use routes::{Route, router};
 pub use state::{AppChannel, AppState};
 pub use view::chat::close_chat_window;

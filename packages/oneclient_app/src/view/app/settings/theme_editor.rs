@@ -17,6 +17,7 @@ use crate::hooks::{use_debounced, use_dispatch};
 use crate::i18n::{t, tf};
 use crate::routes::Route;
 use crate::theme::colors::{self, Hex, Palette};
+use crate::theme::shared::hard_to_read;
 use crate::theme::text_size;
 use crate::theme::{
     Theme, family_name, family_taken, family_variants, font_families, pixel_font_size_of,
@@ -264,6 +265,18 @@ impl Component for SettingsThemeEditor {
             theme.name = variant_name(&family, theme.colors.light);
             theme.radius_scale = *radius.read();
             theme.pixel_icons = *pixel_icons.read();
+            let saved = if theme.colors.light {
+                &seed.light.colors
+            } else {
+                &seed.dark.colors
+            };
+            if theme.colors.accent != saved.accent {
+                theme.colors.on_accent = None;
+                theme.colors.focus_ring = None;
+            }
+            if theme.colors.border != saved.border {
+                theme.colors.border_control = None;
+            }
             theme
         };
         let edited = finish(&draft.read());
@@ -287,6 +300,8 @@ impl Component for SettingsThemeEditor {
             colors::preview(Some(theme.clone()));
         });
         use_drop(|| colors::preview(None));
+
+        let hard_to_read = hard_to_read(&settled.read());
 
         let mut saving = use_state(|| false);
         let discard_id = draft_key.clone();
@@ -342,6 +357,9 @@ impl Component for SettingsThemeEditor {
         } else {
             seed.dark.clone()
         };
+        let note = problem.clone().or_else(|| {
+            hard_to_read.then(|| t("oneclient.settings.theme_editor.hard_to_read").to_string())
+        });
         settings_page()
             .child(settings_row(
                 IconType::Pencil01,
@@ -508,7 +526,7 @@ impl Component for SettingsThemeEditor {
                             .width(Size::flex(1.))
                             .cross_align(Alignment::Center)
                             .spacing(6.)
-                            .maybe_child(problem.clone().map(|problem| {
+                            .maybe_child(note.map(|problem| {
                                 rect()
                                     .horizontal()
                                     .width(Size::fill())

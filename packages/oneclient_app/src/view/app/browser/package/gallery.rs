@@ -204,6 +204,7 @@ impl Component for GalleryViewer {
             .maybe_child(loaded.map(|(url, bytes)| {
                 // Left to size itself, so the empty space around the picture still closes
                 rect()
+                    .a11y_focusable(false)
                     .on_press(|e: Event<PressEventData>| e.stop_propagation())
                     .child(
                         ImageViewer::new((url, bytes))
@@ -319,6 +320,7 @@ fn footer(
         .content(Content::Flex)
         .cross_align(Alignment::Center)
         .spacing(8.)
+        .a11y_focusable(false)
         .on_press(|e: Event<PressEventData>| e.stop_propagation())
         .child(
             rect()

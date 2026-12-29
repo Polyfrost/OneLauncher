@@ -157,7 +157,7 @@ impl Component for RailCategory {
             } else {
                 Color::TRANSPARENT
             })
-            .maybe(keyboard, |el| {
+            .maybe(crate::layout::own_keyboard_ring(focus()), |el| {
                 el.border(border_all_color(1., colors::fg_primary()))
             })
             .a11y_id(id)

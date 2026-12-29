@@ -84,6 +84,8 @@ pub struct LauncherSettings {
     /// `Some(true)`/`Some(false)` forces it on or off
     pub window_frame_fix: Option<bool>,
     pub animations_enabled: bool,
+    pub high_contrast: bool,
+    pub controller_navigation: bool,
     pub fullscreen_workspaces: bool,
     pub theme: String,
     pub accent_color: Option<String>,
@@ -213,6 +215,8 @@ impl Default for LauncherSettings {
             hide_title_bar_buttons: false,
             window_frame_fix: None,
             animations_enabled: true,
+            high_contrast: false,
+            controller_navigation: true,
             fullscreen_workspaces: true,
             theme: "dark".to_string(),
             accent_color: None,

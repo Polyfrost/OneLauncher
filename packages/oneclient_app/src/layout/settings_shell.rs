@@ -485,7 +485,7 @@ impl Component for SearchResult {
     fn render(&self) -> impl IntoElement {
         let item = &self.item;
         let id = use_a11y();
-        let keyboard = use_focus(id)() == Focus::Keyboard;
+        let keyboard = super::own_keyboard_ring(use_focus(id)());
         let mut hovered = use_state(|| false);
         let mut search = self.search;
         let route = item.route.clone();

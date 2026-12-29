@@ -11,6 +11,7 @@ use freya_core::{
     elements::rect::RectElement, events::name::EventName, node_id::NodeId, tree::Tree,
 };
 use freya_winit::plugins::{FreyaPlugin, PluginEvent, PluginHandle};
+use polyfrost_design::freya::controller::ControllerContext;
 
 use crate::components::{MountedDialog, OVERLAY_MAX_LEVEL, mounted_dialogs, open_levels_revision};
 
@@ -45,7 +46,10 @@ pub(crate) fn focus_is_within(scope: AccessibilityId, focus: AccessibilityId) ->
 struct WindowFocus {
     platform: PlatformWindow,
     active: MountedDialog,
+    controller: State<bool>,
     active_node: Option<NodeId>,
+    focused_node: Option<NodeId>,
+    covered_focus: Option<AccessibilityId>,
     dialogs: Vec<AccessibilityId>,
     /// The open dialogs, looked up again only when one opens or closes
     registered: Vec<(AccessibilityId, AccessibilityId)>,
@@ -125,10 +129,11 @@ impl FreyaPlugin for DialogFocusPlugin {
                 ..
             } => {
                 let id = u64::from(window.id());
-                let (platform, active) = runner.run_in(|| {
+                let (platform, active, controller) = runner.run_in(|| {
                     (
                         Platform::get().current_window(),
                         consume_root_context::<MountedDialog>(),
+                        ControllerContext::get().active,
                     )
                 });
                 self.windows.insert(
@@ -136,7 +141,10 @@ impl FreyaPlugin for DialogFocusPlugin {
                     WindowFocus {
                         platform,
                         active,
+                        controller,
                         active_node: None,
+                        focused_node: None,
+                        covered_focus: None,
                         dialogs: Vec::new(),
                         registered: Vec::new(),
                         revision: None,
@@ -151,7 +159,11 @@ impl FreyaPlugin for DialogFocusPlugin {
                 self.refresh(u64::from(window.id()), tree, false);
             }
             PluginEvent::AfterAccessibility { window, tree, .. } => {
-                self.refresh(u64::from(window.id()), tree, true);
+                let id = u64::from(window.id());
+                self.refresh(id, tree, true);
+                if let Some(window) = self.windows.get_mut(&id) {
+                    window.follow_focused_control(tree);
+                }
             }
             PluginEvent::WindowClosed { window, .. } => {
                 let id = u64::from(window.id());
@@ -221,6 +233,86 @@ fn install_tab_handler(root: Element, tabs: Rc<RefCell<HashMap<u64, Vec<bool>>>>
     }
 }
 
+impl WindowFocus {
+    fn follow_focused_control(&mut self, tree: &Tree) {
+        if *self.platform.navigation_mode.peek() != NavigationMode::Keyboard {
+            return;
+        }
+        let focused = *self.platform.focused_accessibility_id.peek();
+        let Some(bounds) = control_bounds(tree, focused, &mut self.focused_node) else {
+            return;
+        };
+        let mut node = self.platform.focused_accessibility_node;
+        if node.peek().bounds() != Some(bounds) {
+            node.write().set_bounds(bounds);
+        }
+    }
+}
+
+fn control_bounds(
+    tree: &Tree,
+    id: AccessibilityId,
+    known: &mut Option<NodeId>,
+) -> Option<accesskit::Rect> {
+    let area = tree.layout.get(&known_node(tree, id, known)?)?.area.to_f64();
+    Some(accesskit::Rect {
+        x0: area.min_x(),
+        y0: area.min_y(),
+        x1: area.max_x(),
+        y1: area.max_y(),
+    })
+}
+
+fn known_node(tree: &Tree, id: AccessibilityId, known: &mut Option<NodeId>) -> Option<NodeId> {
+    *known = known
+        .filter(|node| {
+            tree.accessibility_state
+                .get(node)
+                .is_some_and(|state| state.a11y_id == id)
+        })
+        .or_else(|| node_for(tree, id));
+    *known
+}
+
+fn focus_after_cover(
+    tree: &Tree,
+    current: AccessibilityId,
+    known: &mut Option<NodeId>,
+    covered: &mut Option<AccessibilityId>,
+) -> Option<AccessibilityId> {
+    let returned = covered.take_if(|id| is_focus_in_scope(tree, *id, None));
+    if current == ACCESSIBILITY_ROOT_ID {
+        return returned;
+    }
+    match known_node(tree, current, known) {
+        Some(node) if is_visible(tree, node) => None,
+        Some(_) => {
+            *covered = Some(current);
+            returned
+                .or_else(|| visible_region(tree))
+                .or(Some(ACCESSIBILITY_ROOT_ID))
+        }
+        None => returned,
+    }
+}
+
+fn visible_region(tree: &Tree) -> Option<AccessibilityId> {
+    let mut region = None;
+    visible_tree(tree, |id, scope| {
+        if region.is_none()
+            && scope.is_none()
+            && let Some(state) = tree.accessibility_state.get(&id)
+            && state.a11y_focusable == Focusable::Enabled
+            && tree.elements.get(&id).is_some_and(|element| {
+                element.accessibility().builder.role() == AccessibilityRole::Region
+            })
+        {
+            region = Some(state.a11y_id);
+        }
+    });
+    region
+}
+
 impl DialogFocusPlugin {
     fn refresh(&mut self, id: u64, tree: &Tree, accessibility_updated: bool) {
         let Some(window) = self.windows.get_mut(&id) else {
@@ -287,6 +379,16 @@ impl DialogFocusPlugin {
                 .filter(|&id| is_focus_in_scope(tree, id, active))
                 .or(active)
                 .unwrap_or(ACCESSIBILITY_ROOT_ID);
+        } else if pending.is_none()
+            && active.is_none()
+            && let Some(moved) = focus_after_cover(
+                tree,
+                current,
+                &mut window.focused_node,
+                &mut window.covered_focus,
+            )
+        {
+            target = moved;
         }
 
         if let Some(tabs) = self.tabs.borrow_mut().remove(&id) {
@@ -298,6 +400,12 @@ impl DialogFocusPlugin {
                     origin = next;
                 }
             }
+        }
+
+        if *window.controller.peek()
+            && let Some(control) = first_control_inside(tree, target, active)
+        {
+            target = control;
         }
 
         PATHS.with_borrow_mut(|paths| {
@@ -525,6 +633,23 @@ fn tab_order(tree: &Tree, active: Option<AccessibilityId>) -> Vec<AccessibilityI
         .collect()
 }
 
+fn first_control_inside(
+    tree: &Tree,
+    container: AccessibilityId,
+    active: Option<AccessibilityId>,
+) -> Option<AccessibilityId> {
+    let node = node_for(tree, container)?;
+    let role = tree.elements.get(&node)?.accessibility().builder.role();
+    if !matches!(role, AccessibilityRole::Dialog | AccessibilityRole::Region) {
+        return None;
+    }
+    tab_order(tree, active).into_iter().find(|&id| {
+        id != container
+            && node_for(tree, id)
+                .is_some_and(|control| ancestors(tree, control).any(|parent| parent == node))
+    })
+}
+
 fn tab_anchor(tree: &Tree, current: AccessibilityId, order: &[AccessibilityId]) -> AccessibilityId {
     node_for(tree, current)
         .and_then(|node| tree.accessibility_state.get(&node))
@@ -550,5 +675,133 @@ fn next_focus(
             .and_then(|index| order.get(index + 1))
             .or_else(|| order.first())
             .copied()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use freya_core::integration::Runner;
+
+    use super::*;
+
+    const DIALOG: AccessibilityId = AccessibilityId(900_601);
+    const PAGE: AccessibilityId = AccessibilityId(900_602);
+    const OUTSIDE: AccessibilityId = AccessibilityId(900_603);
+    const IN_PAGE: AccessibilityId = AccessibilityId(900_604);
+    const IN_DIALOG: AccessibilityId = AccessibilityId(900_605);
+
+    fn control(id: AccessibilityId) -> Rect {
+        rect()
+            .a11y_id(id)
+            .a11y_role(AccessibilityRole::Button)
+            .a11y_focusable(true)
+    }
+
+    fn app() -> Element {
+        rect()
+            .child(control(OUTSIDE))
+            .child(
+                rect()
+                    .a11y_id(PAGE)
+                    .a11y_role(AccessibilityRole::Region)
+                    .a11y_focusable(true)
+                    .child(rect().child(control(IN_PAGE))),
+            )
+            .child(
+                rect()
+                    .a11y_id(DIALOG)
+                    .a11y_role(AccessibilityRole::Dialog)
+                    .a11y_builder(|node| node.set_modal())
+                    .a11y_focusable(true)
+                    .child(rect().child(control(IN_DIALOG))),
+            )
+            .into_element()
+    }
+
+    #[test]
+    fn a_controller_enters_the_focused_page_or_dialog() {
+        let mut runner = Runner::new(app);
+        let mut tree = Tree::default();
+        runner.provide_root_context(|| tree.accessibility_generator.clone());
+        let mutations = runner.sync_and_update();
+        runner.run_in(|| tree.apply_mutations(mutations, 1.));
+
+        assert_eq!(first_control_inside(&tree, PAGE, None), Some(IN_PAGE));
+        assert_eq!(
+            first_control_inside(&tree, DIALOG, Some(DIALOG)),
+            Some(IN_DIALOG)
+        );
+        assert_eq!(first_control_inside(&tree, IN_PAGE, None), None);
+        assert_eq!(first_control_inside(&tree, OUTSIDE, None), None);
+    }
+
+    #[test]
+    fn focus_leaves_a_covered_page_and_returns_when_it_is_uncovered() {
+        fn covered_app() -> Element {
+            let covered = use_consume::<State<bool>>();
+            rect()
+                .child(
+                    rect()
+                        .maybe(covered(), |el| el.a11y_builder(|node| node.set_hidden()))
+                        .child(control(OUTSIDE)),
+                )
+                .maybe_child(covered().then(|| {
+                    rect()
+                        .a11y_id(PAGE)
+                        .a11y_role(AccessibilityRole::Region)
+                        .a11y_focusable(true)
+                        .child(control(IN_PAGE))
+                }))
+                .into_element()
+        }
+
+        let mut runner = Runner::new(covered_app);
+        let mut tree = Tree::default();
+        runner.provide_root_context(|| tree.accessibility_generator.clone());
+        let mut covered = runner.provide_root_context(|| State::create(false));
+        let mut update = |tree: &mut Tree, value| {
+            runner.run_in(|| covered.set_if_modified(value));
+            runner.handle_events_immediately();
+            let mutations = runner.sync_and_update();
+            runner.run_in(|| tree.apply_mutations(mutations, 1.));
+        };
+        let (mut known, mut saved) = (None, None);
+
+        update(&mut tree, false);
+        let moved = focus_after_cover(&tree, OUTSIDE, &mut known, &mut saved);
+        assert_eq!((moved, saved), (None, None));
+
+        update(&mut tree, true);
+        let moved = focus_after_cover(&tree, OUTSIDE, &mut known, &mut saved);
+        assert_eq!((moved, saved), (Some(PAGE), Some(OUTSIDE)));
+        assert_eq!(first_control_inside(&tree, PAGE, None), Some(IN_PAGE));
+        let moved = focus_after_cover(&tree, IN_PAGE, &mut known, &mut saved);
+        assert_eq!((moved, saved), (None, Some(OUTSIDE)));
+
+        update(&mut tree, false);
+        let moved = focus_after_cover(&tree, IN_PAGE, &mut known, &mut saved);
+        assert_eq!((moved, saved), (Some(OUTSIDE), None));
+    }
+
+    #[test]
+    fn control_bounds_follow_a_control_while_its_popup_moves() {
+        let mut runner = Runner::new(app);
+        let mut tree = Tree::default();
+        runner.provide_root_context(|| tree.accessibility_generator.clone());
+        let mutations = runner.sync_and_update();
+        runner.run_in(|| tree.apply_mutations(mutations, 1.));
+
+        let node = node_for(&tree, IN_DIALOG).unwrap();
+        let mut known = None;
+        for top in [8., 0.] {
+            tree.layout.results.entry(node).or_default().area.origin.y = top;
+            let bounds = control_bounds(&tree, IN_DIALOG, &mut known).unwrap();
+            assert_eq!(bounds.y0, f64::from(top));
+        }
+
+        let other = node_for(&tree, OUTSIDE).unwrap();
+        tree.layout.results.entry(other).or_default().area.origin.y = 40.;
+        let bounds = control_bounds(&tree, OUTSIDE, &mut known).unwrap();
+        assert_eq!(bounds.y0, 40.);
     }
 }

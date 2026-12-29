@@ -218,7 +218,7 @@ impl Component for PackageCard {
 
         let a11y_id = use_a11y();
         let focus = use_focus(a11y_id);
-        let focused = focus() == Focus::Keyboard;
+        let focused = crate::layout::own_keyboard_ring(focus());
         let mut hovering = use_state(|| false);
         let hovered = *hovering.read();
 
@@ -464,7 +464,7 @@ impl Component for ListRow {
 
         let a11y_id = use_a11y();
         let focus = use_focus(a11y_id);
-        let focused = focus() == Focus::Keyboard;
+        let focused = crate::layout::own_keyboard_ring(focus());
         let mut hovering = use_state(|| false);
         let hovered = *hovering.read();
 
@@ -625,7 +625,7 @@ impl Component for InstanceRow {
         );
 
         crate::components::row_surface(hovered)
-            .maybe(focus() == Focus::Keyboard, |el| {
+            .maybe(crate::layout::own_keyboard_ring(focus()), |el| {
                 el.border(border_all_color(1., colors::brand()).alignment(BorderAlignment::Inner))
             })
             .a11y_id(a11y_id)
@@ -814,6 +814,7 @@ impl Component for InstallButton {
 
         rect()
             // The card behind is one big press target stop here so the package page doesn't open on top of the install
+            .a11y_focusable(false)
             .on_press(|e: Event<PressEventData>| e.stop_propagation())
             .child(
                 Button::new()

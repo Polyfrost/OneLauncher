@@ -191,7 +191,7 @@ fn navbar_left(show_logo: bool, over_art: bool, glass: bool, amount: f32) -> imp
     let stack = use_home_stack();
     let page = crate::layout::use_app_page();
     let id = use_a11y();
-    let keyboard = use_focus(id)() == Focus::Keyboard;
+    let keyboard = crate::layout::own_keyboard_ring(use_focus(id)());
     let on_art = over_art && glass;
     let brand_color = theme::colors::interpolate(Color::WHITE, primary_color(false), amount);
     let symbol_size = match (glass, show_logo) {
@@ -683,7 +683,8 @@ impl Component for NavLink {
             })
             .background(background)
             .maybe(
-                (active && !glass) || (glass && focused() == Focus::Keyboard),
+                (active && !glass)
+                    || (glass && crate::layout::own_keyboard_ring(focused())),
                 |el| {
                     el.border(
                         Border::new()
@@ -876,7 +877,7 @@ fn notification_bell(unread: usize) -> impl IntoElement {
                 .width(Size::px(16.))
                 .height(Size::px(16.))
                 .corner_radius(rounded(8.))
-                .background(theme::colors::danger())
+                .background(theme::colors::danger_fill())
                 .layer(Layer::Relative(3))
                 .center()
                 .child(
@@ -888,7 +889,7 @@ fn notification_bell(unread: usize) -> impl IntoElement {
                         })
                         .font_size(text_size(10.))
                         .font_weight(FontWeight::SEMI_BOLD)
-                        .color(theme::colors::fg_primary()),
+                        .color(theme::colors::on_danger()),
                 )
                 .into_element()
         }))

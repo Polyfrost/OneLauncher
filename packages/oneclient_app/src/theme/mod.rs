@@ -7,19 +7,22 @@ use std::sync::OnceLock;
 
 use bytes::Bytes;
 use freya::prelude::*;
+use polyfrost_design::theme::ThemeFile;
 use serde::{Deserialize, Serialize};
 
 use crate::AppAssets;
-use colors::Palette;
+use colors::{Hex, Palette};
 
 pub mod colors;
 pub mod glass;
+pub mod shared;
 
 pub const NAVBAR_HEIGHT_PX: f32 = 80.;
 pub const HOME_PADDING_PX: f32 = 48.;
 pub const DEFAULT_FONT: &str = "Poppins";
 pub const MONO_FONT: &str = "JetBrains Mono";
 pub const MINECRAFT_FONT: &str = "Minecraft";
+const MAX_IMPORTED_NAME: usize = 64;
 const PIXEL_BOOST_MAX: f32 = 2.5;
 const PIXEL_BOOST_END: f32 = 17.;
 const PIXEL_BOOST_RANGE: f32 = 8.;
@@ -59,6 +62,10 @@ pub struct Theme {
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub font_files: BTreeMap<String, Vec<PathBuf>>,
     pub colors: Palette,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub author: Option<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub high_contrast: BTreeMap<String, Hex>,
     #[serde(skip)]
     dir: Option<PathBuf>,
 }
@@ -340,20 +347,24 @@ pub fn family_variants(id: &str) -> Vec<Rc<Theme>> {
     family
 }
 
+fn slug(name: &str) -> String {
+    let slug: String = name
+        .to_lowercase()
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+        .collect();
+    match slug.trim_matches('-') {
+        "" => "custom".into(),
+        slug => slug.into(),
+    }
+}
+
 /// Writes a theme variant to its own file; a theme without a file gets a fresh id from its name
 pub async fn save_theme(mut theme: Theme) -> anyhow::Result<String> {
     let dir = oneclient_common::paths::themes_dir()?;
 
     if theme.is_builtin() {
-        let slug: String = theme
-            .name
-            .to_lowercase()
-            .chars()
-            .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
-            .collect();
-        let slug = slug.trim_matches('-');
-        let base = if slug.is_empty() { "custom" } else { slug };
-        theme.id = unique(base, '-', |id| {
+        theme.id = unique(&slug(&theme.name), '-', |id| {
             THEMES.with_borrow(|themes| themes.iter().any(|t| t.id == id))
         });
         theme.dir = Some(dir.clone());
@@ -415,14 +426,22 @@ pub async fn export_theme(id: &str, path: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Accepts what `export_theme` writes, or a single variant from older exports
+fn parse_variant(value: serde_json::Value) -> anyhow::Result<Theme> {
+    if value.get("format").is_some() {
+        return shared::from_shared(&ThemeFile::from_value(&value)?);
+    }
+    Ok(serde_json::from_value(value)?)
+}
+
+/// Accepts what `export_theme` writes, a single variant from older exports, or a shared
+/// Polyfrost theme file
 pub fn parse_theme_file(json: &[u8]) -> anyhow::Result<Vec<Theme>> {
     let variants = match serde_json::from_slice::<serde_json::Value>(json)? {
         serde_json::Value::Array(items) => items
             .into_iter()
-            .map(serde_json::from_value)
-            .collect::<Result<Vec<Theme>, _>>()?,
-        value => vec![serde_json::from_value(value)?],
+            .map(parse_variant)
+            .collect::<anyhow::Result<Vec<Theme>>>()?,
+        value => vec![parse_variant(value)?],
     };
     anyhow::ensure!(
         matches!(variants.as_slice(), [_] | [_, _])
@@ -434,21 +453,41 @@ pub fn parse_theme_file(json: &[u8]) -> anyhow::Result<Vec<Theme>> {
     Ok(variants)
 }
 
-/// Imports a theme file as a new family, filling in a missing variant; returns the dark id
-pub async fn import_theme(path: &Path) -> anyhow::Result<String> {
-    let mut variants = parse_theme_file(&polyio::read(path).await?)?;
-    let family = family_name(&variants[0].name);
+pub struct ImportedTheme {
+    pub family: String,
+    pub only_light: Option<bool>,
+}
+
+/// Imports a theme file as a new family, filling in a missing variant
+pub async fn import_theme(path: &Path) -> anyhow::Result<ImportedTheme> {
+    import_variants(parse_theme_file(&polyio::read(path).await?)?).await
+}
+
+pub async fn import_theme_code(code: &str) -> anyhow::Result<ImportedTheme> {
+    import_variants(vec![shared::from_code(code)?]).await
+}
+
+async fn import_variants(mut variants: Vec<Theme>) -> anyhow::Result<ImportedTheme> {
+    let family: String = family_name(&variants[0].name)
+        .chars()
+        .take(MAX_IMPORTED_NAME)
+        .collect();
     let family = if family.is_empty() {
         crate::i18n::t("oneclient.settings.appearance.theme.new_name").to_string()
     } else {
         family
     };
+    let mut only_light = None;
     if let [only] = variants.as_slice() {
+        only_light = Some(only.colors.light);
         let light = !only.colors.light;
         let base = THEMES.with_borrow(|themes| builtin_colors(themes.iter().map(|t| &**t), light));
         variants.push(derived_variant(only, base, |_| false));
     }
-    add_family(variants, &family).await
+    Ok(ImportedTheme {
+        family: add_family(variants, &family).await?,
+        only_light,
+    })
 }
 
 /// Removes every custom file of the family `id` belongs to
@@ -610,6 +649,7 @@ fn derived_variant(theme: &Theme, base: Palette, taken: impl Fn(&str) -> bool) -
         id: unique(&format!("{}--derived-{suffix}", theme.id), '-', taken),
         name: variant_name(&family_name(&theme.name), light),
         colors: base,
+        high_contrast: BTreeMap::new(),
         ..theme.clone()
     }
 }

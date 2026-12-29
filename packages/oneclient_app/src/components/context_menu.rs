@@ -350,7 +350,7 @@ impl Component for ContextMenuRow {
                 Color::TRANSPARENT
             })
             .cursor(CursorIcon::Pointer)
-            .maybe(is_key_target, |el| {
+            .maybe(is_key_target && !crate::layout::shared_focus_ring(), |el| {
                 el.border(
                     Border::new()
                         .width(1.)

@@ -13,7 +13,8 @@ use crate::hooks::{
     SplashState, use_provide_overlay_claims, use_provide_search_targets, use_provide_splash,
 };
 use crate::layout::{
-    HomeArtPrefetch, PendingLaunchDriver, use_ipc_commands, use_provide_back_trail,
+    ControllerPrompts, ControllerSupport, HomeArtPrefetch, PendingLaunchDriver, SharedFocusRing,
+    use_ipc_commands, use_provide_back_trail,
 };
 use crate::motion::AnimationClockDriver;
 use crate::routes::Route;
@@ -73,6 +74,9 @@ impl Component for RootLayout {
             .child(TooltipHost)
             .child(SplashCurtain)
             .child(AnimationClockDriver)
+            .child(ControllerSupport)
+            .child(SharedFocusRing)
+            .child(ControllerPrompts)
             .child(HomeArtPrefetch)
             .child(PendingLaunchDriver)
     }

@@ -133,7 +133,11 @@ fn next_radio(
 }
 
 pub(super) fn radio_focus_visible(focus: Focus, selected: bool) -> bool {
-    focus == Focus::Keyboard || (focus.is_focused() && !selected)
+    if selected {
+        crate::layout::own_keyboard_ring(focus)
+    } else {
+        crate::layout::own_focus_ring(focus)
+    }
 }
 
 /// Splits a theme id into the family (named by its dark variant) and the light/dark/system mode

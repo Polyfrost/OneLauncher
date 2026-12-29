@@ -184,7 +184,11 @@ impl Component for VersionCard {
         } else {
             idle
         };
-        let outer = if keyboard { colors::fg_strong() } else { idle };
+        let outer = if crate::layout::own_keyboard_ring(focus()) {
+            colors::fg_strong()
+        } else {
+            idle
+        };
         use_instance_menu_trigger(menu_at, self.menu.is_some(), self.on_press.clone())
             .key(self.key)
             .vertical()

@@ -703,7 +703,7 @@ impl Component for ClusterFolderRow {
             } else {
                 Color::TRANSPARENT
             })
-            .maybe(keyboard, |el| {
+            .maybe(super::own_keyboard_ring(focus()), |el| {
                 el.border(crate::ui::border_all_color(1., colors::fg_primary()))
             })
             .a11y_id(id)

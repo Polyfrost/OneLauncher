@@ -679,6 +679,7 @@ impl Component for WorkspaceSurface {
             .child(
                 backing
                     .surface()
+                    .a11y_focusable(false)
                     .on_all_press(|event: Event<PressEventData>| event.stop_propagation())
                     .child(body),
             )

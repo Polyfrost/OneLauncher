@@ -87,7 +87,11 @@ impl Component for OnboardingPreferences {
                     .child(settings_row(
                         IconType::Play,
                         t("oneclient.onboarding.preferences.animations.title"),
-                        t("oneclient.onboarding.preferences.animations.description"),
+                        t(if crate::motion::use_system_reduced_motion() {
+                            "oneclient.settings.appearance.animations.system_reduced"
+                        } else {
+                            "oneclient.onboarding.preferences.animations.description"
+                        }),
                         toggle(animations_on),
                     ))
                     .child(settings_row(

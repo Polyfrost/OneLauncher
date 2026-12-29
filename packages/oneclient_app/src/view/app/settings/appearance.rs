@@ -2,6 +2,7 @@ use std::time::Duration;
 
 use freya::prelude::*;
 use freya::router::RouterContext;
+use freya::text_edit::Clipboard;
 use oneclient_core::settings::LauncherSettings;
 
 use super::settings_page;
@@ -13,13 +14,15 @@ use crate::hooks::{Actions, use_debounced, use_dispatch, use_settings_snapshot};
 use crate::i18n::{t, tf};
 use crate::layout::SearchItem;
 use crate::routes::Route;
+use crate::theme::shared::share_code;
 use crate::theme::{
-    Theme, colors, copy_family, delete_theme, duplicate_theme, export_theme, family_variants,
-    glass, import_theme, is_known, system_theme_id, text_size,
+    ImportedTheme, Theme, colors, copy_family, delete_theme, duplicate_theme, export_theme,
+    family_variants, glass, import_theme, import_theme_code, is_known, system_theme_id, text_size,
 };
 use crate::ui::border_all_color;
 use crate::view::app::settings::appearance_picker::{
-    compose_theme, section_with_action, split_theme, style_picker, theme_icon, theme_mode_picker,
+    Mode, compose_theme, section_with_action, split_theme, style_picker, theme_icon,
+    theme_mode_picker,
 };
 use crate::view::app::settings::{
     confirm_dialog, readable_secondary, resettable, section_header, settings_row,
@@ -35,6 +38,7 @@ impl Component for SettingsAppearance {
         let dense = Platform::get().current_window().root_size.read().width < 1080.;
         let defaults = LauncherSettings::default();
         let dispatch = use_dispatch();
+        let system_contrast = crate::motion::use_system_high_contrast();
 
         let dynamic_bg = use_state({
             let v = settings.dynamic_background_enabled;
@@ -133,6 +137,30 @@ impl Component for SettingsAppearance {
                 defaults.dynamic_background_enabled,
             ))
             .child(animations_row(animations_on, defaults.animations_enabled))
+            .child(flag_row(
+                &dispatch,
+                "appearance.high_contrast",
+                IconType::Eye,
+                t("oneclient.settings.appearance.high_contrast.title"),
+                t(if system_contrast {
+                    "oneclient.settings.appearance.high_contrast.system"
+                } else {
+                    "oneclient.settings.appearance.high_contrast.description"
+                }),
+                settings.high_contrast,
+                defaults.high_contrast,
+                |settings| &mut settings.high_contrast,
+            ))
+            .child(flag_row(
+                &dispatch,
+                "appearance.controller_navigation",
+                IconType::Sliders04,
+                t("oneclient.settings.appearance.controller_navigation.title"),
+                t("oneclient.settings.appearance.controller_navigation.description"),
+                settings.controller_navigation,
+                defaults.controller_navigation,
+                |settings| &mut settings.controller_navigation,
+            ))
             .child(language_link())
             .into_element()
     }
@@ -146,6 +174,23 @@ fn select_family(dispatch: &Actions, family: &str) {
             settings.theme = id;
         }
     });
+}
+
+fn select_imported(dispatch: &Actions, imported: &ImportedTheme) {
+    dispatch.edit_settings(|settings| {
+        if let Some(id) = imported_setting(&settings.theme, imported) {
+            settings.theme = id;
+        }
+    });
+}
+
+fn imported_setting(current: &str, imported: &ImportedTheme) -> Option<String> {
+    let mode = match imported.only_light {
+        Some(true) => Mode::Light,
+        Some(false) => Mode::Dark,
+        None => split_theme(current).1,
+    };
+    compose_theme(&imported.family, mode)
 }
 
 /// "Looking to change your language?" with a link to the Language page
@@ -232,6 +277,7 @@ fn theme_actions(dispatch: &Actions) -> Element {
                 .text(text),
         )
         .child(import_button(dispatch))
+        .child(paste_code_button(dispatch))
         .into_element()
 }
 
@@ -254,7 +300,7 @@ fn import_button(dispatch: &Actions) -> Element {
                     return;
                 };
                 match import_theme(file.path()).await {
-                    Ok(id) => select_family(&dispatch, &id),
+                    Ok(imported) => select_imported(&dispatch, &imported),
                     Err(err) => notify_failure(
                         &dispatch,
                         t("oneclient.settings.appearance.theme.import_failed"),
@@ -264,6 +310,36 @@ fn import_button(dispatch: &Actions) -> Element {
             });
         })
         .child(Icon::new(IconType::FilePlus02).size(14.))
+        .text(text)
+        .into_element()
+}
+
+fn paste_code_button(dispatch: &Actions) -> Element {
+    let dispatch = dispatch.clone();
+    let text = t("oneclient.settings.appearance.theme.paste_code");
+    Button::new()
+        .secondary()
+        .small()
+        .alt(text)
+        .tooltip(t("oneclient.settings.appearance.theme.paste_code_hint"))
+        .on_press(move |_| {
+            let dispatch = dispatch.clone();
+            spawn_in_window(async move {
+                let imported = match Clipboard::get() {
+                    Ok(code) => import_theme_code(&code).await,
+                    Err(err) => Err(anyhow::anyhow!("{err:?}")),
+                };
+                match imported {
+                    Ok(imported) => select_imported(&dispatch, &imported),
+                    Err(err) => notify_failure(
+                        &dispatch,
+                        t("oneclient.settings.appearance.theme.import_failed"),
+                        err,
+                    ),
+                }
+            });
+        })
+        .child(Icon::new(IconType::ClipboardCheck).size(14.))
         .text(text)
         .into_element()
 }
@@ -284,7 +360,7 @@ impl Component for ThemeFileButton {
         let alt = self.alt.clone();
         let on_press = self.on_press.clone();
         let a11y_id = use_a11y();
-        let keyboard = use_focus(a11y_id)() == Focus::Keyboard;
+        let keyboard = crate::layout::own_keyboard_ring(use_focus(a11y_id)());
         let tooltip = use_tooltip_anchor(Some(alt.clone().into()), TooltipPlacement::Top);
         let preview = &self.preview;
         let palette = preview.colors;
@@ -492,6 +568,29 @@ fn theme_file_actions(menu: ContextMenu, id: &str, dispatch: &Actions) -> Contex
         }
     };
 
+    let copy_code = {
+        let id = id.to_owned();
+        let dispatch = dispatch.clone();
+        move |()| {
+            let copied = share_code(&id).and_then(|code| {
+                Clipboard::set(code).map_err(|err| anyhow::anyhow!("{err:?}"))
+            });
+            match copied {
+                Ok(()) => dispatch
+                    .notify(t("oneclient.settings.appearance.theme.code_copied"))
+                    .icon(IconType::ClipboardCheck)
+                    .info()
+                    .toast_only()
+                    .send(),
+                Err(err) => notify_failure(
+                    &dispatch,
+                    t("oneclient.settings.appearance.theme.code_failed"),
+                    err,
+                ),
+            }
+        }
+    };
+
     menu.action(
         IconType::Copy01,
         t("oneclient.settings.appearance.theme.duplicate"),
@@ -501,6 +600,11 @@ fn theme_file_actions(menu: ContextMenu, id: &str, dispatch: &Actions) -> Contex
         IconType::Download01,
         t("oneclient.settings.appearance.theme.export"),
         export,
+    )
+    .action(
+        IconType::Share01,
+        t("oneclient.settings.appearance.theme.copy_code"),
+        copy_code,
     )
 }
 
@@ -546,11 +650,44 @@ fn dynamic_background_row(enabled: State<bool>, default: bool) -> impl IntoEleme
     )
 }
 
+#[allow(clippy::too_many_arguments)]
+fn flag_row(
+    dispatch: &Actions,
+    id: &'static str,
+    icon: IconType,
+    title: &'static str,
+    description: &'static str,
+    on: bool,
+    default: bool,
+    field: fn(&mut LauncherSettings) -> &mut bool,
+) -> impl IntoElement {
+    let dispatch = dispatch.clone();
+    let flip = EventHandler::new(move |()| {
+        dispatch.edit_settings(|settings| {
+            let field = field(settings);
+            *field = !*field;
+        });
+    });
+    super::focus_anchor(
+        id,
+        settings_row(
+            icon,
+            title,
+            description,
+            super::resettable_when(toggle_controlled(on, flip.clone()), on != default, flip),
+        ),
+    )
+}
+
 fn animations_row(animations_on: State<bool>, default: bool) -> impl IntoElement {
     settings_row(
         IconType::Play,
         t("oneclient.settings.appearance.animations.title"),
-        t("oneclient.settings.appearance.animations.description"),
+        t(if crate::motion::use_system_reduced_motion() {
+            "oneclient.settings.appearance.animations.system_reduced"
+        } else {
+            "oneclient.settings.appearance.animations.description"
+        }),
         resettable(toggle(animations_on), animations_on, default),
     )
 }
@@ -601,6 +738,28 @@ inventory::submit! {
 
 inventory::submit! {
     SearchItem {
+        id: "appearance.high_contrast",
+        icon: IconType::Eye,
+        title: "oneclient.settings.appearance.high_contrast.title",
+        description: "oneclient.settings.appearance.high_contrast.description",
+        keywords: &["contrast", "accessibility", "readable", "colors"],
+        route: Route::SettingsAppearance {},
+    }
+}
+
+inventory::submit! {
+    SearchItem {
+        id: "appearance.controller_navigation",
+        icon: IconType::Sliders04,
+        title: "oneclient.settings.appearance.controller_navigation.title",
+        description: "oneclient.settings.appearance.controller_navigation.description",
+        keywords: &["controller", "gamepad", "xbox", "playstation"],
+        route: Route::SettingsAppearance {},
+    }
+}
+
+inventory::submit! {
+    SearchItem {
         id: "appearance.theme",
         icon: IconType::Colors,
         title: "oneclient.onboarding.summary.accessibility.theme",
@@ -612,7 +771,24 @@ inventory::submit! {
 
 #[cfg(test)]
 mod tests {
-    use super::theme_needs_fallback;
+    use super::{imported_setting, theme_needs_fallback};
+    use crate::theme::ImportedTheme;
+
+    #[test]
+    fn a_single_imported_variant_is_the_one_shown() {
+        let select = |current, only_light| {
+            let imported = ImportedTheme {
+                family: "polyglass-dark".into(),
+                only_light,
+            };
+            imported_setting(current, &imported).unwrap()
+        };
+        assert_eq!(select("dark", Some(true)), "polyglass-light");
+        assert_eq!(select("light", Some(false)), "polyglass-dark");
+        assert_eq!(select("system:dark", Some(true)), "polyglass-light");
+        assert_eq!(select("light", None), "polyglass-light");
+        assert_eq!(select("system:dark", None), "system:polyglass-dark");
+    }
 
     #[test]
     fn deleting_a_theme_repairs_only_the_current_invalid_selection() {

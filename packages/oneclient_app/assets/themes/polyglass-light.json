@@ -11,6 +11,7 @@
     "border": "#181B2729",
     "text": "#16181D",
     "text_secondary": "#484C56",
-    "accent": "#3452DB"
+    "accent": "#3452DB",
+    "on_accent": "#FFFFFF"
   }
 }

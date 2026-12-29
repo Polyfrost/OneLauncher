@@ -219,9 +219,9 @@ impl<T: Copy + PartialEq + 'static> Component for SegmentButton<T> {
         let liquid = self.pill.is_some();
         let draggable = self.draggable;
         let focused = if liquid {
-            focus() == Focus::Keyboard
+            crate::layout::own_keyboard_ring(focus())
         } else {
-            focus().is_focused()
+            crate::layout::own_focus_ring(focus())
         };
 
         // The label under a dragged lens takes the selected look as the lens arrives

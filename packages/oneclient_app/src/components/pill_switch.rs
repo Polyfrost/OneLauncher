@@ -104,9 +104,9 @@ impl Component for SwitchButton {
             })
             .maybe(
                 if liquid {
-                    focus() == Focus::Keyboard
+                    crate::layout::own_keyboard_ring(focus())
                 } else {
-                    focus().is_focused()
+                    crate::layout::own_focus_ring(focus())
                 },
                 |el| el.border(inset_border(colors::fg_secondary())),
             )

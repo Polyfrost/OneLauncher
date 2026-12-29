@@ -708,7 +708,7 @@ impl Component for LogPicker {
                     .a11y_role(AccessibilityRole::Button)
                     .border(ui::border_all_color(
                         1.,
-                        if focus().is_focused() {
+                        if crate::layout::own_focus_ring(focus()) {
                             colors::brand()
                         } else {
                             colors::component_border()
@@ -781,6 +781,7 @@ impl Component for LogPicker {
                     .child(
                         rect()
                             .margin(Gaps::new(4., 0., 0., 0.))
+                            .a11y_role(AccessibilityRole::Dialog)
                             .width(Size::px(320.))
                             // Room for the category selector above the search box
                             .max_height(Size::px(400.))

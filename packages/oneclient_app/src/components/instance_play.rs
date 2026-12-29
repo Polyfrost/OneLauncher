@@ -97,7 +97,7 @@ impl Component for InstancePlay {
 
         let a11y_id = use_a11y();
         let focus = use_focus(a11y_id);
-        let keyboard = focus() == Focus::Keyboard;
+        let keyboard = crate::layout::own_keyboard_ring(focus());
         let visible = self.reveal || focus().is_focused();
 
         let dispatch = use_dispatch();

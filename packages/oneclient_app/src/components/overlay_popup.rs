@@ -473,6 +473,10 @@ impl Component for OverlayPopup {
                 .child(
                     rect()
                         .position(self.position.clone())
+                        .a11y_id(a11y_id)
+                        .a11y_focusable(true)
+                        .a11y_role(AccessibilityRole::Region)
+                        .map(self.a11y_label.clone(), |rect, label| rect.a11y_alt(label))
                         .children(self.children.clone()),
                 );
         }

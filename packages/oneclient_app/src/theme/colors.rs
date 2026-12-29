@@ -2,8 +2,10 @@ use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use freya::prelude::{Color, State};
+use polyfrost_design::{self as design, Contrast, Scheme, Style};
 use serde::{Deserialize, Serialize};
 
+use super::shared::for_display;
 use super::{Theme, counterpart, resolve_theme};
 
 pub const MODRINTH_COLOR: Color = Color::from_rgb(27, 217, 106);
@@ -15,12 +17,19 @@ thread_local! {
     static REVISION: Cell<Option<State<u32>>> = const { Cell::new(None) };
     static ACTIVE: RefCell<Option<Rc<Theme>>> = const { RefCell::new(None) };
     static PREVIEW: RefCell<Option<Rc<Theme>>> = const { RefCell::new(None) };
+    static DISPLAY: Cell<Display> = const { Cell::new(Display { high_contrast: false, opaque: false }) };
     static ACCENT: Cell<Option<Rgb>> = const { Cell::new(None) };
     /// The other variant's text once looked up, until the theme changes
     static OTHER_TEXT: Cell<Option<Option<Rgb>>> = const { Cell::new(None) };
 }
 
 type Rgb = (u8, u8, u8);
+
+#[derive(Clone, Copy, Default, PartialEq)]
+pub struct Display {
+    pub high_contrast: bool,
+    pub opaque: bool,
+}
 
 #[derive(Clone, Copy, PartialEq, Deserialize, Serialize)]
 #[serde(try_from = "String", into = "String")]
@@ -53,6 +62,18 @@ impl From<Hex> for String {
     }
 }
 
+impl From<design::Color> for Hex {
+    fn from(color: design::Color) -> Self {
+        Hex(Color::from(color.argb()))
+    }
+}
+
+impl From<Hex> for design::Color {
+    fn from(Hex(color): Hex) -> Self {
+        design::Color::rgba(color.r(), color.g(), color.b(), color.a())
+    }
+}
+
 impl Hex {
     fn rgb(self) -> Rgb {
         (self.0.r(), self.0.g(), self.0.b())
@@ -71,6 +92,43 @@ pub struct Palette {
     pub text: Hex,
     pub text_secondary: Hex,
     pub accent: Hex,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub danger: Option<Hex>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub success: Option<Hex>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub warning: Option<Hex>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub info: Option<Hex>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub border_control: Option<Hex>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub on_accent: Option<Hex>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub focus_ring: Option<Hex>,
+}
+
+impl From<design::Palette> for Palette {
+    fn from(palette: design::Palette) -> Self {
+        Self {
+            light: palette.light,
+            page: palette.page.into(),
+            page_elevated: palette.page_elevated.into(),
+            card: palette.card.into(),
+            component: palette.component.into(),
+            border: palette.border.into(),
+            text: palette.text.into(),
+            text_secondary: palette.text_secondary.into(),
+            accent: palette.accent.into(),
+            danger: palette.danger.map(Hex::from),
+            success: palette.success.map(Hex::from),
+            warning: palette.warning.map(Hex::from),
+            info: palette.info.map(Hex::from),
+            border_control: palette.border_control.map(Hex::from),
+            on_accent: palette.on_accent.map(Hex::from),
+            focus_ring: palette.focus_ring.map(Hex::from),
+        }
+    }
 }
 
 pub fn parse_hex(value: &str) -> Option<Rgb> {
@@ -127,20 +185,30 @@ fn bump_revision() {
     });
 }
 
-pub fn apply(theme: &str, accent: Option<&str>) {
-    ACTIVE.set(Some(resolve_theme(theme)));
+fn shown(id: &str) -> Rc<Theme> {
+    for_display(resolve_theme(id), DISPLAY.get())
+}
+
+pub fn apply(theme: &str, accent: Option<&str>, display: Display) {
+    DISPLAY.set(display);
+    let theme = shown(theme);
+    let page = theme.colors.page.rgb();
+    let custom = !theme.is_builtin();
+    ACTIVE.set(Some(theme));
     OTHER_TEXT.set(None);
-    ACCENT.set(accent.and_then(parse_hex));
+    ACCENT.set(accent.and_then(parse_hex).filter(|accent| {
+        !display.high_contrast || (custom && contrast(*accent, page) >= MIN_ACCENT_CONTRAST)
+    }));
 }
 
 pub(super) fn refresh_active() {
-    ACTIVE.set(ACTIVE.with_borrow(|theme| theme.as_ref().map(|theme| resolve_theme(&theme.id))));
+    ACTIVE.set(ACTIVE.with_borrow(|theme| theme.as_ref().map(|theme| shown(&theme.id))));
     OTHER_TEXT.set(None);
     bump_revision();
 }
 
 pub fn preview(theme: Option<Theme>) {
-    PREVIEW.set(theme.map(Rc::new));
+    PREVIEW.set(theme.map(|theme| for_display(Rc::new(theme), DISPLAY.get())));
     OTHER_TEXT.set(None);
     bump_revision();
 }
@@ -159,6 +227,36 @@ pub fn active_theme() -> Rc<Theme> {
 
 fn palette() -> Palette {
     active_theme().colors
+}
+
+fn shared() -> &'static design::Theme {
+    let scheme = if is_light() {
+        Scheme::Light
+    } else {
+        Scheme::Dark
+    };
+    let contrast = if DISPLAY.get().high_contrast {
+        Contrast::High
+    } else {
+        Contrast::Normal
+    };
+    design::Theme::of(scheme, Style::Flat, contrast)
+}
+
+fn token(own: Option<Hex>, fallback: design::Color) -> Color {
+    own.unwrap_or(fallback.into()).0
+}
+
+pub fn prompt_palette() -> design::Palette {
+    let palette = palette();
+    design::Palette {
+        component: palette.component.into(),
+        border: palette.border.into(),
+        border_control: palette.border_control.map(design::Color::from),
+        text: palette.text.into(),
+        text_secondary: palette.text_secondary.into(),
+        ..design::Palette::from(shared())
+    }
 }
 
 fn strong_rgb() -> Rgb {
@@ -206,12 +304,20 @@ pub fn fg_secondary() -> Color {
     palette().text_secondary.0
 }
 
+fn secondary_shift() -> Rgb {
+    if DISPLAY.get().high_contrast {
+        strong_rgb()
+    } else {
+        (0, 0, 0)
+    }
+}
+
 pub fn fg_secondary_hover() -> Color {
-    color(mix(palette().text_secondary.rgb(), (0, 0, 0), 0.2))
+    color(mix(palette().text_secondary.rgb(), secondary_shift(), 0.2))
 }
 
 pub fn fg_secondary_pressed() -> Color {
-    color(mix(palette().text_secondary.rgb(), (0, 0, 0), 0.4))
+    color(mix(palette().text_secondary.rgb(), secondary_shift(), 0.4))
 }
 
 pub fn fg_strong() -> Color {
@@ -229,7 +335,7 @@ fn variant_text(light: bool, fallback: Rgb) -> Rgb {
         .get()
         .unwrap_or_else(|| {
             let text = counterpart(&theme.id)
-                .map(|id| resolve_theme(&id))
+                .map(|id| shown(&id))
                 .filter(|other| other.colors.light == light)
                 .map(|other| other.colors.text.rgb());
             OTHER_TEXT.set(Some(text));
@@ -277,6 +383,8 @@ const ON_LIGHT_BG: Rgb = (22, 30, 54);
 const ON_DARK_BG: Rgb = (213, 219, 255);
 
 const MIN_LIGHT_TEXT_CONTRAST: f32 = 3.;
+const MIN_ACCENT_CONTRAST: f32 = 3.;
+const MIN_TEXT_CONTRAST: f32 = 4.5;
 
 fn luminance((r, g, b): Rgb) -> f32 {
     let linear = |channel: u8| {
@@ -316,12 +424,38 @@ pub fn on_color(background: Color) -> Color {
     color(text_on((background.r(), background.g(), background.b())))
 }
 
+fn own_on_accent() -> Option<Color> {
+    let palette = palette();
+    palette
+        .on_accent
+        .filter(|text| {
+            ACCENT.get().is_none()
+                && contrast(text.rgb(), palette.accent.rgb()) >= MIN_TEXT_CONTRAST
+        })
+        .map(|text| text.0)
+}
+
 pub fn on_brand() -> Color {
-    color(text_on(brand_rgb()))
+    own_on_accent().unwrap_or_else(|| color(text_on(brand_rgb())))
+}
+
+pub fn high_contrast() -> bool {
+    DISPLAY.get().high_contrast
+}
+
+pub fn focus_ring() -> Color {
+    let palette = palette();
+    match palette.focus_ring {
+        Some(ring) if ACCENT.get().is_none() => ring.0,
+        _ if contrast(brand_rgb(), palette.page.rgb()) >= MIN_ACCENT_CONTRAST => brand(),
+        _ => fg_strong(),
+    }
 }
 
 pub fn on_brand_strong() -> Color {
-    if needs_dark_text(brand_rgb()) {
+    if let Some(text) = own_on_accent() {
+        text
+    } else if needs_dark_text(brand_rgb()) {
         color(dark_text_rgb())
     } else {
         Color::WHITE
@@ -429,7 +563,9 @@ pub fn control_off() -> Color {
 }
 
 pub fn control_border() -> Color {
-    if is_light() {
+    if let Some(border) = palette().border_control {
+        border.0
+    } else if is_light() {
         component_border_pressed()
     } else {
         component_border()
@@ -437,58 +573,68 @@ pub fn control_border() -> Color {
 }
 
 pub fn danger() -> Color {
-    Color::from_rgb(255, 68, 68)
+    token(palette().danger, shared().colors.status_danger_text)
 }
 
-/// Deeper than [`danger`] so white text stays readable on it
+/// Deeper than [`danger`] so [`on_danger`] stays readable on it
 pub fn danger_fill() -> Color {
-    Color::from_rgb(212, 44, 44)
+    Hex::from(shared().colors.status_danger_solid).0
+}
+
+pub fn on_danger() -> Color {
+    Hex::from(shared().colors.status_danger_on_solid).0
 }
 
 pub fn danger_hover() -> Color {
-    Color::from_rgb(190, 36, 36)
+    Hex::from(shared().colors.status_danger_hover).0
 }
 
 pub fn danger_pressed() -> Color {
-    Color::from_rgb(166, 30, 30)
+    Hex::from(shared().colors.status_danger_pressed).0
+}
+
+pub fn warning_fill() -> Color {
+    Hex::from(shared().colors.status_warning_solid).0
+}
+
+pub fn on_warning() -> Color {
+    Hex::from(shared().colors.status_warning_on_solid).0
 }
 
 pub fn success() -> Color {
-    Color::from_rgb(35, 154, 96)
-}
-
-fn code(dark: Rgb, light: Rgb) -> Color {
-    color(if is_light() { light } else { dark })
+    token(palette().success, shared().colors.status_success_text)
 }
 
 pub fn code_info() -> Color {
-    code((97, 175, 239), (24, 84, 172))
+    token(palette().info, shared().colors.status_info_text)
 }
 
 pub fn code_warn() -> Color {
-    code((229, 192, 123), (122, 76, 0))
+    token(palette().warning, shared().colors.status_warning_text)
 }
 
 pub fn code_error() -> Color {
-    code((224, 108, 117), (178, 34, 44))
+    danger()
 }
 
 pub fn code_debug() -> Color {
-    code((152, 195, 121), (38, 98, 32))
+    success()
 }
 
 pub fn code_chat() -> Color {
-    code((198, 120, 221), (132, 40, 152))
+    if DISPLAY.get().high_contrast {
+        fg_primary()
+    } else if is_light() {
+        color((132, 40, 152))
+    } else {
+        color((198, 120, 221))
+    }
 }
 
 pub fn code_muted() -> Color {
-    code((140, 148, 160), (78, 86, 99))
+    fg_secondary()
 }
 
 pub fn selection_bg() -> Color {
     brand().with_a(60)
-}
-
-pub fn toast_action() -> Color {
-    Color::from_rgb(155, 161, 166)
 }

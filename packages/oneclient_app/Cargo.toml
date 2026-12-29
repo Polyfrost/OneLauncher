@@ -66,6 +66,7 @@ image.workspace = true
 
 freya-skia-safe.workspace = true
 plusrenderer.workspace = true
+polyfrost-design.workspace = true
 freya.workspace = true
 freya-core.workspace = true
 freya-winit.workspace = true
@@ -189,7 +190,7 @@ SectionEnd
 """
 
 [package.metadata.packager.deb]
-depends = ["libdecor-0-plugin-1-cairo"]
+depends = ["libdecor-0-plugin-1-cairo", "libudev1"]
 desktop-template = "distribution/linux/org.polyfrost.oneclient.template"
 
 [package.metadata.packager.appimage]

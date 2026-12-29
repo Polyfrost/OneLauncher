@@ -261,7 +261,7 @@ impl Component for ChoiceRow {
             .a11y_id(a11y_id)
             .a11y_focusable(true)
             .a11y_role(AccessibilityRole::MenuItemRadio)
-            .maybe(focused, |el| {
+            .maybe(crate::layout::own_focus_ring(focus()), |el| {
                 el.border(crate::ui::border_all_color(1., colors::brand()))
             })
             .cursor(CursorIcon::Pointer)

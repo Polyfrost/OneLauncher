@@ -1408,7 +1408,7 @@ impl Component for PackageCategoryTab {
             .border(
                 border_all_color(
                     1.,
-                    if focus().is_focused() {
+                    if crate::layout::own_focus_ring(focus()) {
                         colors::brand()
                     } else {
                         Color::TRANSPARENT

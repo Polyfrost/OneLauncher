@@ -822,6 +822,7 @@ pub(crate) fn dialog_at(
                             0.,
                             Color::from_argb(150, 0, 0, 0),
                         )))
+                        .a11y_focusable(false)
                         .on_all_press(|event: Event<PressEventData>| event.stop_propagation())
                         .child(
                             label()

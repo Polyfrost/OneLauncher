@@ -6,6 +6,8 @@ use freya::winit::dpi::{LogicalSize, PhysicalPosition, PhysicalSize};
 use crate::components::{TooltipHost, use_provide_tooltips};
 use crate::hooks::{use_dispatch, use_provide_station};
 use crate::i18n::t;
+use crate::layout::SharedFocusRing;
+use crate::motion::{AnimationClockDriver, use_provide_system_prefs};
 use crate::state::AppState;
 use crate::theme::{self, colors};
 use crate::view::single_window::{Claim, SingleWindow};
@@ -169,6 +171,7 @@ struct ChatApp;
 impl App for ChatApp {
     fn render(&self) -> impl IntoElement {
         use_provide_station(AppState::default);
+        use_provide_system_prefs();
         use_provide_tooltips();
         let dispatch = use_dispatch();
 
@@ -194,6 +197,8 @@ impl App for ChatApp {
                 expanded,
             })
             .child(TooltipHost)
+            .child(AnimationClockDriver)
+            .child(SharedFocusRing)
     }
 }
 

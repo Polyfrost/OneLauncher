@@ -20,6 +20,11 @@ pub use root_layout::RootLayout;
 pub(crate) use settings_shell::SearchItem;
 pub use settings_shell::SettingsShell;
 pub(crate) use settings_shell::{SettingsPaneWidths, settings_content_widths};
+mod controller;
+pub(crate) use controller::{
+    ControllerPrompts, ControllerSupport, SharedFocusRing, own_focus_ring, own_keyboard_ring,
+    shared_focus_ring,
+};
 mod dialog_focus;
 mod workspace_dialog;
 pub(crate) use workspace_dialog::{

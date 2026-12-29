@@ -232,7 +232,7 @@ impl Component for ProviderTag {
     fn render(&self) -> impl IntoElement {
         let a11y_id = use_a11y();
         let focus = use_focus(a11y_id);
-        let focused = focus().is_focused();
+        let focused = crate::layout::own_focus_ring(focus());
 
         let url = self.url.clone();
         let interactive = url.is_some();
@@ -338,7 +338,7 @@ impl Component for AuthorRow {
     fn render(&self) -> impl IntoElement {
         let a11y_id = use_a11y();
         let focus = use_focus(a11y_id);
-        let focused = focus().is_focused();
+        let focused = crate::layout::own_focus_ring(focus());
 
         let url = self.url.clone();
         let interactive = url.is_some();
@@ -508,7 +508,7 @@ impl Component for LinkRow {
     fn render(&self) -> impl IntoElement {
         let a11y_id = use_a11y();
         let focus = use_focus(a11y_id);
-        let focused = focus().is_focused();
+        let focused = crate::layout::own_focus_ring(focus());
 
         let url = self.url.clone();
         let mut confirm = self.confirm;

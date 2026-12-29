@@ -17,6 +17,8 @@ use crate::hooks::{
 };
 use crate::i18n::{t, tf};
 use crate::keyboard_shortcuts::{AppShortcut, app_shortcut};
+use crate::layout::SharedFocusRing;
+use crate::motion::{AnimationClockDriver, use_provide_system_prefs};
 use crate::state::AppState;
 use crate::theme::{colors, text_size};
 use crate::view::single_window::{Claim, SingleWindow};
@@ -106,7 +108,13 @@ struct LogConsoleApp;
 impl App for LogConsoleApp {
     fn render(&self) -> impl IntoElement {
         use_provide_station(AppState::default);
-        LogConsole
+        use_provide_system_prefs();
+        rect()
+            .width(Size::fill())
+            .height(Size::fill())
+            .child(LogConsole)
+            .child(AnimationClockDriver)
+            .child(SharedFocusRing)
     }
 }
 

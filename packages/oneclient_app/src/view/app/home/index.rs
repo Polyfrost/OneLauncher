@@ -468,6 +468,7 @@ fn inactive_page_shield() -> impl IntoElement {
         .height(Size::fill())
         .layer(Layer::Relative(1000))
         .background(Color::from_argb(1, 0, 0, 0))
+        .a11y_focusable(false)
         .on_all_press(|event: Event<PressEventData>| event.stop_propagation())
 }
 

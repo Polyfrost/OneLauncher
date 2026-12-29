@@ -344,7 +344,7 @@ impl Component for Tab {
             } else {
                 Color::TRANSPARENT
             })
-            .maybe(keyboard, |el| {
+            .maybe(super::own_keyboard_ring(focus()), |el| {
                 el.border(border_all_color(1., colors::fg_primary()))
             })
             .a11y_id(id)

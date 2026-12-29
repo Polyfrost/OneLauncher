@@ -89,7 +89,7 @@ impl Component for ClusterPickerButton {
                     self.label.clone(),
                     None,
                     hovered(),
-                    focus().is_focused(),
+                    crate::layout::own_focus_ring(focus()),
                 )
                 .a11y_alt(self.label.clone())
                 .cursor(if disabled {
@@ -345,6 +345,7 @@ impl Component for ClusterPickerModal {
                             .padding(Gaps::new(8., DIALOG_PADDING_X, 22., DIALOG_PADDING_X))
                             .spacing(14.)
                             .border(border_all_color(1., colors::component_border()))
+                            .a11y_focusable(false)
                             .on_press(|e: Event<PressEventData>| e.stop_propagation())
                             .on_sized(move |e: Event<SizedEventData>| {
                                 let w = e.data().area.width() - 2. * DIALOG_PADDING_X;

@@ -336,6 +336,7 @@ fn offline_dialog(
                         .corner_radius(rounded(16.))
                         .background(colors::page_elevated())
                         .border(border_all_color(1., colors::component_border()))
+                        .a11y_focusable(false)
                         .on_all_press(|event: Event<PressEventData>| event.stop_propagation())
                         .child(
                             label()

@@ -176,7 +176,7 @@ impl Component for ClusterCard {
 
         let a11y_id = use_a11y();
         let focus = use_focus(a11y_id);
-        let focused = focus().is_focused();
+        let focused = crate::layout::own_focus_ring(focus());
         let hovered = *hovering.read();
 
         let reveal_actions = hovered || focus() == Focus::Keyboard || (active && opened_by_touch());
@@ -557,7 +557,7 @@ impl Component for OtherVersionsTile {
 
         let a11y_id = use_a11y();
         let focus = use_focus(a11y_id);
-        let focused = focus().is_focused();
+        let focused = crate::layout::own_focus_ring(focus());
 
         let eased = stagger_eased(self.progress, self.index, self.items);
         let rise = (1.0 - eased) * CARD_RISE_PX;

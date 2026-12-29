@@ -640,6 +640,7 @@ impl Component for InviteRow {
                     .horizontal()
                     .spacing(4.)
                     .cross_align(Alignment::Center)
+                    .a11y_focusable(false)
                     .on_press(|e: Event<PressEventData>| e.stop_propagation())
                     .child(accent_button(t("oneclient.chat.invites.join"), move |_| {
                         join.join_invite(id)

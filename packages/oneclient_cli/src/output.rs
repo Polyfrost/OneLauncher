@@ -116,16 +116,18 @@ pub(crate) fn when(time: chrono::DateTime<chrono::Utc>) -> String {
 pub(crate) fn count(n: u64) -> String {
     match n {
         0..1_000 => n.to_string(),
-        1_000..1_000_000 => format!("{:.1}k", n as f64 / 1e3),
+        // From 999,950 on one decimal of k would read 1000.0k
+        1_000..999_950 => format!("{:.1}k", n as f64 / 1e3),
         _ => format!("{:.1}M", n as f64 / 1e6),
     }
 }
 
 pub(crate) fn bytes(n: u64) -> String {
+    // Each unit ends where one decimal would round up to 1024.0
     match n {
         0..1024 => format!("{n} B"),
-        1024..1_048_576 => format!("{:.1} KiB", n as f64 / 1024.0),
-        1_048_576..1_073_741_824 => format!("{:.1} MiB", n as f64 / 1_048_576.0),
+        1024..1_048_525 => format!("{:.1} KiB", n as f64 / 1024.0),
+        1_048_525..1_073_689_396 => format!("{:.1} MiB", n as f64 / 1_048_576.0),
         _ => format!("{:.1} GiB", n as f64 / 1_073_741_824.0),
     }
 }
@@ -137,5 +139,22 @@ pub(crate) fn duration(d: std::time::Duration) -> String {
         0 => "<1m".to_string(),
         1..60 => format!("{minutes}m"),
         _ => format!("{}h {}m", minutes / 60, minutes % 60),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn counts_and_sizes_move_up_a_unit_instead_of_rounding_to_a_full_one() {
+        assert_eq!(count(999), "999");
+        assert_eq!(count(999_949), "999.9k");
+        assert_eq!(count(999_950), "1.0M");
+
+        assert_eq!(bytes(1_048_524), "1023.9 KiB");
+        assert_eq!(bytes(1_048_525), "1.0 MiB");
+        assert_eq!(bytes(1_073_689_395), "1023.9 MiB");
+        assert_eq!(bytes(1_073_689_396), "1.0 GiB");
     }
 }

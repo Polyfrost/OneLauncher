@@ -18,6 +18,8 @@ use crate::vendors::{JavaRuntimeProvider, JavaVendor};
 
 pub struct MojangRuntimeProvider;
 
+const LEGACY_MACOS_MAX_MAJOR: u32 = 16;
+
 const INDEX_URL: &str = "https://piston-meta.mojang.com/v1/products/java-runtime/2ec0cc96c44e5a76b9c8b7c39df7210883d12871/all.json";
 
 const FILE_CONCURRENCY: usize = 16;
@@ -131,6 +133,7 @@ impl JavaRuntimeProvider for MojangRuntimeProvider {
             })
             .collect();
 
+        super::retain_loadable(&mut packages, LEGACY_MACOS_MAX_MAJOR);
         super::sort_packages_by_major_desc(&mut packages);
         tracing::debug!(count = packages.len(), "listed Mojang packages");
         Ok(packages)

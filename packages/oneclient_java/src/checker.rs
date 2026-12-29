@@ -82,7 +82,7 @@ pub async fn check_java_runtime(absolute_path: String) -> JavaResult<JavaCheckIn
     };
 
     // Minecraft needs AWT a headless image launches fine and then dies mid-game
-    if !has_usable_awt(&info) {
+    if !has_usable_awt(&info, crate::platform::is_legacy_macos()) {
         tracing::warn!(
             path = %absolute_path,
             classes = probe_flag(&info, "java.awt"),
@@ -118,8 +118,13 @@ fn vendor(info: &HashMap<String, String>) -> String {
         .unwrap_or_else(|| String::from("unknown"))
 }
 
-fn has_usable_awt(info: &HashMap<String, String>) -> bool {
+/// The link probe has false negatives in the wild, so it only counts where
+/// builds with an AWT that cannot load are the norm
+fn has_usable_awt(info: &HashMap<String, String>, must_link: bool) -> bool {
     if !probe_flag(info, "java.awt.link") {
+        if must_link {
+            return false;
+        }
         tracing::warn!("java.awt.link returned false. ignoring")
     }
 
@@ -197,27 +202,36 @@ mod tests {
 
     #[test]
     fn a_complete_image_is_usable() {
-        assert!(has_usable_awt(&awt("true", "true", "true")));
+        assert!(has_usable_awt(&awt("true", "true", "true"), false));
     }
 
     #[test]
     fn awt_classes_without_their_natives_are_not_usable() {
-        assert!(!has_usable_awt(&awt("true", "false", "true")));
+        assert!(!has_usable_awt(&awt("true", "false", "true"), false));
     }
 
     #[test]
     fn a_link_probe_that_fails_does_not_rule_the_image_out() {
-        assert!(has_usable_awt(&awt("true", "true", "false")));
-        assert!(has_usable_awt(&info(&[
-            ("java.awt", "true"),
-            ("java.awt.natives", "true"),
-        ])));
+        assert!(has_usable_awt(&awt("true", "true", "false"), false));
+        assert!(has_usable_awt(
+            &info(&[("java.awt", "true"), ("java.awt.natives", "true"),]),
+            false
+        ));
+    }
+
+    #[test]
+    fn a_failed_link_probe_rules_the_image_out_where_linking_is_required() {
+        assert!(has_usable_awt(&awt("true", "true", "true"), true));
+        assert!(!has_usable_awt(&awt("true", "true", "false"), true));
     }
 
     #[test]
     fn every_half_is_required() {
-        assert!(!has_usable_awt(&info(&[("java.awt", "true")])));
-        assert!(!has_usable_awt(&info(&[("java.awt.natives", "true")])));
-        assert!(!has_usable_awt(&info(&[("java.awt.link", "true")])));
+        assert!(!has_usable_awt(&info(&[("java.awt", "true")]), false));
+        assert!(!has_usable_awt(
+            &info(&[("java.awt.natives", "true")]),
+            false
+        ));
+        assert!(!has_usable_awt(&info(&[("java.awt.link", "true")]), false));
     }
 }

@@ -12,6 +12,8 @@ use crate::vendors::{JavaRuntimeProvider, JavaVendor};
 
 pub struct LibericaRuntimeProvider;
 
+pub(super) const LEGACY_MACOS_MAX_MAJOR: u32 = 21;
+
 #[derive(Debug, Deserialize)]
 struct LibericaRelease {
     #[serde(rename = "downloadUrl")]
@@ -54,7 +56,7 @@ impl JavaRuntimeProvider for LibericaRuntimeProvider {
             std::cmp::Reverse((r.feature_version, r.update_version, r.build_version))
         });
 
-        let packages: Vec<JavaPackage> = releases
+        let mut packages: Vec<JavaPackage> = releases
             .into_iter()
             .map(|r| {
                 let mut java_version: Vec<u32> = r
@@ -81,6 +83,7 @@ impl JavaRuntimeProvider for LibericaRuntimeProvider {
             })
             .collect();
 
+        super::retain_loadable(&mut packages, LEGACY_MACOS_MAX_MAJOR);
         tracing::debug!(count = packages.len(), "listed Liberica packages");
 
         Ok(packages)

@@ -42,7 +42,7 @@ pub enum JavaError {
     InvalidJavaPath { path: String },
 
     #[error(
-        "java installation at '{path}' has no usable java.awt (the java.desktop module or its native libraries are missing)"
+        "java installation at '{path}' has no usable java.awt (the java.desktop module or its native libraries are missing or do not load on this system)"
     )]
     MissingAwtSupport { path: String },
 

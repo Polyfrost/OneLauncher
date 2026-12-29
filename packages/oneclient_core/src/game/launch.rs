@@ -444,10 +444,6 @@ async fn start(
                 .await?
         }
     };
-    let java = state
-        .java
-        .check_legacy_macos(java, required_major, native_ok, search_for_java)
-        .await?;
 
     // Stats every library and the asset tree, the same work `plan_downloads`
     // already keeps off the runtime threads. `block_in_place` because
@@ -610,6 +606,11 @@ async fn start(
         &java.os_arch,
         java.major,
     )?;
+
+    // first, so that a library picked in the custom arguments wins
+    if let Some(arg) = crate::game::natives::openal_override(state).await {
+        jvm_args.insert(0, arg);
+    }
 
     let mods_dir = paths::cluster_mods_dir(&cluster.folder_name)?;
     if let Some(arg) = crate::game::mods_folder_argument(

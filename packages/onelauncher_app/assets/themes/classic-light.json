@@ -1,0 +1,16 @@
+{
+  "name": "Classic Light",
+  "radius_scale": 0,
+  "font": "System",
+  "colors": {
+    "light": true,
+    "page": "#EFEFEF",
+    "page_elevated": "#FFFFFF",
+    "card": "#F7F7F7",
+    "component": "#E1E1E1",
+    "border": "#B4B4B4",
+    "text": "#000000",
+    "text_secondary": "#555555",
+    "accent": "#2A82DA"
+  }
+}

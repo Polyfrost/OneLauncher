@@ -1,0 +1,120 @@
+[package]
+name = "onelauncher_app"
+description = "A plain Minecraft launcher"
+version = "0.1.0"
+default-run = "onelauncher_app"
+license.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+homepage = "https://polyfrost.org"
+authors.workspace = true
+repository.workspace = true
+
+[dependencies]
+oneclient_auth.workspace = true
+oneclient_cli.workspace = true
+oneclient_cluster.workspace = true
+oneclient_common.workspace = true
+oneclient_content.workspace = true
+oneclient_events.workspace = true
+oneclient_java.workspace = true
+oneclient_mc.workspace = true
+oneclient_polyplus.workspace = true
+oneclient_protocol.workspace = true
+oneclient_net.workspace = true
+oneclient_core.workspace = true
+oneclient_db.workspace = true
+chrono.workspace = true
+oneclient_macro = { workspace = true, features = ["freya"] }
+
+accesskit.workspace = true
+polyio.workspace = true
+rust-embed.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+tracing.workspace = true
+tracing-subscriber.workspace = true
+futures-util.workspace = true
+tokio.workspace = true
+uuid.workspace = true
+bytes.workspace = true
+sys-locale.workspace = true
+sysinfo.workspace = true
+inventory.workspace = true
+
+notify.workspace = true
+
+anyhow.workspace = true
+regex.workspace = true
+emojis.workspace = true
+directories.workspace = true
+
+cargo-packager-updater = "=0.2.3"
+
+rfd.workspace = true
+url.workspace = true
+
+# clipboard image copy + decode for it
+arboard.workspace = true
+image.workspace = true
+
+freya-skia-safe.workspace = true
+plusrenderer.workspace = true
+freya.workspace = true
+freya-core.workspace = true
+freya-winit.workspace = true
+pulldown-cmark.workspace = true
+# inlines svg logos embedded in markdown badges as data urls
+base64.workspace = true
+
+[dev-dependencies]
+freya-testing.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+zbus = { version = "=5.19.0", default-features = false, features = ["async-io", "blocking-api"] }
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "=0.62.2", features = [
+  "Win32_Foundation",
+  "Win32_Graphics_Dwm",
+  "Win32_Graphics_Gdi",
+  "Win32_System_Registry",
+  "Win32_UI_Controls",
+  "Win32_UI_Shell",
+  "Win32_UI_WindowsAndMessaging",
+] }
+
+[target.'cfg(windows)'.build-dependencies]
+winresource = "=0.1.31"
+
+[package.metadata.packager]
+product-name = "OneLauncher"
+identifier = "org.polyfrost.OneLauncher"
+category = "Game"
+publisher = "Polyfrost Inc."
+copyright = "© 2026 Polyfrost Inc."
+homepage = "https://polyfrost.org"
+long-description = "A plain Minecraft launcher"
+formats = ["nsis", "app", "dmg", "deb", "appimage"]
+binaries = [{ path = "onelauncher_app", main = true }]
+icons = [
+  "icons/32x32.png",
+  "icons/64x64.png",
+  "icons/128x128.png",
+  "icons/128x128@2x.png",
+  "icons/icon.icns",
+  "icons/icon.ico",
+]
+
+[package.metadata.packager.macos]
+minimum-system-version = "10.14"
+entitlements = "distribution/App.entitlements"
+info-plist-path = "distribution/Info.plist"
+
+[package.metadata.packager.deb]
+depends = ["libdecor-0-plugin-1-cairo"]
+desktop-template = "distribution/linux/org.polyfrost.onelauncher.template"
+
+[package.metadata.packager.appimage]
+excluded-libraries = ["libwayland-*"]

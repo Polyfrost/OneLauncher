@@ -127,11 +127,13 @@ impl Cli {
             let mut cmd = cmd;
             if depth >= 2 {
                 let usage = built.clone().render_usage().to_string();
-                cmd = cmd.override_usage(usage.trim_start_matches("Usage: ").replacen(
-                    "oneclient cluster ",
-                    "oneclient cluster <CLUSTER> ",
-                    1,
-                ));
+                let usage = usage.trim_start_matches("Usage: ");
+                // clap only leaves it out below the first level
+                cmd = cmd.override_usage(if usage.contains("<CLUSTER>") {
+                    usage.to_string()
+                } else {
+                    usage.replacen("oneclient cluster ", "oneclient cluster <CLUSTER> ", 1)
+                });
             }
             for sub in built
                 .get_subcommands()
@@ -636,6 +638,10 @@ mod tests {
                 "--bogus"
             ])
             .contains("oneclient cluster <CLUSTER> world datapack add")
+        );
+        assert!(
+            usage(&["oneclient", "cluster", "X", "package", "--help"])
+                .contains("oneclient cluster <CLUSTER> package")
         );
         assert!(
             usage(&["oneclient", "cluster", "--help"])

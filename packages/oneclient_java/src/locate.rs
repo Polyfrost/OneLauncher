@@ -113,16 +113,23 @@ fn internal_locate_java() -> Vec<PathBuf> {
         }
     }
 
-    if let Ok(path) = std::env::var("PATH") {
-        for path_entry in path.split(';') {
-            let java_exe = PathBuf::from(path_entry).join(JAVA_BIN);
-            if java_exe.exists() && !java_homes.contains(&java_exe) {
+    if let Some(path) = std::env::var_os("PATH") {
+        for java_exe in java_on_path(&path) {
+            if !java_homes.contains(&java_exe) {
                 java_homes.push(java_exe);
             }
         }
     }
 
     java_homes
+}
+
+/// `split_paths` takes the quotes off an entry, a plain split leaves them on
+#[cfg(target_os = "windows")]
+fn java_on_path(path: &std::ffi::OsStr) -> impl Iterator<Item = PathBuf> {
+    std::env::split_paths(path)
+        .map(|dir| dir.join(JAVA_BIN))
+        .filter(|java| java.exists())
 }
 
 #[cfg(target_os = "macos")]
@@ -239,6 +246,17 @@ mod tests {
             .into_iter()
             .map(|(path, _)| path.display().to_string())
             .collect()
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_quoted_path_entry_is_unquoted() {
+        let home = polyio::testing::ScratchDir::new("java-path-quoted");
+        let java = home.join(JAVA_BIN);
+        std::fs::write(&java, b"").unwrap();
+
+        let path = format!("C:\\nowhere;\"{}\"", home.path().display());
+        assert_eq!(java_on_path(path.as_ref()).collect::<Vec<_>>(), [java]);
     }
 
     #[test]

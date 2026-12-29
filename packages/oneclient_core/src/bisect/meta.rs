@@ -198,6 +198,12 @@ fn quilt_entry(value: &serde_json::Value) -> Option<(String, Vec<Predicate>, boo
                     .collect(),
                 _ => vec![Predicate::any()],
             };
+            // An empty list asks for no version in particular, like in `fabric_ranges`
+            let predicates = if predicates.is_empty() {
+                vec![Predicate::any()]
+            } else {
+                predicates
+            };
             Some((dep, predicates, optional))
         }
         _ => None,
@@ -460,6 +466,19 @@ fn descriptor_refs(descriptor: &str, out: &mut BTreeSet<String>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_empty_quilt_version_list_accepts_any_version() {
+        let meta = parse_quilt(
+            r#"{"quilt_loader":{"id":"a","version":"1","depends":[{"id":"b","versions":[]}]}}"#,
+        )
+        .unwrap();
+        assert!(
+            meta.depends["b"]
+                .iter()
+                .any(|range| range.test(&Version::parse("1.0")))
+        );
+    }
 
     #[test]
     fn fabric_manifest_keeps_version_ranges() {

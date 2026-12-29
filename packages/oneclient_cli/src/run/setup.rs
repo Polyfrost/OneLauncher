@@ -4,7 +4,7 @@ use std::sync::Arc;
 use anyhow::{Context, anyhow, bail};
 use clap::{Args, Subcommand};
 use oneclient_common::domain::ProviderId;
-use oneclient_common::paths;
+use oneclient_common::{identity, paths};
 use oneclient_core::clusters::ModpackSource;
 use oneclient_core::{
     Cluster, ExternalDetection, ExternalInstance, ImportChoices, ImportTarget, LauncherState,
@@ -68,7 +68,7 @@ pub enum ImportCommand {
         #[arg(long)]
         force: bool,
     },
-    /// Copy an old OneClient's or the vanilla launcher's game folder into OneClient
+    /// Copy an old OneClient's or the vanilla launcher's game folder into this launcher
     Run {
         /// Folder name, see `import detect`
         folder: String,
@@ -88,7 +88,10 @@ pub fn is_set_up() -> bool {
 pub async fn prepare_setup(args: &SetupArgs) -> anyhow::Result<()> {
     if is_set_up() {
         if args.data_dir.is_some() {
-            bail!("OneClient is already set up, move its data with `oneclient storage move`");
+            bail!(
+                "the launcher is already set up, move its data with `{} storage move`",
+                identity::current().cli
+            );
         }
         return Ok(());
     }
@@ -104,11 +107,11 @@ pub(super) async fn run(
     out: &Output,
 ) -> anyhow::Result<()> {
     if host == Host::Gui {
-        bail!("OneClient is open, so it is already set up");
+        bail!("the launcher is open, so it is already set up");
     }
     out.line(format!(
         "{} in {}",
-        heading("Setting up OneClient"),
+        heading(format!("Setting up {}", identity::current().name)),
         paths::data_dir()?.display()
     ));
 
@@ -148,7 +151,7 @@ pub(super) async fn run(
     if !args.skip_login && state.auth.list_accounts().await.is_empty() {
         let prompt = Prompt::new(
             "Sign in to Minecraft?",
-            "OneClient needs a Microsoft account to play.",
+            "Playing needs a Microsoft account.",
         )
         .option(Choice::primary("setup.login", "Sign in"), ())
         .dismiss("Later");
@@ -182,8 +185,9 @@ pub(super) async fn run(
     .await?;
 
     out.line(format!(
-        "{} OneClient is ready with {} clusters, play one with `oneclient cluster <cluster> launch`",
+        "{} {} is ready with {} clusters, play one with `oneclient cluster <cluster> launch`",
         good("✓"),
+        identity::current().name,
         state.clusters.list().await?.len()
     ));
     Ok(())

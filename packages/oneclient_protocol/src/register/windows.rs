@@ -3,10 +3,10 @@ use std::path::Path;
 use anyhow::Result;
 
 use super::registry::{read_string, write_string};
-use crate::SCHEME;
+use crate::scheme;
 
 fn root_key() -> String {
-    format!(r"Software\Classes\{SCHEME}")
+    format!(r"Software\Classes\{}", scheme())
 }
 
 fn command_key() -> String {
@@ -22,12 +22,12 @@ pub fn register(exe: &Path) -> Result<()> {
     }
 
     let root = root_key();
-    write_string(&root, None, &format!("URL:{SCHEME} Protocol"))?;
+    write_string(&root, None, &format!("URL:{} Protocol", scheme()))?;
     write_string(&root, Some("URL Protocol"), "")?;
     write_string(&format!(r"{root}\DefaultIcon"), None, &format!("{exe},0"))?;
     write_string(&command_key(), None, &command)?;
 
-    tracing::info!(scheme = SCHEME, "registered the url scheme");
+    tracing::info!(scheme = scheme(), "registered the url scheme");
     Ok(())
 }
 

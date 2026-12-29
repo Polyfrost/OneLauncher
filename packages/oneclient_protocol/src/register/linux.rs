@@ -2,13 +2,11 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 
-use crate::SCHEME;
 use crate::file_content::url_handler_entry;
-
-const ICON: &str = "oneclient_app";
+use crate::scheme;
 
 fn handler_name() -> String {
-    format!("{SCHEME}-url-handler.desktop")
+    format!("{}-url-handler.desktop", scheme())
 }
 
 fn applications_dir() -> Option<PathBuf> {
@@ -22,7 +20,7 @@ pub fn register(exe: &Path) -> Result<()> {
 
     let dir = applications_dir().context("no user data directory")?;
     let path = dir.join(handler_name());
-    let entry = url_handler_entry(exe, SCHEME, ICON);
+    let entry = url_handler_entry(exe, scheme(), oneclient_common::identity::current().binary);
 
     if std::fs::read_to_string(&path).is_ok_and(|existing| existing == entry) {
         return Ok(());
@@ -32,7 +30,7 @@ pub fn register(exe: &Path) -> Result<()> {
     std::fs::write(&path, entry)?;
     announce(&dir);
 
-    tracing::info!(scheme = SCHEME, "registered the url scheme");
+    tracing::info!(scheme = scheme(), "registered the url scheme");
     Ok(())
 }
 
@@ -44,7 +42,7 @@ fn announce(dir: &Path) {
         .args([
             "default",
             &handler_name(),
-            &format!("x-scheme-handler/{SCHEME}"),
+            &format!("x-scheme-handler/{}", scheme()),
         ])
         .output();
 }

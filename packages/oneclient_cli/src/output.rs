@@ -1,4 +1,5 @@
 use console::{Style, measure_text_width, pad_str};
+use oneclient_common::identity;
 use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 
@@ -22,11 +23,17 @@ impl Output {
     }
 
     pub fn line(&self, text: impl Into<String>) {
-        let _ = self.0.send(Reply::Out(text.into()));
+        let _ = self.0.send(Reply::Out(own_commands(
+            &text.into(),
+            identity::current().cli,
+        )));
     }
 
     pub fn error(&self, text: impl Into<String>) {
-        let _ = self.0.send(Reply::Err(text.into()));
+        let _ = self.0.send(Reply::Err(own_commands(
+            &text.into(),
+            identity::current().cli,
+        )));
     }
 
     pub fn page(&self, text: impl Into<String>) {
@@ -46,6 +53,11 @@ impl Output {
     pub fn is_closed(&self) -> bool {
         self.0.is_closed()
     }
+}
+
+/// Messages name commands as `oneclient ...`, which another launcher ships under its own name
+fn own_commands(text: &str, cli: &str) -> String {
+    text.replace("`oneclient ", &format!("`{cli} "))
 }
 
 fn paint(style: Style, text: impl std::fmt::Display) -> String {
@@ -137,5 +149,18 @@ pub(crate) fn duration(d: std::time::Duration) -> String {
         0 => "<1m".to_string(),
         1..60 => format!("{minutes}m"),
         _ => format!("{}h {}m", minutes / 60, minutes % 60),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::own_commands;
+
+    #[test]
+    fn hints_name_the_running_program() {
+        assert_eq!(
+            own_commands("see `oneclient java list` for OneClient", "onelauncher"),
+            "see `onelauncher java list` for OneClient"
+        );
     }
 }

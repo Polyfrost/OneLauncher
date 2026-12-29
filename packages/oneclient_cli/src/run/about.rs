@@ -1,6 +1,7 @@
 use std::sync::Arc;
 
 use clap::Subcommand;
+use oneclient_common::identity::{self, Identity};
 use oneclient_common::paths;
 use oneclient_core::LauncherState;
 use oneclient_core::settings::LauncherSettings;
@@ -77,7 +78,7 @@ pub(super) async fn accept_terms(
     out.line(format!("{} Accepted the terms", good("✓")));
     if was_declined {
         out.line(dim(
-            "OneClient reconnects to Polyfrost services the next time it starts",
+            "The launcher reconnects to Polyfrost services the next time it starts",
         ));
     }
     Ok(())
@@ -156,15 +157,7 @@ pub(super) fn info(out: &Output) -> anyhow::Result<()> {
         .unwrap_or_default();
 
     let lines = [
-        format!(
-            "OneClient v{} ({})",
-            env!("CARGO_PKG_VERSION"),
-            if cfg!(debug_assertions) {
-                "debug"
-            } else {
-                "release"
-            }
-        ),
+        identity::label(),
         System::kernel_long_version(),
         cpu,
         format!("RAM Total of {} MB", system.total_memory() / 1024 / 1024),
@@ -176,9 +169,19 @@ pub(super) fn info(out: &Output) -> anyhow::Result<()> {
 }
 
 pub(super) async fn update(host: Host, out: &Output) -> anyhow::Result<()> {
+    let Identity {
+        name,
+        version,
+        self_updates,
+        ..
+    } = *identity::current();
+    if !self_updates {
+        out.line(format!("{name} {version} does not check for updates"));
+        return Ok(());
+    }
     if host == Host::Gui {
         ipc::send(IpcCommand::CheckUpdate);
-        out.line("OneClient is checking for updates and will offer to install one");
+        out.line("The launcher is checking for updates and will offer to install one");
         return Ok(());
     }
 
@@ -186,20 +189,16 @@ pub(super) async fn update(host: Host, out: &Output) -> anyhow::Result<()> {
     match found {
         Some(update) => {
             out.line(format!(
-                "{} OneClient {} is out, you have {}",
+                "{} {name} {} is out, you have {version}",
                 good("Update:"),
-                update.version,
-                env!("CARGO_PKG_VERSION")
+                update.version
             ));
             out.line(format!(
-                "Open OneClient to install it, or download it from {}",
+                "Open {name} to install it, or download it from {}",
                 accent(crate::update::RELEASES_URL)
             ));
         }
-        None => out.line(format!(
-            "OneClient {} is up to date",
-            env!("CARGO_PKG_VERSION")
-        )),
+        None => out.line(format!("{name} {version} is up to date")),
     }
     Ok(())
 }

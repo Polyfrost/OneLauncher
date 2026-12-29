@@ -11,7 +11,7 @@ pub fn write(request: &ShortcutRequest, exe: &Path, path: &Path) -> Result<()> {
     if !crate::is_registered() {
         bail!(
             "the {} :// handler is not registered on this machine",
-            crate::SCHEME
+            crate::scheme()
         );
     }
 

@@ -60,7 +60,11 @@ pub fn init(enabled: bool) -> Option<ClientInitGuard> {
     let guard = sentry::init((
         SENTRY_DSN,
         ClientOptions::new()
-            .release(format!("oneclient@{}", env!("CARGO_PKG_VERSION")))
+            .release(format!(
+                "{}@{}",
+                oneclient_common::identity::current().name.to_lowercase(),
+                oneclient_common::identity::current().version
+            ))
             .environment(ENVIRONMENT)
             .attach_stacktrace(true)
             .send_default_pii(false)

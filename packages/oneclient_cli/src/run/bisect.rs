@@ -2,6 +2,7 @@ use std::sync::Arc;
 
 use anyhow::{Context, bail};
 use clap::Subcommand;
+use oneclient_common::identity;
 use oneclient_core::{
     BisectAnswer, BisectMod, BisectRole, BisectStage, BisectStatus, Cluster, LauncherState,
 };
@@ -91,7 +92,11 @@ pub(super) async fn run(
                 None => out.line(format!(
                     "No problem mod search is running for {}, start one with {}",
                     cluster.name,
-                    accent(format!("oneclient cluster {} bisect start", cluster.id))
+                    accent(format!(
+                        "{} cluster {} bisect start",
+                        identity::current().cli,
+                        cluster.id
+                    ))
                 )),
             }
             Ok(())
@@ -306,7 +311,13 @@ fn print(state: &LauncherState, cluster: &Cluster, status: &BisectStatus, out: &
         .collect();
     out.line(table(&["MOD", "ROLE"], &rows));
 
-    let cli = |args: &str| accent(format!("oneclient cluster {} bisect {args}", cluster.id));
+    let cli = |args: &str| {
+        accent(format!(
+            "{} cluster {} bisect {args}",
+            identity::current().cli,
+            cluster.id
+        ))
+    };
     if game_active {
         return;
     }
@@ -353,7 +364,11 @@ fn print(state: &LauncherState, cluster: &Cluster, status: &BisectStatus, out: &
     } else {
         format!(
             "Launch it with {}, then answer once the game has closed",
-            accent(format!("oneclient cluster {} launch", cluster.id))
+            accent(format!(
+                "{} cluster {} launch",
+                identity::current().cli,
+                cluster.id
+            ))
         )
     };
     out.line(dim(next));

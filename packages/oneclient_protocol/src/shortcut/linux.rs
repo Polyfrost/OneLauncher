@@ -8,8 +8,6 @@ use crate::file_content::desktop_entry;
 
 pub const EXTENSION: &str = "desktop";
 
-const ICON: &str = "oneclient_app";
-
 pub fn write(request: &ShortcutRequest, exe: &Path, path: &Path) -> Result<()> {
     let icon = request
         .icon
@@ -17,7 +15,7 @@ pub fn write(request: &ShortcutRequest, exe: &Path, path: &Path) -> Result<()> {
         .map(|icon| icon.to_string_lossy().into_owned())
         .filter(|icon| !icon.chars().any(char::is_control))
         .or_else(|| std::env::var("FLATPAK_ID").ok())
-        .unwrap_or_else(|| ICON.to_string());
+        .unwrap_or_else(|| oneclient_common::identity::current().binary.to_string());
     let entry = desktop_entry(&request.cluster_name, exe, &request.folder_name, &icon);
     std::fs::write(path, entry)?;
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755))?;

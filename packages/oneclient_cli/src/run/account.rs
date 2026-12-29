@@ -1,6 +1,7 @@
 use std::sync::Arc;
 
 use clap::Subcommand;
+use oneclient_common::identity;
 use oneclient_core::LauncherState;
 use serde::{Deserialize, Serialize};
 
@@ -83,16 +84,18 @@ pub(super) async fn run(
             Ok(())
         }
         AccountCommand::Login { offline: None } => {
+            let name = identity::current().name;
             let session = state
                 .auth
                 .begin_microsoft_login(oneclient_auth::LoginPageCopy {
                     waiting_heading: "Signing you in".into(),
                     waiting_body: "Finish signing in with Microsoft in this window.".into(),
                     success_heading: "You're signed in!".into(),
-                    success_body: "You can close this tab and return to OneClient.".into(),
+                    success_body: format!("You can close this tab and return to {name}."),
                     failed_heading: "Sign-in failed".into(),
-                    failed_body:
-                        "Something went wrong. Close this tab and try again from OneClient.".into(),
+                    failed_body: format!(
+                        "Something went wrong. Close this tab and try again from {name}."
+                    ),
                 })
                 .await?;
             out.line(format!(

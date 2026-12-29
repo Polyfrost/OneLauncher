@@ -277,7 +277,7 @@ fn main() {
         Ok(()) => {}
         Err(err) => tracing::warn!(
             "could not register the {}:// handler: {err:#}",
-            oneclient_protocol::SCHEME
+            oneclient_protocol::scheme()
         ),
     }
 

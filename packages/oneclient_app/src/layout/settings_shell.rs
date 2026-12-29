@@ -509,7 +509,7 @@ impl Component for SidebarInfo {
         );
 
         let items: [Cow<'static, str>; 4] = [
-            Cow::Borrowed(oneclient_common::constants::LAUNCHER_LABEL),
+            Cow::Owned(oneclient_common::identity::label()),
             Cow::Owned(self.kernel_version.clone()),
             Cow::Owned(self.cpu_kind.clone()),
             Cow::Owned(tf("oneclient.layout.settings.info.ram", &[&self.ram_mb])),

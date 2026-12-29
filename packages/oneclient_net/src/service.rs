@@ -114,8 +114,9 @@ impl RequestClient {
                 .timeout(std::time::Duration::from_mins(10))
                 .tls_backend_rustls()
                 .user_agent(format!(
-                    "OneClient {} ({})",
-                    env!("CARGO_PKG_VERSION"),
+                    "{} {} ({})",
+                    oneclient_common::identity::current().name,
+                    oneclient_common::identity::current().version,
                     env!("CARGO_PKG_HOMEPAGE")
                 ))
                 .no_hickory_dns()

@@ -5,6 +5,7 @@ pub mod ipc;
 mod markdown;
 mod output;
 mod run;
+pub mod terminal;
 pub mod update;
 
 use std::path::{Path, PathBuf};
@@ -12,6 +13,7 @@ use std::path::{Path, PathBuf};
 use clap::{CommandFactory, FromArgMatches, Parser, ValueEnum};
 use oneclient_cluster::logs::LogLevel;
 use oneclient_common::domain::{ContentType, GameLoader, ProviderId};
+use oneclient_common::identity::{self, Identity};
 use oneclient_content::packages::SearchSort;
 use serde::{Deserialize, Serialize};
 
@@ -35,12 +37,7 @@ pub use run::world::{DatapackCommand, ScreenshotCommand, WorldCommand};
 pub use run::{Host, run};
 
 #[derive(Debug, Default, Clone, Parser)]
-#[command(
-    name = "oneclient",
-    version,
-    about = "Control OneClient from the command line",
-    after_help = "Commands run inside OneClient when it is open, and on their own otherwise."
-)]
+#[command(name = "oneclient", version)]
 pub struct Cli {
     /// Launch a cluster by its folder name
     #[arg(long, value_name = "FOLDER", allow_hyphen_values = true)]
@@ -113,7 +110,7 @@ impl Cli {
 
 fn parse_share_url(raw: &str) -> Option<String> {
     let (scheme, _) = raw.trim().split_once("://")?;
-    if !scheme.eq_ignore_ascii_case(oneclient_protocol::SCHEME) {
+    if !scheme.eq_ignore_ascii_case(oneclient_protocol::scheme()) {
         return None;
     }
     oneclient_core::sharing::ShareCode::parse(raw).map(|code| code.as_str().to_string())
@@ -128,8 +125,8 @@ impl Cli {
             if depth >= 2 {
                 let usage = built.clone().render_usage().to_string();
                 cmd = cmd.override_usage(usage.trim_start_matches("Usage: ").replacen(
-                    "oneclient cluster ",
-                    "oneclient cluster <CLUSTER> ",
+                    " cluster ",
+                    " cluster <CLUSTER> ",
                     1,
                 ));
             }
@@ -141,12 +138,21 @@ impl Cli {
             }
             cmd
         }
-        let mut built = Self::command();
+        let Identity { name, cli, .. } = *identity::current();
+        let command = || {
+            Self::command()
+                .name(cli)
+                .about(format!("Control {name} from the command line"))
+                .after_help(format!(
+                    "Commands run inside {name} when it is open, and on their own otherwise."
+                ))
+        };
+        let mut built = command();
         built.build();
         let cluster = built
             .find_subcommand("cluster")
             .expect("cluster is a command");
-        Self::command().mut_subcommand("cluster", |c| with_cluster(c, cluster, 1))
+        command().mut_subcommand("cluster", |c| with_cluster(c, cluster, 1))
     }
 
     #[must_use]
@@ -581,7 +587,7 @@ mod tests {
 
     #[test]
     fn a_share_link_or_flag_carries_the_code() {
-        let url = format!("{}://share/abcd-efgh", oneclient_protocol::SCHEME);
+        let url = format!("{}://share/abcd-efgh", oneclient_protocol::scheme());
         assert_eq!(parse(&[&url]).share_code().as_deref(), Some("ABCDEFGH"));
         assert_eq!(
             parse(&["--share", "ABCD-EFGH"]).share_code().as_deref(),

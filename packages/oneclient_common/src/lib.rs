@@ -5,6 +5,7 @@ pub mod consent;
 pub mod constants;
 pub mod cpu;
 pub mod domain;
+pub mod identity;
 pub mod memory;
 pub mod os_ext;
 pub mod patch;

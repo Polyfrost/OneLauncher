@@ -206,6 +206,14 @@ fn internal_locate_java() -> Vec<PathBuf> {
 
 #[cfg(unix)]
 fn find_java_in_path(mut found: Vec<PathBuf>) -> Vec<PathBuf> {
+    if let Some(home) = std::env::var_os("JAVA_HOME") {
+        // The folder holding `bin` on macOS too, not the bundle around it
+        let java = PathBuf::from(home).join("bin").join(JAVA_BIN);
+        if java.is_file() && !found.contains(&java) {
+            found.push(java);
+        }
+    }
+
     if let Ok(path) = std::env::var("PATH") {
         for path_entry in path.split(':') {
             let java = PathBuf::from(path_entry).join(JAVA_BIN);

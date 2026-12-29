@@ -36,4 +36,5 @@ url.workspace = true
 uuid.workspace = true
 
 [dev-dependencies]
+polyio = { workspace = true, features = ["testing"] }
 tokio = { workspace = true }

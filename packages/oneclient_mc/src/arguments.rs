@@ -550,7 +550,10 @@ pub fn classpaths(
     java_arch: &str,
     updated: bool,
 ) -> McResult<String> {
-    let mut chosen: HashMap<String, (ClasspathRank, &str)> = HashMap::new();
+    // The JVM takes a class from the first jar holding it so the order the
+    // version lists its libraries in has to survive
+    let mut chosen: Vec<(ClasspathRank, &str)> = Vec::new();
+    let mut slots: HashMap<String, usize> = HashMap::new();
     for lib in libraries {
         if let Some(rules) = &lib.rules
             && !validate_rules(rules, java_arch, updated)
@@ -570,33 +573,38 @@ pub fn classpaths(
         let slot = classpath_slot(artifact);
         let rank = (!bundled, version_key(version));
 
-        match chosen.get(&slot) {
-            Some((existing, existing_name)) if *existing >= rank => {
+        match slots.get(&slot).copied() {
+            Some(index) if chosen[index].0 >= rank => {
                 tracing::debug!(
                     skipped = %lib.name,
-                    kept = %existing_name,
+                    kept = %chosen[index].1,
                     "classpath: dropping superseded library"
                 );
             }
-            _ => {
-                chosen.insert(slot, (rank, &lib.name));
+            Some(index) => chosen[index] = (rank, &lib.name),
+            None => {
+                slots.insert(slot, chosen.len());
+                chosen.push((rank, &lib.name));
             }
         }
     }
 
-    let mut classpaths = chosen
-        .values()
-        .map(|(_, name)| get_library(libraries_path, name, false))
-        .collect::<Result<HashSet<_>, _>>()?;
+    let mut classpaths = Vec::with_capacity(chosen.len() + 1);
+    for (_, name) in &chosen {
+        let library = get_library(libraries_path, name, false)?;
+        if !classpaths.contains(&library) {
+            classpaths.push(library);
+        }
+    }
 
-    classpaths.insert(polyio::canonicalize(client_path)?.display().to_string());
+    let client = polyio::canonicalize(client_path)?.display().to_string();
+    if !classpaths.contains(&client) {
+        classpaths.push(client);
+    }
 
     tracing::debug!(entries = classpaths.len(), "classpath resolved");
 
-    Ok(classpaths
-        .into_iter()
-        .collect::<Vec<_>>()
-        .join(constants::CLASSPATH_SEPARATOR))
+    Ok(classpaths.join(constants::CLASSPATH_SEPARATOR))
 }
 
 type ClasspathRank = (bool, Vec<u64>);
@@ -1495,5 +1503,38 @@ mod tests {
             "pre-1.6",
             &args("Player token --gameDir /game --tweakClass custom.Tweaker")
         ));
+    }
+
+    #[test]
+    fn the_classpath_keeps_the_library_order_with_the_client_last() {
+        let names = ["zeta", "alpha", "mid", "beta", "omega", "gamma"];
+        let libraries: Vec<Library> = names
+            .iter()
+            .map(|name| {
+                serde_json::from_str(&format!(r#"{{ "name": "com.example:{name}:1.0" }}"#)).unwrap()
+            })
+            .collect();
+        let dir = polyio::testing::ScratchDir::new("classpath-order");
+        for name in names {
+            let path = dir.join(format!("com/example/{name}/1.0/{name}-1.0.jar"));
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, b"").unwrap();
+        }
+        let client = dir.join("client.jar");
+        std::fs::write(&client, b"").unwrap();
+
+        let cp = classpaths(dir.path(), &libraries, &client, "x86", false).unwrap();
+        let found: Vec<String> = cp
+            .split(oneclient_common::constants::CLASSPATH_SEPARATOR)
+            .map(|jar| {
+                let name = Path::new(jar).file_stem().unwrap().to_string_lossy();
+                name.trim_end_matches("-1.0").to_string()
+            })
+            .collect();
+
+        assert_eq!(
+            found,
+            ["zeta", "alpha", "mid", "beta", "omega", "gamma", "client"]
+        );
     }
 }

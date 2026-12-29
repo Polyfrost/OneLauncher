@@ -8,6 +8,7 @@ use freya::radio::RadioStation;
 use oneclient_auth::MinecraftAccount;
 use oneclient_common::GameLoader;
 use oneclient_content::packages::{LinkedArtifactInfo, PackageStore};
+use oneclient_core::SentryExclusion;
 use uuid::Uuid;
 
 use oneclient_polyplus::{
@@ -110,8 +111,16 @@ fn owner_of(station: Station) -> Option<Uuid> {
     station.peek().chat.owner
 }
 
+fn log_failure(context: &str, error: &PlusError) {
+    if error.is_sentry_excluded() {
+        tracing::warn!("{context}: {error:#}");
+    } else {
+        tracing::error!("{context}: {error:#}");
+    }
+}
+
 fn report(station: Station, error: &PlusError) {
-    tracing::error!("chat request failed: {error:#}");
+    log_failure("chat request failed", error);
     fail(station, error.to_string());
 }
 
@@ -527,6 +536,7 @@ async fn add_polyplus(actions: &Actions, invite_id: i32) -> bool {
             &content,
         )
         .await?
+        .found()
         .ok_or_else(|| anyhow::anyhow!("no Poly+ version fits this cluster"))?;
 
         let install = oneclient_core::install::install_package(
@@ -743,7 +753,7 @@ pub async fn load_messages(station: Station, group_id: i32) {
                 .forget_conversation(group_id);
         }
         Err(err) => {
-            tracing::error!("could not load conversation {group_id}: {err:#}");
+            log_failure(&format!("could not load conversation {group_id}"), &err);
             station
                 .clone()
                 .write_channel(AppChannel::Chat)
@@ -923,7 +933,7 @@ async fn deliver(station: Station, group_id: i32, key: Uuid, content: String) {
             guard.chat.note_activity(group_id, sender, content, false);
         }
         Err(err) => {
-            tracing::error!("could not send a chat message: {err:#}");
+            log_failure("could not send a chat message", &err);
             station
                 .clone()
                 .write_channel(AppChannel::Chat)
@@ -1006,6 +1016,13 @@ pub enum ChatJob {
 
 impl ChatJob {
     pub async fn run(self, station: Station) {
+        if !matches!(self, Self::SwitchOwner { .. }) && owner_of(station).is_none() {
+            if matches!(self, Self::SetStatus { .. }) {
+                STATUS_UNSAVED.fetch_sub(1, Ordering::SeqCst);
+            }
+            return;
+        }
+
         match self {
             Self::Resync { floored } => {
                 resync(station, floored.then_some(RESYNC_FLOOR)).await;
@@ -1117,7 +1134,7 @@ impl ChatJob {
                         load_roster(station).await;
                     }
                     Err(err) => {
-                        tracing::error!("could not send a friend request: {err:#}");
+                        log_failure("could not send a friend request", &err);
                         settle_friend_request(
                             station,
                             FriendRequestStatus::Failed(err.to_string()),

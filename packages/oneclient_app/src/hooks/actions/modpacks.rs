@@ -7,11 +7,13 @@ use oneclient_content::modpacks::{
     BlockedFile, MODPACK_BUNDLE_NAME, ModpackInstallReport, find_blocked_downloads,
     import_blocked_files,
 };
-use oneclient_content::packages::ResolvedAlternative;
+use oneclient_content::ContentError;
+use oneclient_content::packages::{ContentType, PackageError, ResolvedAlternative};
 use oneclient_core::busy::{
     Busy, JobSlot, claim_modpack_job, lock_modpack_job, modpack_change_block, modpack_job_cluster,
     modpack_job_idle, release_modpack_job, with_modpack_job,
 };
+use oneclient_core::LauncherError;
 use oneclient_core::clusters::{
     ExistingPack, LoaderPlan, ModpackCluster, ModpackSource, PackChoices, PreparedImport,
     PreparedModpack, create_modpack_instance, import_modpack_into_cluster,
@@ -25,7 +27,8 @@ use super::Actions;
 use crate::i18n::{t, tf};
 use crate::launcher::{self, off_ui};
 use crate::notifications::{
-    BlockedDownloads, ExistingPackView, FlaggedChoice, ModpackConfirm, ModpackImportView,
+    BlockedDownloads, BlockedTarget, ExistingPackView, FlaggedChoice, ModpackConfirm,
+    ModpackImportView, PackRetry,
 };
 use crate::state::AppChannel;
 use crate::utils::{count_label, listed};
@@ -316,6 +319,27 @@ impl Actions {
             .modpack_cluster = Some(cluster_id);
     }
 
+    fn ask_for_pack_download(&self, retry: PackRetry, file: BlockedFile) {
+        self.release_modpack_job();
+        self.open_blocked_downloads(BlockedDownloads {
+            target: BlockedTarget::Pack(retry),
+            cluster_name: file.project_name.clone(),
+            files: vec![file],
+            added: Default::default(),
+            open_when_done: false,
+        });
+    }
+
+    fn retry_pack(&self, retry: PackRetry) {
+        match retry {
+            PackRetry::Install(source) => self.install_modpack(source),
+            PackRetry::Import(cluster_id, source) => self.import_modpack(cluster_id, source),
+            PackRetry::Update(cluster_id, version_id) => {
+                self.update_modpack(cluster_id, version_id)
+            }
+        }
+    }
+
     fn release_modpack_job(&self) {
         release_modpack_job();
         {
@@ -392,6 +416,7 @@ impl Actions {
                 return;
             };
 
+            let retry = source.clone();
             let prepared = off_ui({
                 let state = state.clone();
                 async move {
@@ -426,6 +451,9 @@ impl Actions {
                     with_modpack_job(|slot| *slot = JobSlot::AwaitingConfirm(Box::new(prepared)));
                     actions.with_engine(move |app| app.notifications.open_modpack_confirm(view));
                 }
+                Err(LauncherError::ContentError(ContentError::Package(
+                    PackageError::ManualDownload(file),
+                ))) => actions.ask_for_pack_download(PackRetry::Install(retry), *file),
                 Err(err) => {
                     tracing::warn!(error = %err, "could not read the modpack");
                     actions
@@ -473,6 +501,7 @@ impl Actions {
                 return;
             };
 
+            let retry = source.clone();
             let prepared = off_ui({
                 let state = state.clone();
                 async move {
@@ -494,6 +523,9 @@ impl Actions {
                     with_modpack_job(|slot| *slot = JobSlot::AwaitingImport(Box::new(prepared)));
                     actions.with_engine(move |app| app.notifications.open_modpack_confirm(view));
                 }
+                Err(LauncherError::ContentError(ContentError::Package(
+                    PackageError::ManualDownload(file),
+                ))) => actions.ask_for_pack_download(PackRetry::Import(cluster_id, retry), *file),
                 Err(err) => {
                     tracing::warn!(cluster_id, error = %err, "could not prepare the modpack import");
                     actions
@@ -806,9 +838,11 @@ impl Actions {
                     };
                     if !report.blocked.is_empty() {
                         actions.open_blocked_downloads(BlockedDownloads {
-                            cluster_id: cluster.id,
+                            target: BlockedTarget::Cluster {
+                                cluster_id: cluster.id,
+                                bundle_name,
+                            },
                             cluster_name: cluster.name.clone(),
-                            bundle_name,
                             files: report.blocked,
                             added: Default::default(),
                             open_when_done: opens_page,
@@ -816,6 +850,17 @@ impl Actions {
                     } else if opens_page && report.failed.is_empty() {
                         actions.open_cluster_page(cluster.id);
                     }
+                }
+                Err(LauncherError::ContentError(ContentError::Package(
+                    PackageError::ManualDownload(file),
+                ))) if let ModpackJob::Update {
+                    cluster_id,
+                    version_id,
+                } = &job =>
+                {
+                    let retry = PackRetry::Update(*cluster_id, version_id.clone());
+                    actions.ask_for_pack_download(retry, *file);
+                    return;
                 }
                 Err(err) => {
                     tracing::warn!(error = %err, "{}", texts.failed);
@@ -932,10 +977,13 @@ impl Actions {
         let Some(blocked) = remaining else {
             return;
         };
+        let BlockedTarget::Cluster { cluster_id, .. } = blocked.target else {
+            return;
+        };
         let missing = blocked.remaining();
         if missing.is_empty() {
             if blocked.open_when_done {
-                self.open_cluster_page(blocked.cluster_id);
+                self.open_cluster_page(cluster_id);
             }
             return;
         }
@@ -954,8 +1002,7 @@ impl Actions {
 
     pub fn scan_blocked_downloads(
         &self,
-        cluster_id: ClusterId,
-        bundle_name: String,
+        target: BlockedTarget,
         locations: Vec<PathBuf>,
         files: Vec<BlockedFile>,
     ) {
@@ -965,41 +1012,73 @@ impl Actions {
 
             let imported = off_ui({
                 let state = state.clone();
+                let target = target.clone();
                 async move {
                     let found = find_blocked_downloads(&locations, &files).await;
                     if found.is_empty() {
                         return Ok(Vec::new());
                     }
-                    import_blocked_files(
+                    if let BlockedTarget::Cluster {
                         cluster_id,
-                        &bundle_name,
-                        &found,
-                        &state.services.content(),
-                    )
-                    .await
-                    .map(|_| found.into_iter().map(|(_, file)| file).collect::<Vec<_>>())
+                        bundle_name,
+                    } = &target
+                    {
+                        import_blocked_files(
+                            *cluster_id,
+                            bundle_name,
+                            &found,
+                            &state.services.content(),
+                        )
+                        .await?;
+                    }
+                    Ok::<_, ContentError>(found)
                 }
             })
             .await;
 
-            match imported {
-                Ok(found) if found.is_empty() => {}
+            let failed = match imported {
+                Ok(found) if found.is_empty() => None,
+                Ok(found) if let BlockedTarget::Pack(retry) = &target => {
+                    let mut ours = false;
+                    actions.with_engine(|app| {
+                        ours = app.notifications.take_blocked_downloads_for(&target);
+                    });
+                    if !ours {
+                        return;
+                    }
+                    let cached = off_ui({
+                        let state = state.clone();
+                        async move {
+                            oneclient_content::packages::store::cache_local_file(
+                                &found[0].0,
+                                ContentType::Modpack,
+                                &state.services.content(),
+                            )
+                            .await
+                        }
+                    })
+                    .await;
+                    cached.map(|_| actions.retry_pack(retry.clone())).err()
+                }
                 Ok(found) => {
-                    let sha1s: Vec<String> = found.iter().map(|file| file.sha1.clone()).collect();
+                    let sha1s: Vec<String> =
+                        found.iter().map(|(_, file)| file.sha1.clone()).collect();
                     actions.with_engine(|app| {
                         app.notifications
-                            .resolve_blocked_downloads(cluster_id, &sha1s);
+                            .resolve_blocked_downloads(&target, &sha1s);
                     });
                     crate::hooks::invalidate_cluster_queries().await;
+                    None
                 }
-                Err(err) => {
-                    tracing::warn!(cluster_id, error = %err, "could not add a manual download");
-                    actions
-                        .notify(t("oneclient.actions.modpacks.blocked_downloads.add_failed"))
-                        .body(err.to_string())
-                        .error()
-                        .send();
-                }
+                Err(err) => Some(err),
+            };
+            if let Some(err) = failed {
+                tracing::warn!(?target, error = %err, "could not add a manual download");
+                actions
+                    .notify(t("oneclient.actions.modpacks.blocked_downloads.add_failed"))
+                    .body(err.to_string())
+                    .error()
+                    .send();
             }
         });
     }

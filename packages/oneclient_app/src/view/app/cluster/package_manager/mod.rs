@@ -550,7 +550,7 @@ impl Tab {
 }
 
 fn query_score(p: &PackageEntry, query: &SearchQuery) -> Option<MatchScore> {
-    query.best_score([p.name.as_str(), p.file_name.as_str()])
+    query.best_score([p.name.as_str(), p.file_name.as_str(), p.author.as_str()])
 }
 
 fn search_hidden_filter(saved: HiddenFilter, query: &SearchQuery) -> HiddenFilter {
@@ -1257,6 +1257,34 @@ mod tests {
             bundled_delete_action(installed, 1),
             Some(ClusterAction::SetBundlePackageRemoved { removed: true, .. })
         ));
+    }
+
+    fn entry(name: &str, author: &str) -> PackageEntry {
+        let mut row = make_row(
+            name.to_string(),
+            None,
+            ProviderId::Modrinth,
+            0,
+            Vec::new(),
+            true,
+            false,
+            false,
+            None,
+            None,
+            name.to_string(),
+            false,
+            false,
+            true,
+        );
+        row.author = author.to_string();
+        row
+    }
+
+    #[test]
+    fn search_finds_a_mod_by_its_author() {
+        let query = SearchQuery::new("shedaniel");
+        assert!(query_score(&entry("Architectury API", "shedaniel"), &query).is_some());
+        assert!(query_score(&entry("Sodium", "jellysquid3"), &query).is_none());
     }
 
     #[test]

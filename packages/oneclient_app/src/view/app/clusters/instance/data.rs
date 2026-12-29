@@ -599,11 +599,13 @@ pub fn import_jobs(
     screening: &[ScreenedInstance],
     chosen: &[ExternalInstance],
     bundles: &HashMap<PathBuf, Vec<String>>,
+    improve: bool,
 ) -> Vec<ExternalImportJob> {
     chosen
         .iter()
         .map(|instance| {
             let mut job = ExternalImportJob::as_is(instance.clone());
+            job.choices.improve = improve;
             let screened = screening
                 .iter()
                 .find(|screened| screened.game_dir == instance.game_dir);
@@ -766,7 +768,7 @@ mod tests {
         let screening = [screened("a", 0), screened("b", 2)];
         let bundles = HashMap::from([(PathBuf::from("a"), vec!["Core".to_string()])]);
 
-        let jobs = import_jobs(&screening, &[instance("a"), instance("b")], &bundles);
+        let jobs = import_jobs(&screening, &[instance("a"), instance("b")], &bundles, true);
 
         assert_eq!(jobs[0].bundles, Some(vec!["Core".to_string()]));
         assert_eq!(jobs[1].bundles, None);
@@ -774,5 +776,6 @@ mod tests {
         assert_eq!(jobs[1].reviewed, None);
         assert!(jobs[0].choices.skip.contains("a"));
         assert!(jobs[1].choices.skip.contains("b"));
+        assert!(jobs.iter().all(|job| job.choices.improve));
     }
 }

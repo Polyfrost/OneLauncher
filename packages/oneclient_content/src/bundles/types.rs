@@ -254,6 +254,8 @@ pub struct ApplyBundleUpdatesResult {
     pub additions_failed: Vec<String>,
     pub downloads_failed: Vec<String>,
     pub stopped_early: bool,
+    /// The deadline passed while some downloads were still running
+    pub timed_out: bool,
 }
 
 impl ApplyBundleUpdatesResult {

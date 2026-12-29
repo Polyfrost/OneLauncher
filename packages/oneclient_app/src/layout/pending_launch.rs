@@ -1,5 +1,4 @@
 use freya::prelude::*;
-use freya::router::*;
 use oneclient_cluster::Cluster;
 use oneclient_core::LauncherState;
 
@@ -10,6 +9,7 @@ use crate::hooks::{
 };
 use crate::i18n::{t, tf};
 use crate::launcher;
+use crate::layout::BackTrail;
 use crate::routes::Route;
 use crate::state::LaunchBlock;
 
@@ -24,7 +24,7 @@ impl Component for PendingLaunchDriver {
         let ready = use_launcher().ready;
         let onboarded = use_settings_snapshot().settings.seen_onboarding;
 
-        let router = RouterContext::get();
+        let back_trail = use_hook(BackTrail::get);
 
         let armed = waiting && ready && onboarded;
         let share_armed = sharing && ready && onboarded;
@@ -47,14 +47,14 @@ impl Component for PendingLaunchDriver {
             };
 
             let actions = dispatch.clone();
-            spawn(async move { launch_shortcut(actions, router, folder).await });
+            spawn(async move { launch_shortcut(actions, back_trail, folder).await });
         });
 
         rect().into_element()
     }
 }
 
-async fn launch_shortcut(actions: Actions, router: RouterContext, folder: String) {
+async fn launch_shortcut(actions: Actions, back_trail: BackTrail, folder: String) {
     let Ok(state) = launcher::state() else { return };
 
     let found = match state.clusters.find_by_folder_name(&folder).await {
@@ -76,7 +76,7 @@ async fn launch_shortcut(actions: Actions, router: RouterContext, folder: String
         return;
     };
 
-    let _ = router.replace(Route::ClusterOverview {
+    back_trail.replace(Route::ClusterOverview {
         cluster_id: cluster.id,
     });
 

@@ -485,15 +485,211 @@ pub mod tray {
     }
 }
 
+/// winit drops a maximize request made while the X11 window is still hidden
+/// (rust-windowing/winit#2360), so the request is repeated once the window exists.
+/// Remove this once the winit pinned by freya contains that fix.
+#[cfg(target_os = "linux")]
+fn maximize_on_x11(window: &freya::winit::window::Window) {
+    if on_x11(window) {
+        window.set_maximized(true);
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn on_x11(window: &freya::winit::window::Window) -> bool {
+    use freya::winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+
+    matches!(
+        window.window_handle().map(|handle| handle.as_raw()),
+        Ok(RawWindowHandle::Xlib(_) | RawWindowHandle::Xcb(_))
+    )
+}
+
+pub mod fit {
+    use freya::winit::dpi::LogicalSize;
+    #[cfg(any(target_os = "windows", target_os = "linux", test))]
+    use freya::winit::dpi::{PhysicalPosition, PhysicalSize};
+    use freya::winit::window::Window;
+
+    #[cfg(any(target_os = "windows", target_os = "linux", test))]
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(super) struct Area {
+        pub(super) position: PhysicalPosition<i32>,
+        pub(super) size: PhysicalSize<u32>,
+    }
+
+    #[cfg(any(target_os = "windows", target_os = "linux"))]
+    pub fn fit_to_screen(window: &Window, min_size: LogicalSize<f64>) {
+        let Some((current, screen)) = areas(window) else {
+            return;
+        };
+        let fitted = clamp(current, screen);
+
+        if fitted.size != current.size {
+            let inner = window.inner_size();
+            let size = PhysicalSize::new(
+                (fitted.size.width + inner.width).saturating_sub(current.size.width),
+                (fitted.size.height + inner.height).saturating_sub(current.size.height),
+            )
+            .to_logical(window.scale_factor());
+            if let Some(min_size) = lowered_min_size(min_size, size) {
+                window.set_min_inner_size(Some(min_size));
+            }
+            let _ = window.request_inner_size(size);
+        }
+
+        #[cfg(target_os = "windows")]
+        if fitted.position != current.position {
+            window.set_outer_position(fitted.position);
+        }
+    }
+
+    #[cfg(not(any(target_os = "windows", target_os = "linux")))]
+    pub fn fit_to_screen(_window: &Window, _min_size: LogicalSize<f64>) {}
+
+    #[cfg(target_os = "windows")]
+    fn areas(window: &Window) -> Option<(Area, Area)> {
+        let current = Area {
+            position: window.outer_position().ok()?,
+            size: window.outer_size(),
+        };
+        Some((current, super::frame::work_area(window)?))
+    }
+
+    #[cfg(target_os = "linux")]
+    fn areas(window: &Window) -> Option<(Area, Area)> {
+        if !super::on_x11(window) {
+            return None;
+        }
+        let monitor = window
+            .current_monitor()
+            .filter(|monitor| monitor.size().width > 1)?;
+        let screen = Area {
+            position: monitor.position(),
+            size: monitor.size(),
+        };
+        let current = Area {
+            size: window.inner_size(),
+            ..screen
+        };
+        Some((current, screen))
+    }
+
+    #[cfg(any(target_os = "windows", target_os = "linux", test))]
+    fn clamp(window: Area, screen: Area) -> Area {
+        let size = PhysicalSize::new(
+            window.size.width.min(screen.size.width),
+            window.size.height.min(screen.size.height),
+        );
+        let last_x = screen.position.x + (screen.size.width - size.width) as i32;
+        let last_y = screen.position.y + (screen.size.height - size.height) as i32;
+        Area {
+            position: PhysicalPosition::new(
+                window.position.x.clamp(screen.position.x, last_x),
+                window.position.y.clamp(screen.position.y, last_y),
+            ),
+            size,
+        }
+    }
+
+    #[cfg(any(target_os = "windows", target_os = "linux", test))]
+    fn lowered_min_size(min: LogicalSize<f64>, size: LogicalSize<f64>) -> Option<LogicalSize<f64>> {
+        (size.width < min.width || size.height < min.height)
+            .then(|| LogicalSize::new(min.width.min(size.width), min.height.min(size.height)))
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        fn area(x: i32, y: i32, width: u32, height: u32) -> Area {
+            Area {
+                position: PhysicalPosition::new(x, y),
+                size: PhysicalSize::new(width, height),
+            }
+        }
+
+        fn full_hd(scale: f64) -> Area {
+            area(0, 0, 1920, 1080 - (48. * scale) as u32)
+        }
+
+        #[test]
+        fn a_window_that_fits_is_left_alone() {
+            let window = area(52, 52, 1200, 800);
+            assert_eq!(clamp(window, full_hd(1.)), window);
+        }
+
+        #[test]
+        fn at_125_percent_the_window_only_moves_up() {
+            assert_eq!(
+                clamp(area(65, 65, 1500, 1000), full_hd(1.25)),
+                area(65, 20, 1500, 1000)
+            );
+        }
+
+        #[test]
+        fn at_150_percent_the_window_also_shrinks() {
+            assert_eq!(
+                clamp(area(200, 78, 1800, 1200), full_hd(1.5)),
+                area(120, 0, 1800, 1008)
+            );
+        }
+
+        #[test]
+        fn a_monitor_left_of_the_primary_keeps_its_window() {
+            let screen = area(-1920, -200, 1920, 1032);
+            assert_eq!(
+                clamp(area(-1000, 300, 1200, 800), screen),
+                area(-1200, 32, 1200, 800)
+            );
+        }
+
+        #[test]
+        fn the_minimum_size_drops_only_when_the_screen_is_smaller() {
+            let min = LogicalSize::new(800., 600.);
+            assert_eq!(lowered_min_size(min, LogicalSize::new(1200., 672.)), None);
+
+            let screen = area(0, 0, 1366, 720);
+            let fitted = clamp(area(0, 0, 1800, 1200), screen);
+            assert_eq!(fitted, screen);
+            assert_eq!(
+                lowered_min_size(min, fitted.size.to_logical(1.5)),
+                Some(LogicalSize::new(800., 480.))
+            );
+        }
+    }
+}
+
+/// Runs on `WindowCreated` because freya shows the window just before it.
+#[cfg(target_os = "linux")]
+pub struct MaximizeOnShowPlugin;
+
+#[cfg(target_os = "linux")]
+impl freya_winit::plugins::FreyaPlugin for MaximizeOnShowPlugin {
+    fn plugin_id(&self) -> &'static str {
+        "oneclient-maximize-on-show"
+    }
+
+    fn on_event(&mut self, event: &mut freya_winit::plugins::PluginEvent, _handle: PluginHandle) {
+        let freya_winit::plugins::PluginEvent::WindowCreated { window, .. } = event else {
+            return;
+        };
+        if MAIN_WINDOW.get() == Some(window.id()) {
+            maximize_on_x11(window);
+        }
+    }
+}
+
 #[cfg(target_os = "windows")]
 pub mod frame {
     use std::sync::atomic::{AtomicBool, Ordering};
 
+    use freya::winit::dpi::{PhysicalPosition, PhysicalSize};
     use freya::winit::platform::windows::{CornerPreference, WindowExtWindows};
     use freya::winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
     use freya::winit::window::Window;
     use freya_winit::plugins::{FreyaPlugin, PluginEvent, PluginHandle};
-    use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
+    use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
     use windows::Win32::Graphics::Dwm::DwmExtendFrameIntoClientArea;
     use windows::Win32::Graphics::Gdi::{
         GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow,
@@ -501,13 +697,17 @@ pub mod frame {
     use windows::Win32::UI::Controls::MARGINS;
     use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
     use windows::Win32::UI::WindowsAndMessaging::{
-        DefWindowProcW, GWL_STYLE, GetWindowLongPtrW, HTBOTTOMRIGHT, HTLEFT, IsZoomed, MINMAXINFO,
-        STYLESTRUCT, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
-        SetWindowLongPtrW, SetWindowPos, WM_GETMINMAXINFO, WM_NCCALCSIZE, WM_NCDESTROY,
-        WM_NCLBUTTONDOWN, WM_STYLECHANGING, WS_CAPTION, WS_THICKFRAME,
+        DefWindowProcW, GWL_STYLE, GetClientRect, GetWindowLongPtrW, HTBOTTOMRIGHT, HTLEFT,
+        IsIconic, IsZoomed, MINMAXINFO, STYLESTRUCT, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE,
+        SWP_NOSIZE, SWP_NOZORDER, SetWindowLongPtrW, SetWindowPos, WINDOWPOS, WM_DPICHANGED,
+        WM_GETMINMAXINFO, WM_NCCALCSIZE, WM_NCDESTROY, WM_NCLBUTTONDOWN, WM_STYLECHANGING,
+        WM_WINDOWPOSCHANGING, WS_CAPTION, WS_THICKFRAME,
     };
 
+    use super::fit::Area;
+
     static RESIZING: AtomicBool = AtomicBool::new(false);
+    static MINIMIZED_DPI_CHANGE: AtomicBool = AtomicBool::new(false);
 
     /// `Some` overrides the GPU detection, from `window_frame_fix` in settings.json
     pub struct FramePlugin(pub Option<bool>);
@@ -528,12 +728,13 @@ pub mod frame {
                 return;
             };
 
-            if window.is_decorated() {
-                return;
-            }
             let Some(hwnd) = hwnd(window) else {
                 return;
             };
+            keep_minimized_on_dpi_change(hwnd);
+            if window.is_decorated() {
+                return;
+            }
 
             let gpu = gpu_name.unwrap_or("an unknown GPU");
             let composes_frame = *graphics_driver != "OpenGL"
@@ -580,6 +781,53 @@ pub mod frame {
         tracing::info!("dropped the window frame styles for {gpu} on OpenGL");
     }
 
+    fn keep_minimized_on_dpi_change(hwnd: HWND) {
+        if !unsafe { SetWindowSubclass(hwnd, Some(minimized_dpi_subclass), 2, 0) }.as_bool() {
+            tracing::warn!("failed to subclass the window to keep it minimized on DPI changes");
+        }
+    }
+
+    unsafe extern "system" fn minimized_dpi_subclass(
+        hwnd: HWND,
+        msg: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+        _id: usize,
+        _data: usize,
+    ) -> LRESULT {
+        unsafe {
+            match msg {
+                WM_DPICHANGED if has_no_client_area(hwnd) => {
+                    MINIMIZED_DPI_CHANGE.store(true, Ordering::Relaxed);
+                    let result = DefSubclassProc(hwnd, msg, wparam, lparam);
+                    MINIMIZED_DPI_CHANGE.store(false, Ordering::Relaxed);
+                    result
+                }
+                WM_WINDOWPOSCHANGING
+                    if MINIMIZED_DPI_CHANGE.load(Ordering::Relaxed) && has_no_client_area(hwnd) =>
+                {
+                    let pos = &mut *(lparam.0 as *mut WINDOWPOS);
+                    pos.flags |= SWP_NOMOVE | SWP_NOSIZE;
+                    DefSubclassProc(hwnd, msg, wparam, lparam)
+                }
+                WM_NCDESTROY => {
+                    let _ = RemoveWindowSubclass(hwnd, Some(minimized_dpi_subclass), 2);
+                    DefSubclassProc(hwnd, msg, wparam, lparam)
+                }
+                _ => DefSubclassProc(hwnd, msg, wparam, lparam),
+            }
+        }
+    }
+
+    fn has_no_client_area(hwnd: HWND) -> bool {
+        if unsafe { IsIconic(hwnd) }.as_bool() {
+            return true;
+        }
+        let mut rect = RECT::default();
+        unsafe { GetClientRect(hwnd, &mut rect) }.is_ok()
+            && (rect.right <= rect.left || rect.bottom <= rect.top)
+    }
+
     fn frame_styles(style: u32) -> u32 {
         if RESIZING.load(Ordering::Relaxed) {
             (style & !WS_CAPTION.0) | WS_THICKFRAME.0
@@ -596,6 +844,17 @@ pub mod frame {
         unsafe { GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mut info) }
             .as_bool()
             .then_some(info)
+    }
+
+    pub(super) fn work_area(window: &Window) -> Option<Area> {
+        let work = monitor_info(hwnd(window)?)?.rcWork;
+        Some(Area {
+            position: PhysicalPosition::new(work.left, work.top),
+            size: PhysicalSize::new(
+                (work.right - work.left) as u32,
+                (work.bottom - work.top) as u32,
+            ),
+        })
     }
 
     fn restyle(hwnd: HWND) {

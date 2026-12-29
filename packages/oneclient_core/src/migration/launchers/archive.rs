@@ -1,5 +1,6 @@
 use std::path::{Path, PathBuf};
 
+use oneclient_cluster::{Cluster, worlds};
 use oneclient_content::ContentError;
 
 use super::ExternalInstance;
@@ -100,8 +101,8 @@ pub async fn is_instance_archive(path: &Path) -> bool {
     }
 }
 
-fn space_problem(unpacked: u64, staging: &Path) -> Option<String> {
-    let need = unpacked.saturating_mul(2).saturating_add(SPACE_MARGIN);
+fn space_problem(bytes: u64, staging: &Path) -> Option<String> {
+    let need = bytes.saturating_add(SPACE_MARGIN);
     let available = crate::settings::data_dir::available_space(staging)?;
     (need > available).then(|| {
         format!(
@@ -110,6 +111,17 @@ fn space_problem(unpacked: u64, staging: &Path) -> Option<String> {
             staging.display()
         )
     })
+}
+
+pub async fn import_world_zip(cluster: &Cluster, zip: &Path) -> LauncherResult<String> {
+    let _unpacking = UNPACKING.lock().await;
+    let staging = oneclient_common::paths::import_staging_dir()?;
+    polyio::create_dir_all(&staging).await?;
+    let unpacked = worlds::world_zip_size(zip).await?;
+    if let Some(reason) = space_problem(unpacked, &staging) {
+        return Err(ContentError::InvalidData { reason }.into());
+    }
+    Ok(worlds::import_world_zip(cluster, zip).await?)
 }
 
 #[tracing::instrument]
@@ -125,14 +137,14 @@ pub async fn open_instance_archive(path: &Path) -> LauncherResult<InstanceArchiv
     let unpacked = polyio::zip_uncompressed_size(path, |name| belongs_to(&prefixes, name)).await?;
     let staging = oneclient_common::paths::import_staging_dir()?;
     polyio::create_dir_all(&staging).await?;
-    if let Some(reason) = space_problem(unpacked, &staging) {
+    if let Some(reason) = space_problem(unpacked.saturating_mul(2), &staging) {
         return Err(ContentError::InvalidData { reason }.into());
     }
 
     let workdir = staging.join(format!("{WORKDIR_PREFIX}{}", uuid::Uuid::new_v4()));
     let opened = async {
         let wanted = prefixes.clone();
-        polyio::extract_zip_limited(path, &workdir, unpacked, move |name| {
+        polyio::extract_zip_limited(path, &workdir, unpacked, false, move |name| {
             belongs_to(&wanted, name)
         })
         .await?;
@@ -177,10 +189,11 @@ pub async fn sweep_instance_archives() {
         return;
     };
     while let Ok(Some(entry)) = entries.next_entry().await {
-        let stale = entry
-            .file_name()
-            .to_string_lossy()
-            .starts_with(WORKDIR_PREFIX)
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        let ours =
+            name.starts_with(WORKDIR_PREFIX) || name.starts_with(worlds::WORLD_STAGING_PREFIX);
+        let stale = ours
             && entry
                 .metadata()
                 .await
@@ -189,7 +202,7 @@ pub async fn sweep_instance_archives() {
                 .and_then(|modified| modified.elapsed().ok())
                 .is_some_and(|age| age > STALE_AFTER);
         if stale {
-            tracing::info!(dir = %entry.path().display(), "removing an instance left unpacked by an earlier run");
+            tracing::info!(dir = %entry.path().display(), "removing an import left unpacked by an earlier run");
             discard_instance_archive(&entry.path()).await;
         }
     }

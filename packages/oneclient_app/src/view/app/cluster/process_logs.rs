@@ -1,4 +1,5 @@
 use std::cell::RefCell;
+use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -8,13 +9,15 @@ use oneclient_core::{LogKind, LogLevel};
 
 use crate::components::LogViewer;
 use crate::hooks::{
-    try_cluster_logs, use_cluster, use_cluster_logs, use_game_snapshot, use_log_action,
-    use_upload_log,
+    invalidate_logs_queries, try_cluster_logs, use_cluster, use_cluster_logs, use_game_snapshot,
+    use_log_action, use_upload_log,
 };
 use crate::i18n::t;
 use crate::layout::cluster_content;
 use crate::theme::{colors, text_size};
-use crate::view::app::cluster::logs::{Confirm, LevelFilter, confirm_overlay, viewer_controls};
+use crate::view::app::cluster::logs::{
+    Confirm, LevelFilter, ThreadDumpButton, confirm_overlay, viewer_controls,
+};
 
 use super::cluster_not_found;
 
@@ -31,7 +34,9 @@ impl Component for ProcessLogs {
 
         let mut search = use_state(String::new);
         let mut level = use_state(|| LevelFilter::All);
-        let confirm = use_state(|| None::<Confirm>);
+        let mut confirm = use_state(|| None::<Confirm>);
+        let mut dump_path = use_state(|| None::<PathBuf>);
+        use_forget_dump_on_close(confirm, dump_path);
         let search_id = use_a11y();
         let filter = use_hook(|| Rc::new(RefCell::new(LiveLogFilter::new())));
 
@@ -41,6 +46,7 @@ impl Component for ProcessLogs {
         };
 
         let active = game.stage(self.cluster_id).is_some();
+        let running = game.is_running(self.cluster_id);
 
         let output_path = try_cluster_logs(&logs_query)
             .unwrap_or_default()
@@ -61,6 +67,23 @@ impl Component for ProcessLogs {
                 })
             });
 
+            let dump_button = running.then(|| {
+                ThreadDumpButton::button(
+                    self.cluster_id,
+                    EventHandler::new(move |(path, too_long)| {
+                        spawn(async move {
+                            invalidate_logs_queries().await;
+                        });
+                        dump_path.set(Some(path));
+                        confirm.set(Some(if too_long {
+                            Confirm::UploadTooLong
+                        } else {
+                            Confirm::Upload
+                        }));
+                    }),
+                )
+            });
+
             LogViewer::new(t("oneclient.cluster.process_logs.title"), visible)
                 .numbers(numbers)
                 .on_jump(on_jump)
@@ -72,6 +95,7 @@ impl Component for ProcessLogs {
                     has_log,
                     output_path.clone().filter(|_| has_log),
                     search_id,
+                    dump_button,
                 ))
                 .into_element()
         } else {
@@ -83,7 +107,7 @@ impl Component for ProcessLogs {
             .child(body)
             .maybe_child(
                 (*confirm.read())
-                    .zip(output_path)
+                    .zip(dump_path.read().clone().or(output_path))
                     .map(|(kind, path)| confirm_overlay(kind, confirm, action, upload, path)),
             )
             .into_element()
@@ -92,6 +116,17 @@ impl Component for ProcessLogs {
 
 /// Original line numbers of the visible lines, `None` when unfiltered
 type Numbers = Option<Arc<Vec<usize>>>;
+
+fn use_forget_dump_on_close(
+    confirm: State<Option<Confirm>>,
+    mut dump_path: State<Option<PathBuf>>,
+) {
+    use_side_effect(move || {
+        if confirm.read().is_none() && dump_path.peek().is_some() {
+            dump_path.set(None);
+        }
+    });
+}
 
 struct LiveLogFilter {
     search: String,
@@ -186,7 +221,43 @@ impl LiveLogFilter {
 
 #[cfg(test)]
 mod tests {
+    use freya_testing::TestingRunner;
+
     use super::*;
+
+    type DumpStates = (State<Option<Confirm>>, State<Option<PathBuf>>);
+
+    fn dump_app() -> impl IntoElement {
+        let (confirm, dump_path) = use_consume::<DumpStates>();
+        use_forget_dump_on_close(confirm, dump_path);
+        rect()
+    }
+
+    #[test]
+    fn closing_the_dialog_forgets_the_dump() {
+        let (mut test, (mut confirm, dump_path)) = TestingRunner::new(
+            dump_app,
+            Size2D::new(100., 100.),
+            |runner| {
+                runner.provide_root_context(|| {
+                    (
+                        State::create(Some(Confirm::Upload)),
+                        State::create(Some(PathBuf::from("thread-dump.log"))),
+                    )
+                })
+            },
+            1.,
+        );
+        test.sync_and_update();
+        assert_eq!(
+            test.run_in(|| dump_path.peek().clone()),
+            Some(PathBuf::from("thread-dump.log"))
+        );
+
+        test.run_in(|| confirm.set(None));
+        test.sync_and_update();
+        assert_eq!(test.run_in(|| dump_path.peek().clone()), None);
+    }
 
     #[test]
     fn appended_lines_inherit_the_previous_log_level() {

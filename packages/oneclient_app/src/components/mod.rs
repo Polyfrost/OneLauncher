@@ -101,7 +101,7 @@ pub use disable_dependents_popup::DisableDependentsOverlay;
 pub use dropdown::Dropdown;
 pub use dynamic_art::{ART_PREVIEW_EDGE, DynamicArt};
 pub use essential_confirm::EssentialConfirmOverlay;
-pub use file_drop::{FileDropOverlay, accept_drop};
+pub use file_drop::{FileDropOverlay, accept_drop, dropped_skin};
 pub use filter_menu::{FilterMenu, FilterOption};
 pub use flagged_install_popup::FlaggedInstallPopup;
 pub use generic_prompt::GenericPromptOverlay;

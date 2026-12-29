@@ -1,0 +1,199 @@
+{
+  "platforms": [
+    {
+      "id": "windows-x64",
+      "name": "Windows (x64)",
+      "os": "Windows",
+      "arch": "x86",
+      "bitness": "64",
+      "methods": [
+        {
+          "id": "direct",
+          "name": "Direct download",
+          "type": "direct",
+          "editions": [
+            { "id": "gui", "name": "App (installer)", "raw_url": "https://github.com/{repo}/releases/download/{tag}/OneClient_{version}_windows_x86_64.exe" },
+            { "id": "cli", "name": "CLI", "raw_url": "https://github.com/{repo}/releases/download/{tag}/oneclient-cli-windows-x86_64.exe" }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "windows-arm64",
+      "name": "Windows (ARM64)",
+      "os": "Windows",
+      "arch": "arm",
+      "bitness": "64",
+      "methods": [
+        {
+          "id": "direct",
+          "name": "Direct download",
+          "type": "direct",
+          "editions": [
+            { "id": "gui", "name": "App (installer)", "raw_url": "https://github.com/{repo}/releases/download/{tag}/OneClient_{version}_windows_aarch64.exe" },
+            { "id": "cli", "name": "CLI", "raw_url": "https://github.com/{repo}/releases/download/{tag}/oneclient-cli-windows-aarch64.exe" }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "macos-arm64",
+      "name": "macOS (Apple Silicon)",
+      "os": "macOS",
+      "arch": "arm",
+      "bitness": "64",
+      "methods": [
+        {
+          "id": "direct",
+          "name": "Direct download",
+          "type": "direct",
+          "editions": [
+            { "id": "gui", "name": "App (.dmg)", "raw_url": "https://github.com/{repo}/releases/download/{tag}/OneClient_{version}_aarch64.dmg" },
+            { "id": "cli", "name": "CLI", "raw_url": "https://github.com/{repo}/releases/download/{tag}/oneclient-cli-darwin-aarch64" }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "macos-x64",
+      "name": "macOS (Intel)",
+      "os": "macOS",
+      "arch": "x86",
+      "bitness": "64",
+      "methods": [
+        {
+          "id": "direct",
+          "name": "Direct download",
+          "type": "direct",
+          "editions": [
+            { "id": "gui", "name": "App (.dmg)", "raw_url": "https://github.com/{repo}/releases/download/{tag}/OneClient_{version}_x64.dmg" },
+            { "id": "cli", "name": "CLI", "raw_url": "https://github.com/{repo}/releases/download/{tag}/oneclient-cli-darwin-x86_64" }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "linux-x64",
+      "name": "Linux (x64)",
+      "os": "Linux",
+      "arch": "x86",
+      "bitness": "64",
+      "methods": [
+        {
+          "id": "direct",
+          "name": "Direct download",
+          "type": "direct",
+          "editions": [
+            {
+              "id": "gui",
+              "name": "App (AppImage)",
+              "raw_url": "https://github.com/{repo}/releases/download/{tag}/OneClient_{version}_linux_x86_64.AppImage",
+              "instructions": [
+                { "description": "Make it executable and run it", "command": "chmod +x OneClient_{version}_linux_x86_64.AppImage && ./OneClient_{version}_linux_x86_64.AppImage" }
+              ]
+            },
+            {
+              "id": "cli",
+              "name": "CLI",
+              "raw_url": "https://github.com/{repo}/releases/download/{tag}/oneclient-cli-linux-x86_64",
+              "instructions": [
+                { "description": "Make it executable", "command": "chmod +x oneclient-cli-linux-x86_64" }
+              ]
+            }
+          ]
+        },
+        {
+          "id": "deb",
+          "name": "Debian / Ubuntu (.deb)",
+          "type": "package",
+          "editions": [
+            {
+              "id": "gui",
+              "name": "App",
+              "raw_url": "https://github.com/{repo}/releases/download/{tag}/OneClient_{version}_linux_x86_64.deb",
+              "instructions": [
+                { "description": "Install the downloaded package", "command": "sudo apt install ./OneClient_{version}_linux_x86_64.deb" }
+              ]
+            }
+          ]
+        },
+        {
+          "id": "rpm",
+          "name": "Fedora / RHEL / openSUSE (.rpm)",
+          "type": "package",
+          "editions": [
+            {
+              "id": "gui",
+              "name": "App",
+              "raw_url": "https://github.com/{repo}/releases/download/{tag}/OneClient_{version}_linux_x86_64.rpm",
+              "instructions": [
+                { "description": "Install the downloaded package", "command": "sudo dnf install ./OneClient_{version}_linux_x86_64.rpm" }
+              ]
+            }
+          ]
+        },
+        {
+          "id": "flatpak",
+          "name": "Flatpak bundle",
+          "type": "package",
+          "editions": [
+            {
+              "id": "gui",
+              "name": "App",
+              "raw_url": "https://github.com/{repo}/releases/download/{tag}/OneClient_{version}_linux_x86_64.flatpak",
+              "instructions": [
+                { "description": "Install the downloaded bundle", "command": "flatpak install --user ./OneClient_{version}_linux_x86_64.flatpak" }
+              ]
+            }
+          ]
+        },
+        {
+          "id": "copr",
+          "name": "Fedora / RHEL (COPR)",
+          "type": "repository",
+          "editions": [
+            {
+              "id": "gui",
+              "name": "App",
+              "url": "https://copr.fedorainfracloud.org/coprs/polyfrost/OneClient/",
+              "instructions": [
+                { "description": "Enable the repository", "command": "sudo dnf copr enable polyfrost/OneClient" },
+                { "description": "Install OneClient", "command": "sudo dnf install oneclient-bin" }
+              ]
+            }
+          ]
+        },
+        {
+          "id": "aur-bin",
+          "name": "Arch Linux (AUR, prebuilt)",
+          "type": "repository",
+          "editions": [
+            {
+              "id": "gui",
+              "name": "App",
+              "url": "https://aur.archlinux.org/packages/oneclient-bin",
+              "instructions": [
+                { "description": "Install with an AUR helper", "command": "yay -S oneclient-bin" }
+              ]
+            }
+          ]
+        },
+        {
+          "id": "aur",
+          "name": "Arch Linux (AUR, from source)",
+          "type": "repository",
+          "editions": [
+            {
+              "id": "gui",
+              "name": "App",
+              "url": "https://aur.archlinux.org/packages/oneclient",
+              "instructions": [
+                { "description": "Build and install with an AUR helper", "command": "yay -S oneclient" }
+              ]
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

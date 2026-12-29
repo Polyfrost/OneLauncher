@@ -29,6 +29,7 @@ use crate::hooks::{
 };
 use crate::hooks::{SearchOverride, use_cluster};
 use crate::i18n::{t, tf};
+use crate::layout::replace_route;
 use crate::routes::Route;
 use crate::theme::{colors, rounded, text_size};
 use crate::ui::grid_columns_for_width;
@@ -191,7 +192,7 @@ impl Component for Browser {
             });
         use_side_effect_with_deps(&redirect, move |redirect: &Option<Route>| {
             if let Some(route) = redirect.clone() {
-                let _ = RouterContext::get().replace(route);
+                replace_route(route);
             }
         });
 
@@ -937,7 +938,7 @@ impl Component for ClusterPicker {
                             BrowserUiState { page: 0, ..saved },
                         );
                     }
-                    let _ = RouterContext::get().replace(Route::Browser {
+                    replace_route(Route::Browser {
                         cluster_id: cluster.id,
                         package_type: to_type,
                         pick_cluster: true,

@@ -152,7 +152,19 @@ fn url_at(text: &str) -> Option<FoundUrl<'_>> {
 }
 
 fn trim_url(raw: &str) -> &str {
-    raw.trim_end_matches(['>', '.', ',', ')', '"', '\'', ':', ';', '!', '?'])
+    let mut url = raw;
+    while let Some(last) = url.chars().next_back() {
+        let sentence = match last {
+            // Closes a bracket the url itself opened, as in `/wiki/Foo_(bar)`
+            ')' => url.matches(')').count() > url.matches('(').count(),
+            _ => matches!(last, '>' | '.' | ',' | '"' | '\'' | ':' | ';' | '!' | '?'),
+        };
+        if !sentence {
+            break;
+        }
+        url = &url[..url.len() - last.len_utf8()];
+    }
+    url
 }
 
 pub(super) fn links_in(text: &str) -> Vec<String> {
@@ -281,5 +293,22 @@ mod tests {
     fn the_host_is_what_labels_the_chip() {
         assert_eq!(host_of("https://www.modrinth.com/mod/scc"), "modrinth.com");
         assert_eq!(host_of("https://discord.gg/dg"), "discord.gg");
+    }
+
+    #[test]
+    fn a_url_keeps_the_brackets_it_opened_itself() {
+        for (text, url) in [
+            (
+                "see https://example.com/wiki/Foo_(bar).",
+                "https://example.com/wiki/Foo_(bar)",
+            ),
+            (
+                "(see https://example.com/wiki/Foo_(bar))",
+                "https://example.com/wiki/Foo_(bar)",
+            ),
+            ("(https://example.com/help).", "https://example.com/help"),
+        ] {
+            assert_eq!(links_in(text), [url], "{text}");
+        }
     }
 }

@@ -98,7 +98,10 @@ pub fn fmt_local_datetime(ts: chrono::DateTime<chrono::FixedOffset>) -> String {
 /// Shortest band is a minute nothing re-renders on a timer so a seconds counter
 /// would freeze at whatever it read when the row was drawn
 pub fn relative_time(created_at: Instant) -> String {
-    let secs = created_at.elapsed().as_secs();
+    relative_label(created_at.elapsed().as_secs())
+}
+
+fn relative_label(secs: u64) -> String {
     match secs {
         0..=59 => t("oneclient.ui.relative_time.just_now").to_string(),
         60..=3599 => tf("oneclient.ui.relative_time.minutes", &[&(secs / 60)]),
@@ -108,8 +111,9 @@ pub fn relative_time(created_at: Instant) -> String {
 }
 
 pub fn relative_since(at: chrono::DateTime<chrono::Utc>) -> String {
+    // An `Instant` can't reach back past the last boot so this never goes through one
     let elapsed = (chrono::Utc::now() - at).to_std().unwrap_or_default();
-    relative_time(Instant::now().checked_sub(elapsed).unwrap_or_else(Instant::now))
+    relative_label(elapsed.as_secs())
 }
 
 pub fn last_played_label(ts: Option<chrono::DateTime<chrono::Utc>>) -> String {
@@ -284,4 +288,18 @@ impl ImageFallbackExt for ImageViewer {
 
 pub fn window_logical_size() -> Size2D {
     *Platform::get().current_window().root_size.peek()
+}
+
+#[cfg(test)]
+mod tests {
+    use chrono::{Duration, Utc};
+
+    use super::*;
+
+    #[test]
+    fn an_age_longer_than_the_uptime_is_still_counted() {
+        let label = relative_since(Utc::now() - Duration::days(4000));
+        assert_eq!(label, relative_label(4000 * 86_400));
+        assert_ne!(label, relative_label(0));
+    }
 }

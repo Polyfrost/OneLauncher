@@ -477,42 +477,47 @@ fn strip_win10_manifest(mut exe: Vec<u8>) -> Option<Vec<u8>> {
     found.then_some(exe)
 }
 
+/// Whether this is macOS 10.x, where the AWT of Java builds that target macOS 11
+/// does not load.
 #[must_use]
 pub fn is_legacy_macos() -> bool {
+    // 10.16 is how macOS 11 and newer present themselves to old binaries
+    macos_version().is_some_and(|version| version < (10, 16))
+}
+
+/// Whether this is macOS 10.14 or older, where the OpenAL of current LWJGL
+/// versions does not load.
+#[must_use]
+pub fn is_macos_before_catalina() -> bool {
+    macos_version().is_some_and(|version| version < (10, 15))
+}
+
+fn macos_version() -> Option<(u32, u32)> {
     #[cfg(target_os = "macos")]
     {
-        static LEGACY: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        *LEGACY.get_or_init(|| {
+        static VERSION: OnceLock<Option<(u32, u32)>> = OnceLock::new();
+        *VERSION.get_or_init(|| {
             let plist = std::fs::read_to_string("/System/Library/CoreServices/SystemVersion.plist")
                 .unwrap_or_default();
-            let legacy = plist_is_legacy_macos(&plist);
-            tracing::info!(legacy, "checked the macOS version");
-            legacy
+            let version = plist_macos_version(&plist);
+            tracing::info!(?version, "checked the macOS version");
+            version
         })
     }
     #[cfg(not(target_os = "macos"))]
     {
-        false
+        None
     }
 }
 
 #[cfg(any(target_os = "macos", test))]
-fn plist_is_legacy_macos(plist: &str) -> bool {
-    let Some(version) = plist
-        .split_once("<key>ProductVersion</key>")
-        .and_then(|(_, rest)| rest.split_once("<string>"))
-        .and_then(|(_, rest)| rest.split_once("</string>"))
-        .map(|(version, _)| version.trim())
-    else {
-        return false;
-    };
+fn plist_macos_version(plist: &str) -> Option<(u32, u32)> {
+    let (_, rest) = plist.split_once("<key>ProductVersion</key>")?;
+    let (_, rest) = rest.split_once("<string>")?;
+    let (version, _) = rest.split_once("</string>")?;
 
-    let mut parts = version.split('.').map(|part| part.parse::<u32>().ok());
-    match (parts.next().flatten(), parts.next().flatten()) {
-        (Some(major), _) if major < 10 => true,
-        (Some(10), Some(minor)) => minor < 16,
-        _ => false,
-    }
+    let mut parts = version.trim().split('.').map(str::parse);
+    Some((parts.next()?.ok()?, parts.next().unwrap_or(Ok(0)).ok()?))
 }
 
 #[cfg(test)]
@@ -538,13 +543,11 @@ mod tests {
     }
 
     #[test]
-    fn only_macos_10_is_legacy() {
-        assert!(plist_is_legacy_macos(&plist("10.15.7")));
-        assert!(plist_is_legacy_macos(&plist("10.14")));
-        assert!(!plist_is_legacy_macos(&plist("10.16")));
-        assert!(!plist_is_legacy_macos(&plist("11.7.10")));
-        assert!(!plist_is_legacy_macos(&plist("15.1")));
-        assert!(!plist_is_legacy_macos(""));
+    fn the_macos_version_is_read_from_the_plist() {
+        assert_eq!(plist_macos_version(&plist("10.15.7")), Some((10, 15)));
+        assert_eq!(plist_macos_version(&plist("10.14")), Some((10, 14)));
+        assert_eq!(plist_macos_version(&plist("26")), Some((26, 0)));
+        assert_eq!(plist_macos_version(""), None);
     }
 
     #[test]

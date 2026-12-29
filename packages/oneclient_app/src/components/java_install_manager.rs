@@ -7,8 +7,12 @@ use crate::i18n::{t, tf};
 use crate::theme::{colors, rounded, text_size};
 use crate::ui::border_all_color;
 
-fn providers() -> Vec<(JavaVendor, &'static str)> {
-    let default = oneclient_java::vendors::default_vendor();
+fn providers(suggested: Option<u32>) -> Vec<(JavaVendor, &'static str)> {
+    let default = oneclient_java::vendors::default_vendor(suggested);
+    let available: Vec<JavaVendor> = oneclient_java::vendors::runtime_providers()
+        .iter()
+        .map(|provider| provider.vendor())
+        .collect();
     let mut providers = vec![
         (
             JavaVendor::Microsoft,
@@ -23,7 +27,9 @@ fn providers() -> Vec<(JavaVendor, &'static str)> {
         (JavaVendor::Corretto, "Amazon Corretto"),
         (JavaVendor::Liberica, "BellSoft Liberica"),
         (JavaVendor::Mojang, "Mojang"),
+        (JavaVendor::Polyfrost, "Polyfrost"),
     ];
+    providers.retain(|(vendor, _)| available.contains(vendor));
     providers.sort_by_key(|(vendor, _)| *vendor != default);
     providers
 }
@@ -69,7 +75,7 @@ impl JavaInstallManager {
 
 impl Component for JavaInstallManager {
     fn render(&self) -> impl IntoElement {
-        let providers = providers();
+        let providers = providers(self.suggested);
         let mut selected = use_state(|| 0usize);
         let suggested = self.suggested;
 

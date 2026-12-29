@@ -444,10 +444,6 @@ async fn start(
                 .await?
         }
     };
-    let java = state
-        .java
-        .check_legacy_macos(java, required_major, native_ok, search_for_java)
-        .await?;
 
     // Stats every library and the asset tree, the same work `plan_downloads`
     // already keeps off the runtime threads. `block_in_place` because

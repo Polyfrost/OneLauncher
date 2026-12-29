@@ -296,7 +296,7 @@ fn opted_out(state: &Arc<LauncherState>) -> bool {
         return true;
     }
 
-    if oneclient_java::vendors::default_vendor() != JavaVendor::Microsoft {
+    if oneclient_java::vendors::default_vendor(None) != JavaVendor::Microsoft {
         return true;
     }
 

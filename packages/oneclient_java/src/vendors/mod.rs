@@ -13,6 +13,7 @@ mod graalvm;
 mod liberica;
 mod microsoft;
 mod mojang;
+mod polyfrost;
 mod zulu;
 
 pub use adoptium::AdoptiumRuntimeProvider;
@@ -23,11 +24,19 @@ pub use liberica::LibericaRuntimeProvider;
 pub use microsoft::MicrosoftRuntimeProvider;
 pub(crate) use mojang::INSTALL_PREFIX as MOJANG_INSTALL_PREFIX;
 pub use mojang::MojangRuntimeProvider;
+pub use polyfrost::PolyfrostRuntimeProvider;
 use serde::{Deserialize, Deserializer, Serialize};
 pub use zulu::ZuluRuntimeProvider;
 
 pub fn runtime_providers() -> Vec<Box<dyn JavaRuntimeProvider>> {
-    let mut providers: Vec<Box<dyn JavaRuntimeProvider>> = vec![
+    if crate::platform::is_legacy_macos() {
+        return vec![
+            Box::new(PolyfrostRuntimeProvider),
+            Box::new(LibericaRuntimeProvider),
+            Box::new(MojangRuntimeProvider),
+        ];
+    }
+    vec![
         Box::new(MicrosoftRuntimeProvider),
         Box::new(ZuluRuntimeProvider),
         Box::new(AdoptiumRuntimeProvider),
@@ -35,16 +44,30 @@ pub fn runtime_providers() -> Vec<Box<dyn JavaRuntimeProvider>> {
         Box::new(LibericaRuntimeProvider),
         Box::new(GraalVmRuntimeProvider),
         Box::new(MojangRuntimeProvider),
-    ];
+    ]
+}
+
+/// Drops the majors a vendor builds in a way that keeps AWT from loading on
+/// macOS 10.x
+fn retain_loadable(packages: &mut Vec<JavaPackage>, legacy_macos_max_major: u32) {
     if crate::platform::is_legacy_macos() {
-        providers.sort_by_key(|provider| provider.vendor() != JavaVendor::Mojang);
+        packages.retain(|package| {
+            package
+                .java_version
+                .first()
+                .is_some_and(|&major| major <= legacy_macos_max_major)
+        });
     }
-    providers
 }
 
 // For making sure microsoft jdk provider is first
 #[must_use]
-pub fn default_vendor() -> JavaVendor {
+pub fn default_vendor(major: Option<u32>) -> JavaVendor {
+    if crate::platform::is_legacy_macos()
+        && major.is_some_and(|major| major <= liberica::LEGACY_MACOS_MAX_MAJOR)
+    {
+        return JavaVendor::Liberica;
+    }
     runtime_providers()
         .first()
         .expect("the provider list is never empty")
@@ -140,6 +163,7 @@ pub enum JavaVendor {
     Adoptium,
     Liberica,
     Mojang,
+    Polyfrost,
     OpenJDK,
     Other(String),
 }
@@ -153,6 +177,7 @@ impl std::fmt::Display for JavaVendor {
             JavaVendor::Corretto => f.write_str("Corretto"),
             JavaVendor::Microsoft => f.write_str("Microsoft"),
             JavaVendor::Mojang => f.write_str("Mojang"),
+            JavaVendor::Polyfrost => f.write_str("Polyfrost"),
             JavaVendor::Oracle => f.write_str("Oracle"),
             JavaVendor::GraalVm => f.write_str("GraalVM"),
             JavaVendor::OpenJDK => f.write_str("OpenJDK"),
@@ -174,6 +199,8 @@ impl FromStr for JavaVendor {
                 Self::Liberica
             } else if v.contains("mojang") {
                 Self::Mojang
+            } else if v.contains("polyfrost") {
+                Self::Polyfrost
             } else if v.contains("microsoft") {
                 Self::Microsoft
             } else if v.contains("graalvm") && !v.contains("community") {

@@ -329,16 +329,6 @@ pub(crate) fn settings_pane(fullscreen: bool) -> ScrollArea {
     }
 }
 
-/// Whether this page has rows with a reset button
-#[derive(Clone, Copy)]
-struct ResetColumn;
-
-/// Keeps the reset button's column on every row of the page, so a row without one still ends its
-/// control on the same line as its neighbours
-pub(crate) fn use_reset_column() {
-    use_hook(|| provide_context(ResetColumn));
-}
-
 pub fn settings_page() -> Rect {
     rect().vertical().width(Size::fill()).spacing(PAGE_GAP)
 }
@@ -555,17 +545,6 @@ impl Component for SettingsRow {
         let stacked = width().is_some_and(|width| {
             width - 2. * ROW_INSET - ROW_ICON - 2. * ROW_GAP - control_width() < MIN_COPY_WIDTH
         });
-        let reset_column =
-            use_hook(|| try_consume_context::<ResetColumn>().is_some()) || self.trailing.resettable;
-        // Its own column, so nothing moves when it shows and both layouts measure the same
-        let reset = || {
-            reset_column.then(|| {
-                rect()
-                    .width(Size::px(RESET_W))
-                    .center()
-                    .maybe_child(self.trailing.reset.clone())
-            })
-        };
         let danger = self.tone == RowTone::Danger;
         let description_ink = readable_secondary();
         // A search result that opened this row scrolls to it and outlines it for a moment
@@ -625,16 +604,24 @@ impl Component for SettingsRow {
                                     .horizontal()
                                     .width(Size::fill())
                                     .opacity(content_opacity)
+                                    // As tall as the reset, so the row stays put when it shows
+                                    .min_height(Size::px(RESET_H))
                                     .cross_align(Alignment::Center)
-                                    .spacing(6.)
+                                    .spacing(8.)
                                     .child(
                                         label()
-                                            .width(Size::fill())
+                                            .max_width(if self.trailing.reset.is_some() {
+                                                Size::percent(90.)
+                                            } else {
+                                                Size::fill()
+                                            })
                                             .text(self.title)
                                             .font_size(text_size(16.))
                                             .font_weight(FontWeight::MEDIUM)
                                             .color(colors::fg_primary()),
-                                    ),
+                                    )
+                                    // Beside the title, like OneConfig's options in game
+                                    .maybe_child(self.trailing.reset.clone()),
                             )
                             .child(
                                 label()
@@ -650,27 +637,18 @@ impl Component for SettingsRow {
                             .on_sized(move |event: Event<SizedEventData>| {
                                 control_width.set_if_modified(event.area.width());
                             })
-                            .horizontal()
-                            .cross_align(Alignment::Center)
-                            .spacing(RESET_GAP)
-                            // Before the control, so every control ends at the row's edge, and
-                            // after it once the control moves under the text
-                            .maybe_child((!stacked).then(reset).flatten())
-                            .child(self.trailing.control.clone())
-                            .maybe_child(stacked.then(reset).flatten()),
+                            .child(self.trailing.control.clone()),
                     ),
             )
     }
 }
 
-const RESET_W: f32 = 22.;
-const RESET_GAP: f32 = 8.;
+const RESET_H: f32 = 20.;
 
 #[derive(PartialEq)]
 pub struct SettingsControl {
     control: Element,
     reset: Option<Element>,
-    resettable: bool,
 }
 
 impl<T: IntoElement> From<T> for SettingsControl {
@@ -678,7 +656,6 @@ impl<T: IntoElement> From<T> for SettingsControl {
         Self {
             control: control.into_element(),
             reset: None,
-            resettable: false,
         }
     }
 }
@@ -688,7 +665,6 @@ impl SettingsControl {
         Self {
             control: control.into_element(),
             reset,
-            resettable: true,
         }
     }
 }
@@ -698,7 +674,7 @@ pub(crate) fn reset_button(label: &'static str, on_reset: EventHandler<()>) -> E
         .ghost()
         .icon()
         .width(Size::px(22.))
-        .height(Size::px(20.))
+        .height(Size::px(RESET_H))
         .alt(label)
         .tooltip(label)
         .on_press(move |_| on_reset.call(()))

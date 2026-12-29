@@ -103,7 +103,6 @@ pub struct ClusterSettings {
 
 impl Component for ClusterSettings {
     fn render(&self) -> impl IntoElement {
-        crate::view::app::settings::use_reset_column();
         let fullscreen = crate::hooks::use_fullscreen_workspaces();
         let shared_groups = settled_or_loading(&use_shared_groups()).unwrap_or_default();
         let cluster_id = self.cluster_id;

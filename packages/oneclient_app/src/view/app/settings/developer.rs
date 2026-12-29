@@ -18,7 +18,6 @@ pub struct SettingsDeveloper;
 
 impl Component for SettingsDeveloper {
     fn render(&self) -> impl IntoElement {
-        super::use_reset_column();
         let settings = use_settings_snapshot().settings;
         let defaults = LauncherSettings::default();
         let dispatch = use_dispatch();

@@ -20,7 +20,6 @@ pub struct SettingsMinecraft;
 
 impl Component for SettingsMinecraft {
     fn render(&self) -> impl IntoElement {
-        super::use_reset_column();
         let settings = use_settings_snapshot().settings;
         let profile = settings.global_game_settings.clone();
         let defaults = GameSettingsProfile::default_global_profile();

@@ -112,11 +112,20 @@ pub fn relative_since(at: chrono::DateTime<chrono::Utc>) -> String {
     relative_time(Instant::now().checked_sub(elapsed).unwrap_or_else(Instant::now))
 }
 
+/// Midnights between the two so yesterday evening is a day ago by the next morning
+fn calendar_days_between<Tz: chrono::TimeZone>(
+    then: chrono::DateTime<chrono::Utc>,
+    now: &chrono::DateTime<Tz>,
+) -> i64 {
+    let then = then.with_timezone(&now.timezone()).date_naive();
+    (now.date_naive() - then).num_days()
+}
+
 pub fn last_played_label(ts: Option<chrono::DateTime<chrono::Utc>>) -> String {
     let Some(ts) = ts else {
         return t("oneclient.ui.last_played.never").to_string();
     };
-    match (chrono::Utc::now() - ts).num_days() {
+    match calendar_days_between(ts, &chrono::Local::now()) {
         ..=0 => t("oneclient.ui.last_played.today").to_string(),
         1 => t("oneclient.ui.last_played.yesterday").to_string(),
         d @ 2..=6 => tf("oneclient.ui.last_played.days", &[&d]),
@@ -284,4 +293,31 @@ impl ImageFallbackExt for ImageViewer {
 
 pub fn window_logical_size() -> Size2D {
     *Platform::get().current_window().root_size.peek()
+}
+
+#[cfg(test)]
+mod tests {
+    use chrono::{DateTime, FixedOffset, Utc};
+
+    use super::*;
+
+    fn at(text: &str) -> DateTime<Utc> {
+        text.parse().unwrap()
+    }
+
+    #[test]
+    fn yesterday_evening_is_a_day_ago_the_next_morning() {
+        let zone = FixedOffset::west_opt(3 * 3600).unwrap();
+        let morning = at("2026-07-16T12:00:00Z").with_timezone(&zone);
+
+        // 22:00 the evening before and 00:30 the same day, both in that zone
+        assert_eq!(
+            calendar_days_between(at("2026-07-16T01:00:00Z"), &morning),
+            1
+        );
+        assert_eq!(
+            calendar_days_between(at("2026-07-16T03:30:00Z"), &morning),
+            0
+        );
+    }
 }

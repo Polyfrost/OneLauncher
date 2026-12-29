@@ -80,7 +80,15 @@ pub fn path_block(caption: &'static str, path: &std::path::Path) -> Element {
 }
 
 pub fn fmt_date(ts: chrono::DateTime<chrono::Utc>) -> String {
-    ts.format("%Y-%m-%d %H:%M").to_string()
+    fmt_date_in(ts, &chrono::Local)
+}
+
+fn fmt_date_in<Tz>(ts: chrono::DateTime<chrono::Utc>, zone: &Tz) -> String
+where
+    Tz: chrono::TimeZone,
+    Tz::Offset: std::fmt::Display,
+{
+    ts.with_timezone(zone).format("%Y-%m-%d %H:%M").to_string()
 }
 
 pub fn fmt_local_datetime(ts: chrono::DateTime<chrono::FixedOffset>) -> String {
@@ -284,4 +292,24 @@ impl ImageFallbackExt for ImageViewer {
 
 pub fn window_logical_size() -> Size2D {
     *Platform::get().current_window().root_size.peek()
+}
+
+#[cfg(test)]
+mod tests {
+    use chrono::{DateTime, FixedOffset, Utc};
+
+    use super::*;
+
+    fn at(text: &str) -> DateTime<Utc> {
+        text.parse().unwrap()
+    }
+
+    #[test]
+    fn dates_are_shown_in_the_given_zone() {
+        let zone = FixedOffset::west_opt(3 * 3600).unwrap();
+        assert_eq!(
+            fmt_date_in(at("2026-07-16T01:00:00Z"), &zone),
+            "2026-07-15 22:00"
+        );
+    }
 }

@@ -526,7 +526,9 @@ fn parse_java_argument(
     classpaths: &str,
     version: &str,
 ) -> McResult<String> {
-    argument.retain(|c| !c.is_whitespace());
+    // Fabric states `-DFabricMcEmu= net.minecraft...` with stray spaces, those of
+    // a ruled argument such as `-Dos.name=Windows 10` belong to its value
+    argument = argument.replace(DUMMY_REPLACE_NEWLINE, "");
     Ok(argument
         .replace(
             "${natives_directory}",
@@ -687,13 +689,11 @@ where
                 if validate_rules(rules, java_arch, true) {
                     match value {
                         ArgumentValue::Single(arg) => {
-                            parsed.push(parse_function(&arg.replace(' ', DUMMY_REPLACE_NEWLINE))?);
+                            parsed.push(parse_function(arg)?);
                         }
                         ArgumentValue::Many(args) => {
                             for arg in args {
-                                parsed.push(parse_function(
-                                    &arg.replace(' ', DUMMY_REPLACE_NEWLINE),
-                                )?);
+                                parsed.push(parse_function(arg)?);
                             }
                         }
                     }
@@ -714,6 +714,42 @@ mod tests {
         processor_arguments, split_custom_args, uses_legacy_launch,
     };
     use oneclient_common::Resolution;
+
+    #[test]
+    fn a_ruled_argument_keeps_the_spaces_in_its_value() {
+        // Both shapes are copied from Mojang's and Fabric's manifests
+        let jvm: Vec<interfrost::api::minecraft::Argument> = serde_json::from_str(
+            r#"[
+                { "rules": [{ "action": "allow" }],
+                  "value": ["-Dos.name=Windows 10", "-Dos.version=10.0"] },
+                "-DFabricMcEmu= net.minecraft.client.main.Main "
+            ]"#,
+        )
+        .unwrap();
+        let dir = std::env::temp_dir();
+
+        let args = java_arguments(
+            Some(&jvm),
+            &dir,
+            &dir,
+            "/libs/client.jar",
+            "1.21",
+            2048,
+            String::new(),
+            "amd64",
+            21,
+        )
+        .unwrap();
+
+        assert_eq!(
+            args[..3],
+            [
+                "-Dos.name=Windows 10",
+                "-Dos.version=10.0",
+                "-DFabricMcEmu=net.minecraft.client.main.Main",
+            ]
+        );
+    }
 
     #[test]
     fn blank_input_contributes_nothing() {

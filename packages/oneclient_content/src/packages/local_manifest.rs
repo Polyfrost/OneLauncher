@@ -63,6 +63,13 @@ impl JarManifest {
     }
 }
 
+/// Some editors save a byte order mark which the JSON parser refuses
+#[must_use]
+pub fn manifest_text(bytes: &[u8]) -> Option<&str> {
+    let text = std::str::from_utf8(bytes).ok()?;
+    Some(text.strip_prefix('\u{feff}').unwrap_or(text))
+}
+
 #[tracing::instrument(level = "debug", fields(jar = %jar.display()))]
 pub async fn read_jar_manifest(jar: &Path) -> JarManifest {
     let entries = match polyio::read_zip_file_entries(jar, |name| MANIFESTS.contains(&name)).await {
@@ -78,7 +85,7 @@ pub async fn read_jar_manifest(jar: &Path) -> JarManifest {
         let Some((_, bytes)) = entries.iter().find(|(name, _)| name == wanted) else {
             continue;
         };
-        let Ok(text) = std::str::from_utf8(bytes) else {
+        let Some(text) = manifest_text(bytes) else {
             continue;
         };
 
@@ -166,7 +173,7 @@ pub async fn read_jar_mod_id(jar: &Path) -> Option<JarModId> {
 
     MANIFESTS.into_iter().find_map(|wanted| {
         let (_, bytes) = entries.iter().find(|(name, _)| name == wanted)?;
-        parse_mod(wanted, std::str::from_utf8(bytes).ok()?)
+        parse_mod(wanted, manifest_text(bytes)?)
     })
 }
 
@@ -178,10 +185,9 @@ pub async fn read_jar_bundled_mod_ids(jar: &Path) -> Vec<JarModId> {
         return Vec::new();
     };
 
-    let Some(json) = entries
-        .first()
-        .and_then(|(_, bytes)| serde_json::from_slice::<serde_json::Value>(bytes).ok())
-    else {
+    let Some(json) = entries.first().and_then(|(_, bytes)| {
+        serde_json::from_str::<serde_json::Value>(manifest_text(bytes)?).ok()
+    }) else {
         return Vec::new();
     };
 
@@ -217,10 +223,7 @@ pub async fn read_jar_bundled_mod_ids(jar: &Path) -> Vec<JarModId> {
             continue;
         };
 
-        if let Some(id) = std::str::from_utf8(&manifest)
-            .ok()
-            .and_then(|text| parse_mod(FABRIC, text))
-        {
+        if let Some(id) = manifest_text(&manifest).and_then(|text| parse_mod(FABRIC, text)) {
             found.push(id);
         }
     }
@@ -618,12 +621,12 @@ async fn read_dependencies(jar: &Path, verify: bool) -> Option<JarDependencies> 
             continue;
         }
         if verify {
-            let text = std::str::from_utf8(bytes).ok()?;
+            let text = manifest_text(bytes)?;
             if !manifest_can_verify_dependencies(name, text) {
                 return None;
             }
         }
-        let Ok(text) = std::str::from_utf8(bytes) else {
+        let Some(text) = manifest_text(bytes) else {
             continue;
         };
         if let Some(parsed) = parse_dependencies(name, text) {
@@ -697,7 +700,7 @@ async fn nested_provides(bytes: &[u8]) -> Vec<String> {
         else {
             continue;
         };
-        let Ok(text) = std::str::from_utf8(&data) else {
+        let Some(text) = manifest_text(&data) else {
             continue;
         };
         if let Some(parsed) = parse_dependencies(wanted, text) {
@@ -1214,5 +1217,29 @@ credits="Thanks to everyone"
         .unwrap();
         assert_eq!(parsed.provides, ["skyblockaddons"]);
         assert_eq!(parsed.requires, ["oneconfig"]);
+    }
+
+    #[tokio::test]
+    async fn a_manifest_with_a_byte_order_mark_is_read() {
+        let dir = polyio::testing::ScratchDir::new("manifest-bom");
+        let jar = dir.join("bom.jar");
+        let file = tokio::fs::File::create(&jar).await.unwrap();
+        let mut writer = async_zip::tokio::write::ZipFileWriter::with_tokio(file);
+        let entry = async_zip::ZipEntryBuilder::new(FABRIC.into(), async_zip::Compression::Stored);
+        writer
+            .write_entry_whole(
+                entry,
+                "\u{feff}{\"id\":\"sodium\",\"name\":\"Sodium\",\"version\":\"0.5.8\"}".as_bytes(),
+            )
+            .await
+            .unwrap();
+        writer.close().await.unwrap();
+
+        assert_eq!(
+            read_jar_manifest(&jar).await.name.as_deref(),
+            Some("Sodium")
+        );
+        assert_eq!(read_jar_mod_id(&jar).await.unwrap().id, "sodium");
+        assert_eq!(read_jar_dependencies(&jar).await.provides, ["sodium"]);
     }
 }

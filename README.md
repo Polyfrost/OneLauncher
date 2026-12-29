@@ -7,6 +7,27 @@ The monorepo containing the code for OneLauncher, OneClient, and their core back
 
 OneClient is a Minecraft client featuring fully 100% open-source components, offering many packaged and pre-configured mods in one click.
 
+<b>English</b> ·
+<a href="docs/readme/README.ar.md">العربية</a> ·
+<a href="docs/readme/README.de.md">Deutsch</a> ·
+<a href="docs/readme/README.es.md">Español</a> ·
+<a href="docs/readme/README.fr.md">Français</a> ·
+<a href="docs/readme/README.hi.md">हिन्दी</a> ·
+<a href="docs/readme/README.id.md">Bahasa Indonesia</a> ·
+<a href="docs/readme/README.it.md">Italiano</a> ·
+<a href="docs/readme/README.ja.md">日本語</a> ·
+<a href="docs/readme/README.ko.md">한국어</a> ·
+<a href="docs/readme/README.nl.md">Nederlands</a> ·
+<a href="docs/readme/README.pl.md">Polski</a> ·
+<a href="docs/readme/README.pt-BR.md">Português (Brasil)</a> ·
+<a href="docs/readme/README.ru.md">Русский</a> ·
+<a href="docs/readme/README.sv.md">Svenska</a> ·
+<a href="docs/readme/README.tr.md">Türkçe</a> ·
+<a href="docs/readme/README.uk.md">Українська</a> ·
+<a href="docs/readme/README.vi.md">Tiếng Việt</a> ·
+<a href="docs/readme/README.zh-CN.md">简体中文</a> ·
+<a href="docs/readme/README.zh-TW.md">繁體中文</a>
+
 </div>
 
 ## Installing

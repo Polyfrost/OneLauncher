@@ -44,4 +44,5 @@ windows-sys = { workspace = true, features = [
 libc.workspace = true
 
 [dev-dependencies]
+polyio = { workspace = true, features = ["testing"] }
 tokio = { workspace = true }

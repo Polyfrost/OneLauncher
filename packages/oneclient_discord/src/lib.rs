@@ -1,13 +1,20 @@
 use std::sync::mpsc::{self, RecvTimeoutError, Sender};
 use std::time::{Duration, Instant};
 
+use discord_rich_presence::DiscordIpc;
+#[cfg(not(windows))]
+use discord_rich_presence::DiscordIpcClient;
 use discord_rich_presence::activity::{Activity, Assets, Button, Timestamps};
-use discord_rich_presence::{DiscordIpc, DiscordIpcClient};
 
 use oneclient_common::constants::DISCORD_CLIENT_ID;
 
+#[cfg(windows)]
+mod pipe;
 #[cfg(all(test, unix))]
 mod reconnect_tests;
+
+#[cfg(windows)]
+use pipe::PipeClient as DiscordIpcClient;
 
 const RECONNECT_BACKOFF: Duration = Duration::from_secs(60);
 
@@ -103,6 +110,7 @@ struct Worker {
     strings: RpcStrings,
     presence_since: i64,
     next_attempt: Instant,
+    last_failure: Option<String>,
 }
 
 impl Worker {
@@ -116,6 +124,7 @@ impl Worker {
             strings: RpcStrings::default(),
             presence_since: chrono::Utc::now().timestamp(),
             next_attempt: Instant::now(),
+            last_failure: None,
         }
     }
 
@@ -240,10 +249,16 @@ impl Worker {
                 tracing::info!("Discord RPC connected");
                 self.connected = true;
                 self.ever_connected = true;
+                self.last_failure = None;
                 true
             }
             Err(err) => {
-                tracing::debug!("Discord RPC connect failed (is Discord running?): {err}");
+                // Every minute without Discord fails the same way, only the first is news
+                let failure = format!("{err:?}");
+                if self.last_failure.as_ref() != Some(&failure) {
+                    tracing::info!("Discord RPC connect failed (is Discord running?): {failure}");
+                    self.last_failure = Some(failure);
+                }
                 false
             }
         }

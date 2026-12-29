@@ -41,7 +41,7 @@ pub enum LogsCommand {
         #[arg(short, long)]
         yes: bool,
     },
-    /// Upload a log to mclo.gs and print the link
+    /// Upload a log to mclo.gs without its in-game chat and print the link
     Upload {
         #[arg(skip)]
         cluster: String,

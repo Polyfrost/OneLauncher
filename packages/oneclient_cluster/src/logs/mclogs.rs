@@ -5,6 +5,7 @@ use serde::Deserialize;
 use crate::error::ClusterResult;
 use oneclient_net::RequestError;
 
+use super::chat::without_chat;
 use super::manage::{ensure_allowed, read_file_string};
 use super::{LogTrim, LogsError, MclogsUploadResponse};
 
@@ -33,8 +34,12 @@ pub async fn log_exceeds_upload_limit(path: &Path) -> ClusterResult<bool> {
     let path = ensure_allowed(path)?;
     let content = read_file_string(&path).await?;
     Ok(exceeds_limits(
-        &super::censor(&content).lines().collect::<Vec<_>>(),
+        &shareable(&content).lines().collect::<Vec<_>>(),
     ))
+}
+
+fn shareable(content: &str) -> String {
+    super::censor(&without_chat(content)).into_owned()
 }
 
 #[tracing::instrument(skip(net))]
@@ -44,7 +49,7 @@ pub async fn upload_log_at(
     trim: LogTrim,
 ) -> ClusterResult<MclogsUploadResponse> {
     let path = ensure_allowed(path)?;
-    let content = super::censor(&read_file_string(&path).await?).into_owned();
+    let content = shareable(&read_file_string(&path).await?);
 
     let trimmed = trim_log(&content, trim);
     let truncated = trimmed.is_some();
@@ -211,6 +216,20 @@ mod tests {
         let log = numbered_log(MAX_LINES);
         assert_eq!(trim_log(&log, LogTrim::KeepStartAndEnd), None);
         assert_eq!(trim_log(&log, LogTrim::KeepStart), None);
+    }
+
+    #[test]
+    fn chat_does_not_count_towards_the_limit() {
+        let chat = "[12:00:00] [Render thread/INFO]: [CHAT] <Bob> hi\n".repeat(MAX_LINES + 1);
+        let log = format!("[11:59:59] [main/INFO]: before\n{chat}");
+        assert!(exceeds_limits(&log.lines().collect::<Vec<_>>()));
+
+        let shared = shareable(&log);
+        assert!(!exceeds_limits(&shared.lines().collect::<Vec<_>>()));
+        assert_eq!(
+            shared,
+            "[11:59:59] [main/INFO]: before\n... 25001 lines of chat left out ..."
+        );
     }
 
     #[test]

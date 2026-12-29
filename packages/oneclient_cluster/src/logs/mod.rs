@@ -1,3 +1,4 @@
+mod chat;
 mod error;
 mod manage;
 mod mclogs;

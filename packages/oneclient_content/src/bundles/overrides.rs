@@ -535,6 +535,35 @@ fn compose_bytes(rel: &str, base: Option<Vec<u8>>, mut parts: Vec<Vec<u8>>) -> O
 const FABRIC_DEPENDENCIES_FILE: &str = "fabric_loader_dependencies.json";
 const FABRIC_DEPENDENCY_KINDS: [&str; 5] = ["depends", "recommends", "suggests", "conflicts", "breaks"];
 
+pub(crate) async fn mods_with_dependency_overrides(
+    cluster: &ClusterRow,
+) -> Option<HashSet<String>> {
+    let path = cluster_root(cluster)
+        .ok()?
+        .join("config")
+        .join(FABRIC_DEPENDENCIES_FILE);
+    if !polyio::try_exists(&path).await.ok()? {
+        return Some(HashSet::new());
+    }
+    let bytes = polyio::read(&path).await.ok()?;
+    Some(overridden_depends(&parse_json(&bytes).ok()?))
+}
+
+fn overridden_depends(value: &serde_json::Value) -> HashSet<String> {
+    value
+        .get("overrides")
+        .and_then(serde_json::Value::as_object)
+        .into_iter()
+        .flatten()
+        .filter(|(_, container)| {
+            container.as_object().is_some_and(|container| {
+                container.contains_key("depends") || container.contains_key("-depends")
+            })
+        })
+        .map(|(mod_id, _)| mod_id.to_ascii_lowercase())
+        .collect()
+}
+
 fn parse_json(bytes: &[u8]) -> serde_json::Result<serde_json::Value> {
     serde_json::from_slice(bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(bytes))
 }
@@ -958,6 +987,22 @@ mod tests {
         let base = br#"{"overrides":{},"version":1}"#.to_vec();
         assert_eq!(compose_bytes(FABRIC_DEPS, Some(base.clone()), Vec::new()), Some(base));
         assert_eq!(compose_bytes(FABRIC_DEPS, None, Vec::new()), None);
+    }
+
+    #[test]
+    fn removed_or_replaced_depends_mark_the_mod() {
+        let value = serde_json::json!({
+            "version": 1,
+            "overrides": {
+                "Removed": {"-depends": {"lib": "IGNORED"}},
+                "replaced": {"depends": {"lib": "*"}},
+                "added": {"+depends": {"lib": "*"}},
+                "breaks": {"+breaks": {"other": "*"}},
+            }
+        });
+        let mut marked: Vec<_> = overridden_depends(&value).into_iter().collect();
+        marked.sort();
+        assert_eq!(marked, ["removed", "replaced"]);
     }
 
     #[test]

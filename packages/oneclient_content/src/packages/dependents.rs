@@ -126,6 +126,43 @@ pub async fn removal_blockers(
     Ok(blockers)
 }
 
+pub(crate) async fn required_dependent_hashes(
+    cluster_id: i64,
+    roots: &[DisableRoot],
+    linked: &[LinkedArtifactInfo],
+    ctx: &ContentCtx,
+) -> ContentResult<Vec<String>> {
+    Ok(closure_of(cluster_id, roots, linked, false, ctx)
+        .await?
+        .required)
+}
+
+async fn closure_of(
+    cluster_id: i64,
+    roots: &[DisableRoot],
+    linked: &[LinkedArtifactInfo],
+    include_disabled: bool,
+    ctx: &ContentCtx,
+) -> ContentResult<Closure> {
+    let edges = artifact_dao::list_cluster_dependency_edges(&ctx.db, cluster_id).await?;
+    let identities = artifact_dao::list_cluster_release_identities(&ctx.db, cluster_id).await?;
+    let graph = ReverseDependencies::new(linked, edges, identities, include_disabled);
+
+    let mut keys = Vec::new();
+    let mut root_hashes = HashSet::new();
+    for root in roots {
+        let (root_keys, hashes) = root_keys(root, linked, &graph.keys_by_hash);
+        keys.extend(root_keys);
+        root_hashes.extend(hashes);
+    }
+    Ok(walk(
+        &keys,
+        &root_hashes,
+        &graph.keys_by_hash,
+        &graph.dependents,
+    ))
+}
+
 async fn package_impact(
     cluster_id: i64,
     roots: &[DisableRoot],
@@ -133,19 +170,8 @@ async fn package_impact(
     ctx: &ContentCtx,
 ) -> ContentResult<DisableImpact> {
     let linked = PackageStore::list_linked_artifacts(cluster_id, ctx).await?;
-    let edges = artifact_dao::list_cluster_dependency_edges(&ctx.db, cluster_id).await?;
-    let identities = artifact_dao::list_cluster_release_identities(&ctx.db, cluster_id).await?;
-    let graph = ReverseDependencies::new(&linked, edges, identities, include_disabled);
+    let closure = closure_of(cluster_id, roots, &linked, include_disabled, ctx).await?;
     let by_hash = linked.iter().map(|info| (info.hash.as_str(), info)).collect();
-
-    let mut keys = Vec::new();
-    let mut root_hashes = HashSet::new();
-    for root in roots {
-        let (root_keys, hashes) = root_keys(root, &linked, &graph.keys_by_hash);
-        keys.extend(root_keys);
-        root_hashes.extend(hashes);
-    }
-    let closure = walk(&keys, &root_hashes, &graph.keys_by_hash, &graph.dependents);
 
     Ok(DisableImpact {
         required: name_all(&closure.required, &by_hash, ctx).await,

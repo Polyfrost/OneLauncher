@@ -69,9 +69,7 @@ async fn auto_install(refresh: UnboundedSender<()>) {
         }
     };
 
-    match state
-        .java
-        .has_vendor_runtime(&JavaVendor::Microsoft, Some(major))
+    match oneclient_core::vendor_java_installed(&state, cluster_id, &JavaVendor::Microsoft, major)
         .await
     {
         Ok(true) => return,
@@ -127,10 +125,13 @@ pub async fn offer_for_pinned_cluster(actions: &Actions, cluster_id: ClusterId) 
                 }
             };
 
-            let installed = match state
-                .java
-                .has_vendor_runtime(&JavaVendor::Microsoft, Some(major))
-                .await
+            let installed = match oneclient_core::vendor_java_installed(
+                &state,
+                cluster_id,
+                &JavaVendor::Microsoft,
+                major,
+            )
+            .await
             {
                 Ok(installed) => installed,
                 Err(err) => {

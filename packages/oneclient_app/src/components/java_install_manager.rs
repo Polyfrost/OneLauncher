@@ -100,9 +100,7 @@ impl Component for JavaInstallManager {
                 .spacing(8.);
             for available in versions {
                 let highlight = suggested == Some(available.major);
-                let installed = runtimes
-                    .iter()
-                    .any(|runtime| runtime.vendor == vendor && runtime.major == available.major);
+                let installed = available.is_installed(&runtimes);
                 area = area.child(
                     VersionRow {
                         vendor: vendor.clone(),

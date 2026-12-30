@@ -42,6 +42,7 @@ pub use modpack_import::{
 pub(crate) use prepare::cluster_version_info;
 pub use prepare::{
     estimate_cluster_download, prepare_cluster, prepare_cluster_locked, required_java_major,
+    vendor_java_installed,
 };
 pub use provision::{ensure_from_bundles, ensure_from_versions};
 pub use release_migration::{

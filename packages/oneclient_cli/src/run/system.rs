@@ -136,11 +136,8 @@ pub(super) async fn java(
             let rows: Vec<Vec<String>> = available
                 .iter()
                 .map(|java| {
-                    let installed = runtimes
-                        .iter()
-                        .any(|runtime| runtime.vendor == vendor && runtime.major == java.major);
                     let mut package = dim(&java.package.name);
-                    if installed {
+                    if java.is_installed(&runtimes) {
                         package.push_str(&format!(" {}", good("installed")));
                     }
                     vec![bold(java.major), package]

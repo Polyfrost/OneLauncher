@@ -1,0 +1,26 @@
+name: Core check
+on:
+  push:
+    branches: [support/delete-all-mods-check, support/pack-copies-swap-check]
+permissions:
+  contents: read
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    env:
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_INCREMENTAL: '0'
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      - uses: ./.github/actions/setup-rust
+        with:
+          restore-cache: false
+      - run: cargo test --locked --no-fail-fast -p oneclient_content -p oneclient_db
+      - if: ${{ !cancelled() }}
+        run: cargo test --locked --no-fail-fast -p oneclient_core
+      - if: ${{ !cancelled() && matrix.os == 'ubuntu-latest' }}
+        run: cargo clippy --locked -p oneclient_core -p oneclient_content --tests

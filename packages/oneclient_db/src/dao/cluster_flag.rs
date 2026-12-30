@@ -6,6 +6,7 @@ pub enum ClusterFlag {
     /// failed or was cut short by a crash still keeps the half-emptied cluster from launching
     ResetUnfinished,
     BundleJavaOverride,
+    BundleJavaPath,
     LoaderUpdate,
     LoaderPick,
     LastAccount,
@@ -18,6 +19,7 @@ impl ClusterFlag {
         match self {
             Self::ResetUnfinished => "reset-unfinished",
             Self::BundleJavaOverride => "bundle-java-override",
+            Self::BundleJavaPath => "bundle-java-path",
             Self::LoaderUpdate => "loader-update",
             Self::LoaderPick => "loader-pick",
             Self::LastAccount => "last-account",

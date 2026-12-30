@@ -16,7 +16,9 @@ pub use bundle_setup::{
     UNCREATED_CLUSTER, bundle_plan, bundle_taken, is_default_bundle, is_default_file, pkg_key,
     set_archive_selected, set_up_bundles,
 };
-pub use java_override::{JavaInUse, apply_bundle_java_override, java_runtime_in_use};
+pub use java_override::{
+    JavaInUse, apply_bundle_java_override, java_runtime_in_use, native_java_fits,
+};
 pub use last_account::{
     account_prompt_skipped, last_account, set_account_prompt_skipped, set_last_account,
 };

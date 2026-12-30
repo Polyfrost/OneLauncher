@@ -135,6 +135,12 @@ pub fn runs_natively(os_arch: &str) -> bool {
     HostArch::from_os_arch(os_arch).is_none_or(|arch| arch == HostTarget::native().arch)
 }
 
+#[must_use]
+pub fn is_emulated(os_arch: &str) -> bool {
+    let emulated = HostTarget::emulated_arch();
+    emulated != HostTarget::native().arch && HostArch::from_os_arch(os_arch) == Some(emulated)
+}
+
 /// A native-arch Java cannot load the game's emulated-only natives. Any other
 /// runtime runs it, so an explicit pin is honored and the native preference
 /// stays with auto selection

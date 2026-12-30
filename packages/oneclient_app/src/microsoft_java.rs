@@ -106,7 +106,13 @@ pub async fn offer_for_pinned_cluster(actions: &Actions, cluster_id: ClusterId) 
 
             let pinned = pinned_runtime(&state, cluster_id).await?;
 
-            if pinned.vendor == JavaVendor::Microsoft {
+            let emulated = oneclient_core::native_java_fits(&state, cluster_id, &pinned)
+                .await
+                .unwrap_or_else(|err| {
+                    tracing::warn!(cluster_id, "could not check the cluster's natives: {err:#}");
+                    false
+                });
+            if pinned.vendor == JavaVendor::Microsoft && !emulated {
                 return None;
             }
 
@@ -144,11 +150,11 @@ pub async fn offer_for_pinned_cluster(actions: &Actions, cluster_id: ClusterId) 
                 return None;
             }
 
-            Some((major, installed))
+            Some((major, installed, emulated))
         }
     })
     .await;
-    let Some((major, installed)) = offer else {
+    let Some((major, installed, emulated)) = offer else {
         return;
     };
 
@@ -156,7 +162,11 @@ pub async fn offer_for_pinned_cluster(actions: &Actions, cluster_id: ClusterId) 
         return;
     }
 
-    match actions.events().ask(offer_prompt(installed)).await {
+    match actions
+        .events()
+        .ask(offer_prompt(installed, emulated))
+        .await
+    {
         Ok(Some(chosen)) => match chosen.value {
             MicrosoftJavaAnswer::Install => {
                 if installed {
@@ -172,16 +182,21 @@ pub async fn offer_for_pinned_cluster(actions: &Actions, cluster_id: ClusterId) 
     }
 }
 
-fn offer_prompt(installed: bool) -> Prompt<MicrosoftJavaAnswer> {
+fn offer_prompt(installed: bool, emulated: bool) -> Prompt<MicrosoftJavaAnswer> {
     let closing = if installed {
         t("oneclient.microsoft_java.offer.closing.installed")
     } else {
         t("oneclient.microsoft_java.offer.closing.download")
     };
+    let body = if emulated {
+        "oneclient.microsoft_java.offer.body_emulated"
+    } else {
+        "oneclient.microsoft_java.offer.body"
+    };
 
     Prompt::new(
         t("oneclient.microsoft_java.offer.title"),
-        tf("oneclient.microsoft_java.offer.body", &[&closing]),
+        tf(body, &[&closing]),
     )
     .option(
         Choice::new(

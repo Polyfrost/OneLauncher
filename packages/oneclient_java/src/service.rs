@@ -476,6 +476,10 @@ impl JavaService {
             }
         }
 
+        if !oneclient_net::status::current().online {
+            return None;
+        }
+
         match self
             .download_for_arches(major, &[HostTarget::native().arch], true, progress)
             .await
@@ -483,7 +487,9 @@ impl JavaService {
             Ok(runtime) => Some(runtime),
             Err(err) => {
                 tracing::info!(major, "keeping the emulated Java runtime: {err}");
-                UNAVAILABLE.lock().unwrap().insert(major);
+                if matches!(err, JavaError::PackageNotFound { .. }) {
+                    UNAVAILABLE.lock().unwrap().insert(major);
+                }
                 None
             }
         }

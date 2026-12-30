@@ -1,3 +1,4 @@
+use std::rc::Rc;
 use std::time::Duration;
 
 use freya::animation::{
@@ -210,6 +211,13 @@ impl Component for Browser {
     }
 }
 
+#[derive(Clone, PartialEq)]
+struct SearchKey {
+    filters: String,
+    text: String,
+    page: usize,
+}
+
 #[derive(PartialEq)]
 struct BrowserBody {
     cluster_id: i64,
@@ -312,11 +320,12 @@ impl Component for BrowserBody {
         let mut page_state = page;
         // Normalised like the search key so a query differing only by a space does not reset the page
         let sort_by = *sort.read();
-        let signature = format!(
-            "{provider_id:?}|{}|{compat}|{}|{sort_by:?}|{picked_loader:?}|{picked_side:?}|{overridden:?}",
-            normalize_query(&debounced_query.read()).to_lowercase(),
+        let text = normalize_query(&debounced_query.read());
+        let filters = format!(
+            "{provider_id:?}|{compat}|{}|{sort_by:?}|{picked_loader:?}|{picked_side:?}|{overridden:?}",
             cats.join(",")
         );
+        let signature = format!("{}|{filters}", text.to_lowercase());
         let mut last_signature = use_state(|| signature.clone());
         if *last_signature.peek() != signature {
             last_signature.set(signature);
@@ -350,10 +359,42 @@ impl Component for BrowserBody {
             installed
         };
 
-        let packages = search_items(&search);
+        let mut packages = Rc::new(search_items(&search));
         let total = search_total(&search);
         let pending = search_pending(&search);
         let current_page = *page.read();
+
+        let search_key = SearchKey {
+            filters,
+            text,
+            page: current_page,
+        };
+        let mut fades = use_state(|| 0u64);
+        let mut last_key = use_state(|| search_key.clone());
+        if *last_key.peek() != search_key {
+            let previous = last_key.peek().clone();
+            last_key.set(search_key.clone());
+            if previous.text == search_key.text && previous.page != search_key.page {
+                *fades.write() += 1;
+            }
+        }
+
+        // Editing the text keeps the last results up until the new ones arrive
+        let mut settled = use_state(|| None::<(SearchKey, Rc<Vec<ProjectSummary>>)>);
+        let mut loading = pending;
+        if pending {
+            if let Some((key, items)) = &*settled.peek()
+                && key.filters == search_key.filters
+                && (key.text != search_key.text || key.page == search_key.page)
+            {
+                packages = items.clone();
+                loading = false;
+            }
+        } else if packages.is_empty() {
+            settled.set_if_modified(None);
+        } else if settled.peek().as_ref().map(|(key, _)| key) != Some(&search_key) {
+            settled.set(Some((search_key, packages.clone())));
+        }
 
         // A page switch reports no total until it settles holding the last count keeps the pager in place
         let live_pages = (total > 0).then(|| total.div_ceil(BROWSE_PAGE_SIZE).max(1));
@@ -377,7 +418,7 @@ impl Component for BrowserBody {
             GRID_SPACING,
         );
 
-        let fade_dep = (current_page, packages.is_empty(), pending, mode);
+        let fade_dep = (*fades.peek(), packages.is_empty(), loading, mode);
         let fade = use_animation_with_dependencies(&fade_dep, |conf, _| {
             conf.on_creation(OnCreation::Run);
             conf.on_change(OnChange::Rerun);
@@ -432,7 +473,7 @@ impl Component for BrowserBody {
                     .into_element()
                 }),
             }
-        } else if pending {
+        } else if loading {
             match mode {
                 ViewLayout::Grid => {
                     let rows = BROWSE_PAGE_SIZE.div_ceil(cols);

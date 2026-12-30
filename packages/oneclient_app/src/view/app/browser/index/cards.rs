@@ -70,6 +70,7 @@ pub(super) fn grid_row(
             row.into_iter()
                 .zip(installed)
                 .map(move |(item, installed)| {
+                    let key = (item.provider, item.id.clone());
                     PackageCard::new(
                         item,
                         cluster_id,
@@ -78,6 +79,7 @@ pub(super) fn grid_row(
                         add_to_cluster,
                         search_override.clone(),
                     )
+                    .key(key)
                     .into_element()
                 }),
         )
@@ -113,6 +115,7 @@ struct PackageCard {
     installed: Option<CardInstalled>,
     add_to_cluster: bool,
     search_override: Option<SearchOverride>,
+    key: DiffKey,
 }
 
 impl PackageCard {
@@ -131,7 +134,14 @@ impl PackageCard {
             installed,
             add_to_cluster,
             search_override,
+            key: DiffKey::None,
         }
+    }
+}
+
+impl KeyExt for PackageCard {
+    fn key_mut(&mut self) -> &mut DiffKey {
+        &mut self.key
     }
 }
 
@@ -254,6 +264,10 @@ impl Component for PackageCard {
                     )),
             )
     }
+
+    fn render_key(&self) -> DiffKey {
+        self.key.clone().or(self.default_key())
+    }
 }
 
 pub(super) fn list_row(
@@ -264,6 +278,7 @@ pub(super) fn list_row(
     add_to_cluster: bool,
     search_override: Option<SearchOverride>,
 ) -> impl IntoElement {
+    let key = (item.provider, item.id.clone());
     ListRow {
         installed: installed_for(installed, &item, cluster_id),
         item,
@@ -271,7 +286,9 @@ pub(super) fn list_row(
         package_type: package_type.to_string(),
         add_to_cluster,
         search_override,
+        key: DiffKey::None,
     }
+    .key(key)
 }
 
 #[derive(PartialEq)]
@@ -282,6 +299,13 @@ struct ListRow {
     installed: Option<CardInstalled>,
     add_to_cluster: bool,
     search_override: Option<SearchOverride>,
+    key: DiffKey,
+}
+
+impl KeyExt for ListRow {
+    fn key_mut(&mut self) -> &mut DiffKey {
+        &mut self.key
+    }
 }
 
 impl Component for ListRow {
@@ -375,6 +399,10 @@ impl Component for ListRow {
                 self.add_to_cluster,
                 self.search_override.clone(),
             ))
+    }
+
+    fn render_key(&self) -> DiffKey {
+        self.key.clone().or(self.default_key())
     }
 }
 

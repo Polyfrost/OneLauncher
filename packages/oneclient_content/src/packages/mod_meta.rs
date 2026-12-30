@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
-use super::version::{Predicate, Version, maven_range, maven_version};
+use super::mod_version::{Predicate, Version, maven_range, maven_version};
 
 pub type Ranges = BTreeMap<String, Vec<Predicate>>;
 
@@ -20,7 +20,7 @@ pub struct ModMeta {
 }
 
 impl ModMeta {
-    pub(super) fn library(file_name: &str) -> Self {
+    pub fn library(file_name: &str) -> Self {
         let stem = file_name
             .trim_end_matches(".disabled")
             .trim_end_matches(".jar");

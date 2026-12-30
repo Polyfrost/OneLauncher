@@ -1,7 +1,5 @@
 mod imcs;
-mod meta;
 mod resolve;
-mod version;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -28,6 +26,8 @@ use crate::game::diagnosis::{LogFindings, MissingDependency, MissingTarget, cras
 use crate::state::LauncherState;
 use imcs::{Outcome, Plan, State, Test};
 pub use imcs::PlanKind as BisectPlanKind;
+use oneclient_content::packages::{mod_meta as meta, mod_version as version};
+
 use meta::{ClassIndex, ModMeta};
 use resolve::{Catalog, Set};
 use version::Predicate;

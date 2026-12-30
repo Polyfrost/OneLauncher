@@ -4,6 +4,7 @@ mod manager;
 mod manifest;
 mod optional;
 pub(crate) mod overrides;
+pub(crate) mod pack_copies;
 pub(crate) mod polymrpack;
 mod types;
 mod updates;

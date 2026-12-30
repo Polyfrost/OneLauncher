@@ -96,6 +96,7 @@ pub async fn install_modpack(
     ctx: &ContentCtx,
 ) -> ContentResult<ModpackInstallReport> {
     let _mutation = crate::packages::package_mutation_guard().await;
+    crate::bundles::pack_copies::undo_swaps(cluster_id, ctx).await?;
     let contents = &manifest.contents;
     let cluster = PackageStore::get_cluster(cluster_id, ctx).await?;
     let root = paths::cluster_game_dir(&cluster.folder_name, cluster.is_isolated())?;

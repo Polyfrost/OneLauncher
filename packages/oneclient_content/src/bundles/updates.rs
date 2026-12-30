@@ -26,11 +26,12 @@ use crate::bundles::install::{
     bundle_cluster, cached_bundle_version, decline_unasked_skyblock, detach_artifact,
     disable_was_deliberate, external_ids_by_sha1, find_override, find_user_suppression,
     heal_bundle_activity, heal_restores, hidden_flags, install_package_from_bundle,
-    outdated_user_copies, overrides_outside_declined, prefetch_bundle_file,
+    outdated_copies, overrides_outside_declined, prefetch_bundle_file,
     remove_artifact_from_cluster, resolve_bundle_versions, set_artifact_enabled_to, takes_bundle,
 };
 use crate::bundles::manager::BundlesManager;
 use crate::bundles::overrides;
+use crate::bundles::pack_copies::{drop_clashing_swaps, is_pack_bundle, restore_pack_copies};
 use crate::bundles::types::{
     ApplyBundleUpdatesResult, BundleArchive, BundleFile, BundleFileKind, BundleOptionalPackage,
     BundlePackageAddition, BundlePackageRemoval, BundlePackageUpdate, BundleUpdateCheckResult,
@@ -38,7 +39,7 @@ use crate::bundles::types::{
 };
 use crate::ctx::ContentCtx;
 use crate::error::{ContentError, ContentResult};
-use crate::modpacks::{MODPACK_BUNDLE_NAME, is_imported_bundle};
+use crate::modpacks::is_imported_bundle;
 use crate::packages::store::{DownloadMeta, OldVersions, PackageStore};
 use crate::packages::types::LinkedArtifactInfo;
 use oneclient_common::domain::{ContentType, GameLoader, ProviderId};
@@ -216,7 +217,7 @@ pub async fn check_bundle_updates(
         .await?;
     follow_version_move(&cluster, &archives, ctx).await?;
     let overrides = bundle_dao::list_overrides(&ctx.db, cluster_id).await?;
-    let outdated = outdated_user_copies(cluster_id, &archives, &archives, false, ctx).await?;
+    let outdated = outdated_copies(cluster_id, &archives, None, ctx).await?;
     check_bundle_updates_inner(cluster_id, &archives, ctx, &overrides, &outdated).await
 }
 
@@ -492,7 +493,7 @@ async fn check_bundle_updates_inner(
         let Some(bundle_name) = &bundle_pkg.bundle_name else {
             continue;
         };
-        if bundle_name == MODPACK_BUNDLE_NAME || is_imported_bundle(bundle_name) {
+        if is_pack_bundle(Some(bundle_name)) {
             continue;
         }
 
@@ -621,8 +622,8 @@ async fn check_bundle_updates_inner(
     let live_or_tracked: Vec<_> = all_linked
         .iter()
         .filter(|item| {
-            (item.enabled && !outdated.contains(&item.hash))
-                || tracked_hashes.contains(item.hash.as_str())
+            !outdated.contains(&item.hash)
+                && (item.enabled || tracked_hashes.contains(item.hash.as_str()))
         })
         .collect();
     let (live_managed_keys, _) = installed_bundle_keys(ctx, live_or_tracked).await?;
@@ -805,6 +806,12 @@ pub(crate) fn past(deadline: Option<Instant>) -> bool {
     deadline.is_some_and(|deadline| Instant::now() >= deadline)
 }
 
+pub(crate) fn time_left(deadline: Option<Instant>) -> Duration {
+    deadline.map_or(Duration::MAX, |deadline| {
+        deadline.saturating_duration_since(Instant::now())
+    })
+}
+
 /// The caller owns `session`'s lifetime
 /// sharing one across clusters makes a batch surface as a single notification
 #[tracing::instrument(skip(bundles, ctx, session))]
@@ -842,10 +849,10 @@ pub async fn apply_bundle_updates_with(
     // read as healthy and be left untouched
     heal_bundle_activity(cluster_id, archives, ctx).await?;
     decline_unasked_skyblock(&cluster, archives, ctx).await?;
-    let outdated = outdated_user_copies(cluster_id, archives, archives, false, ctx).await?;
+    let outdated = outdated_copies(cluster_id, archives, deadline, ctx).await?;
 
     let overrides = bundle_dao::list_overrides(&ctx.db, cluster_id).await?;
-    let check =
+    let mut check =
         check_bundle_updates_inner(cluster_id, archives, ctx, &overrides, &outdated).await?;
     let suppressing = overrides_outside_declined(cluster_id, archives, overrides, ctx).await?;
 
@@ -951,6 +958,8 @@ pub async fn apply_bundle_updates_with(
         );
         return Ok(result);
     }
+
+    drop_clashing_swaps(cluster_id, &mut check, &outdated, archives, deadline, ctx).await?;
 
     let on_before: HashSet<String> = if has_downloads {
         PackageStore::list_linked_artifacts(cluster_id, ctx)
@@ -1065,6 +1074,8 @@ pub async fn apply_bundle_updates_with(
             }
         }
     }
+
+    restore_pack_copies(cluster_id, ctx).await?;
 
     let applied_something =
         !result.updates_applied.is_empty() || !result.additions_applied.is_empty();

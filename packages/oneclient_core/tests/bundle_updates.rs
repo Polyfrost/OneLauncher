@@ -1,18 +1,26 @@
 // The install futures these tests await are deeper than the default layout limit
 #![recursion_limit = "256"]
 
+mod common;
+
 use std::collections::{HashMap, HashSet};
+use std::future::pending;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
 
 use oneclient_common::domain::{ContentType, GameLoader, PackageUpdateMode, ProviderId};
-use oneclient_content::ContentCtx;
 use oneclient_content::bundles::{
     BundleFile, BundleFileKind, BundleFileType, BundleManifest, check_bundle_updates,
     get_bundles_with_update_status, install_cluster_bundles, on_user_disable_artifact,
     on_user_enable_artifact, on_user_remove_artifact, remove_artifact_from_cluster,
     set_bundle_package_enabled, set_bundle_package_removed, wanted_bundle_files,
 };
+use oneclient_content::packages::{
+    FileIdentity, InstalledPackage, PackageProvider, Page, ProjectDetail, ProjectSummary,
+    SearchFilters, VersionDetail, VersionLookup, VersionSummary,
+};
+use oneclient_content::{ContentCtx, ContentResult};
 use oneclient_core::LauncherState;
 use oneclient_core::clusters::{
     ClusterUpdate, CreateClusterOptions, set_loader_update_policy, set_loader_version,
@@ -5468,4 +5476,531 @@ async fn launch_refills_a_retired_version_from_its_last_bundles() {
         .await
         .unwrap();
     assert!(check.removals_available.is_empty());
+}
+
+const PACK: &str = "modpack";
+const PACK_DATE: &str = "2026-03-01T00:00:00+00:00";
+const BUNDLE_DATE: &str = "2026-12-01T00:00:00+00:00";
+
+type FabricMod<'a> = (&'a str, &'a str, Option<&'a str>);
+
+fn shipped(id: &str, version: &str, hash: &str) -> BundleFile {
+    BundleFile {
+        path: format!("mods/{id}-{version}.jar"),
+        kind: BundleFileKind::Managed {
+            provider: ProviderId::Modrinth,
+            project_id: id.to_string(),
+            version_id: version.replace('.', ""),
+            sha1: hash.to_string(),
+        },
+        ..managed_file(true)
+    }
+}
+
+struct PackInstance {
+    state: Arc<LauncherState>,
+    cluster_id: i64,
+    bundles: Vec<(String, Vec<BundleFile>)>,
+    hashes: HashMap<String, String>,
+}
+
+impl PackInstance {
+    async fn new(pack: &[FabricMod<'_>], bundles: &[&[FabricMod<'_>]]) -> Self {
+        let state = oneclient_core::dev::ephemeral_state().await.unwrap();
+        let global = state.settings.read().global_game_settings.clone();
+        let options = CreateClusterOptions::new("Imported Pack", MC_VERSION, GameLoader::Fabric)
+            .kind(oneclient_db::models::ClusterKind::Modded);
+        let cluster_id = state.clusters.create(&global, options).await.unwrap().id;
+        state.clusters.set_takes_bundles(cluster_id).await.unwrap();
+        let mut instance = Self {
+            state,
+            cluster_id,
+            bundles: Vec::new(),
+            hashes: HashMap::new(),
+        };
+
+        for &(id, version, sodium) in pack {
+            let hash = instance.cache(id, version, sodium, PACK_DATE).await;
+            let db = &instance.state.services.db;
+            artifact_dao::link_cluster_artifact(
+                db,
+                cluster_id,
+                &hash,
+                &format!("{id}-{version}.jar"),
+            )
+            .await
+            .unwrap();
+            let version_id = version.replace('.', "");
+            bundle_dao::track_bundle_artifact(db, cluster_id, &hash, PACK, &version_id, id)
+                .await
+                .unwrap();
+        }
+        for mods in bundles {
+            let mut files = Vec::new();
+            for &(id, version, sodium) in *mods {
+                let hash = instance.cache(id, version, sodium, BUNDLE_DATE).await;
+                files.push(shipped(id, version, &hash));
+            }
+            let name = format!(
+                "{} {}",
+                files[0].path.replace('/', " "),
+                uuid::Uuid::new_v4()
+            );
+            seed_bundle_with_pack(&instance.state, named_manifest(&name, files.clone())).await;
+            instance.bundles.push((name, files));
+        }
+        instance
+    }
+
+    async fn cache(
+        &mut self,
+        id: &str,
+        version: &str,
+        sodium: Option<&str>,
+        published: &str,
+    ) -> String {
+        let scratch = polyio::tempdir().await.unwrap();
+        let jar = scratch.dir_path().join(format!("{id}-{version}.jar"));
+        let depends = sodium.map_or(
+            serde_json::json!({}),
+            |v| serde_json::json!({ "sodium": v }),
+        );
+        let fabric = serde_json::json!({ "id": id, "version": version, "depends": depends });
+        let unique = scratch.dir_path().display().to_string();
+        common::write_archive(
+            &jar,
+            vec![
+                ("fabric.mod.json", serde_json::to_vec(&fabric).unwrap()),
+                ("unique.txt", unique.into_bytes()),
+            ],
+        )
+        .await;
+        let row = oneclient_content::packages::store::cache_local_file(
+            &jar,
+            ContentType::Mod,
+            &self.state.services.content(),
+        )
+        .await
+        .unwrap();
+        artifact_dao::upsert_provider_release(
+            &self.state.services.db,
+            ProviderId::Modrinth as i64,
+            id,
+            &version.replace('.', ""),
+            &row.hash,
+            id,
+            version,
+            Some(published),
+            &format!("[\"{MC_VERSION}\"]"),
+            "[\"fabric\"]",
+        )
+        .await
+        .unwrap();
+        self.hashes
+            .insert(format!("{id} {version}"), row.hash.clone());
+        row.hash
+    }
+
+    async fn update(&self) {
+        let ctx = self.state.services.content();
+        let bundles = self.state.bundles.as_ref();
+        let result =
+            oneclient_content::bundles::apply_bundle_updates(self.cluster_id, bundles, &ctx, None)
+                .await
+                .unwrap();
+        assert_eq!(result.failures().count(), 0, "{result:?}");
+        install_cluster_bundles(self.cluster_id, bundles, None, &ctx, None)
+            .await
+            .unwrap();
+    }
+
+    async fn ship(&self, name: &str, files: Vec<BundleFile>) {
+        seed_bundle_with_pack(&self.state, named_manifest(name, files)).await;
+        self.update().await;
+    }
+
+    async fn remove(&self, key: &str) {
+        let ctx = self.state.services.content();
+        on_user_remove_artifact(self.cluster_id, &self.hashes[key], &ctx)
+            .await
+            .unwrap();
+    }
+
+    async fn switch(&self, key: &str, on: bool) {
+        oneclient_core::set_artifact_enabled_to(
+            self.cluster_id,
+            &self.hashes[key],
+            on,
+            &self.state.services.content(),
+        )
+        .await
+        .unwrap();
+    }
+
+    async fn on(&self) -> Vec<&str> {
+        let mut on = Vec::new();
+        for (key, hash) in &self.hashes {
+            let link =
+                artifact_dao::get_cluster_artifact(&self.state.services.db, self.cluster_id, hash)
+                    .await
+                    .unwrap();
+            if link.is_some_and(|link| link.enabled != 0) {
+                on.push(key.as_str());
+            }
+        }
+        on.sort_unstable();
+        on
+    }
+}
+
+const OLD_SODIUM: FabricMod = ("sodium", "0.9.3", None);
+const NEW_SODIUM: FabricMod = ("sodium", "0.9.4", None);
+const OLD_EXTRA: FabricMod = ("extra", "0.9.4", Some("0.9.3"));
+const NEW_EXTRA: FabricMod = ("extra", "0.9.7", Some("0.9.4"));
+
+#[tokio::test]
+async fn mods_pinning_each_other_leave_the_pack_together_across_bundles() {
+    let pack = PackInstance::new(&[OLD_SODIUM, OLD_EXTRA], &[&[NEW_SODIUM], &[NEW_EXTRA]]).await;
+    pack.update().await;
+    assert_eq!(pack.on().await, ["extra 0.9.7", "sodium 0.9.4"]);
+    pack.update().await;
+    assert_eq!(pack.on().await, ["extra 0.9.7", "sodium 0.9.4"]);
+}
+
+#[tokio::test]
+async fn replacing_a_pack_copy_deletes_no_file() {
+    let pack = PackInstance::new(&[OLD_SODIUM], &[&[NEW_SODIUM]]).await;
+    let db = &pack.state.services.db;
+    let hash = &pack.hashes["sodium 0.9.3"];
+    let row = artifact_dao::get_artifact_by_hash(db, hash)
+        .await
+        .unwrap()
+        .unwrap();
+    let cached = oneclient_content::packages::store::artifact_absolute_path(&row.path).unwrap();
+    let cluster = pack.state.clusters.get(pack.cluster_id).await.unwrap();
+    let game_dir =
+        oneclient_common::paths::cluster_game_dir(&cluster.folder_name, cluster.is_isolated())
+            .unwrap();
+    let own = ["mods/my-own.jar", "config/sodium-options.json"].map(|rel| game_dir.join(rel));
+    for path in &own {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, "mine").unwrap();
+    }
+
+    pack.update().await;
+
+    let link = artifact_dao::get_cluster_artifact(db, pack.cluster_id, hash)
+        .await
+        .unwrap()
+        .expect("the pack still lists its copy");
+    assert_eq!(link.enabled, 0);
+    assert!(cached.exists());
+    for path in &own {
+        assert_eq!(std::fs::read_to_string(path).unwrap(), "mine");
+    }
+}
+
+#[tokio::test]
+async fn a_pack_mod_pinning_the_old_version_keeps_the_pack_copies() {
+    let pinned = ("pinned", "1.0.0", Some("0.9.3"));
+    let pack = PackInstance::new(
+        &[OLD_SODIUM, OLD_EXTRA, pinned],
+        &[&[NEW_SODIUM, NEW_EXTRA]],
+    )
+    .await;
+    pack.update().await;
+    assert_eq!(
+        pack.on().await,
+        ["extra 0.9.4", "pinned 1.0.0", "sodium 0.9.3"]
+    );
+
+    let check = check_bundle_updates(
+        pack.cluster_id,
+        pack.state.bundles.as_ref(),
+        &pack.state.services.content(),
+    )
+    .await
+    .unwrap();
+    assert!(check.additions_available.is_empty(), "decided once");
+}
+
+#[tokio::test]
+async fn a_pack_copy_that_is_newer_or_switched_off_is_left_alone() {
+    let mut pack = PackInstance::new(&[OLD_EXTRA], &[&[NEW_SODIUM, NEW_EXTRA]]).await;
+    pack.switch("extra 0.9.4", false).await;
+    pack.update().await;
+    assert_eq!(pack.on().await, ["sodium 0.9.4"]);
+
+    pack = PackInstance::new(&[OLD_SODIUM], &[&[("sodium", "0.9.2", None)]]).await;
+    let newer = "2027-01-01T00:00:00+00:00";
+    sqlx::query("UPDATE provider_releases SET published_at = ? WHERE hash = ?")
+        .bind(newer)
+        .bind(&pack.hashes["sodium 0.9.3"])
+        .execute(&pack.state.services.db)
+        .await
+        .unwrap();
+    pack.update().await;
+    assert_eq!(pack.on().await, ["sodium 0.9.3"]);
+}
+
+#[tokio::test]
+async fn switching_off_a_replaced_mod_and_its_dependents_leaves_every_copy_off() {
+    let pack = PackInstance::new(&[OLD_SODIUM, OLD_EXTRA], &[&[NEW_SODIUM, NEW_EXTRA]]).await;
+    pack.update().await;
+    let both = ["sodium 0.9.4", "extra 0.9.7"].map(|key| pack.hashes[key].clone());
+    let ctx = pack.state.services.content();
+    oneclient_core::apply_disable(pack.cluster_id, &both, &[], &ctx)
+        .await
+        .unwrap();
+    assert!(pack.on().await.is_empty());
+    pack.update().await;
+    assert!(pack.on().await.is_empty());
+
+    pack.switch("sodium 0.9.3", true).await;
+    pack.update().await;
+    assert_eq!(pack.on().await, ["sodium 0.9.3"]);
+    pack.switch("sodium 0.9.4", true).await;
+    assert_eq!(pack.on().await, ["sodium 0.9.4"]);
+}
+
+struct Stalled;
+
+#[async_trait::async_trait]
+impl PackageProvider for Stalled {
+    fn id(&self) -> ProviderId {
+        ProviderId::Modrinth
+    }
+    async fn search(
+        &self,
+        _: &SearchFilters,
+        _: &ContentCtx,
+    ) -> ContentResult<Page<ProjectSummary>> {
+        pending().await
+    }
+    async fn get_project(&self, _: &str, _: &ContentCtx) -> ContentResult<ProjectDetail> {
+        pending().await
+    }
+    async fn get_projects(
+        &self,
+        _: &[String],
+        _: &ContentCtx,
+    ) -> ContentResult<Vec<ProjectDetail>> {
+        pending().await
+    }
+    async fn list_versions(
+        &self,
+        _: &str,
+        _: Option<&str>,
+        _: Option<GameLoader>,
+        _: usize,
+        _: usize,
+        _: &ContentCtx,
+    ) -> ContentResult<Page<VersionSummary>> {
+        pending().await
+    }
+    async fn get_version(&self, _: &str, _: &str, _: &ContentCtx) -> ContentResult<VersionDetail> {
+        pending().await
+    }
+    async fn get_versions(
+        &self,
+        _: &[String],
+        _: &ContentCtx,
+    ) -> ContentResult<Vec<VersionDetail>> {
+        pending().await
+    }
+    async fn lookup_versions(
+        &self,
+        _: &[FileIdentity],
+        _: &ContentCtx,
+    ) -> ContentResult<VersionLookup> {
+        pending().await
+    }
+    async fn latest_for_game_version(
+        &self,
+        _: &[InstalledPackage],
+        _: &str,
+        _: GameLoader,
+        _: &ContentCtx,
+    ) -> ContentResult<HashMap<String, VersionDetail>> {
+        pending().await
+    }
+}
+
+#[tokio::test]
+async fn a_slow_provider_keeps_the_pack_copy_and_holds_nothing_else_up() {
+    let polydium = ("polydium", "1.0.0", None);
+    let pack = PackInstance::new(&[OLD_SODIUM], &[&[polydium, NEW_SODIUM]]).await;
+    sqlx::query("DELETE FROM provider_releases WHERE hash = ?")
+        .bind(&pack.hashes["sodium 0.9.4"])
+        .execute(&pack.state.services.db)
+        .await
+        .unwrap();
+    let mut ctx = pack.state.services.content();
+    ctx.providers.register(Arc::new(Stalled));
+
+    let started = Instant::now();
+    let bundles = pack.state.bundles.as_ref();
+    let deadline = Some(started + Duration::from_secs(60));
+    oneclient_content::bundles::apply_bundle_updates(pack.cluster_id, bundles, &ctx, deadline)
+        .await
+        .unwrap();
+    assert!(started.elapsed() < Duration::from_secs(30));
+    assert_eq!(pack.on().await, ["polydium 1.0.0", "sodium 0.9.3"]);
+}
+
+#[tokio::test]
+async fn the_pack_copy_comes_back_when_the_bundles_is_gone() {
+    for case in ["declined", "dropped"] {
+        let polydium = ("polydium", "1.0.0", None);
+        let pack = PackInstance::new(&[OLD_SODIUM], &[&[polydium, NEW_SODIUM]]).await;
+        pack.update().await;
+        assert_eq!(pack.on().await, ["polydium 1.0.0", "sodium 0.9.4"]);
+
+        let ctx = pack.state.services.content();
+        let (name, files) = &pack.bundles[0];
+        match case {
+            "declined" => {
+                let choices = [(name.clone(), false)];
+                oneclient_content::bundles::set_bundle_choices(pack.cluster_id, &choices, &ctx)
+                    .await
+                    .unwrap();
+            }
+            _ => pack.ship(name, files[..1].to_vec()).await,
+        }
+        assert!(pack.on().await.contains(&"sodium 0.9.3"), "{case}");
+        assert!(!pack.on().await.contains(&"sodium 0.9.4"), "{case}");
+    }
+}
+
+#[tokio::test]
+async fn a_mod_the_user_removed_does_not_bring_the_pack_copy_back() {
+    for removed in [
+        &["extra 0.9.7"][..],
+        &["sodium 0.9.4", "extra 0.9.7"],
+        &["extra 0.9.7", "sodium 0.9.4"],
+    ] {
+        for switched_off in [false, true] {
+            let pack =
+                PackInstance::new(&[OLD_SODIUM, OLD_EXTRA], &[&[NEW_SODIUM, NEW_EXTRA]]).await;
+            pack.update().await;
+            for key in removed {
+                if switched_off {
+                    pack.switch(key, false).await;
+                }
+                pack.remove(key).await;
+            }
+            let left: &[&str] = if removed.len() == 1 {
+                &["sodium 0.9.4"]
+            } else {
+                &[]
+            };
+            assert_eq!(pack.on().await, left, "{removed:?}");
+            pack.update().await;
+            assert_eq!(pack.on().await, left, "{removed:?} after an update");
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_pack_copy_only_comes_back_when_it_fits() {
+    let pack = PackInstance::new(&[OLD_SODIUM, OLD_EXTRA], &[&[NEW_SODIUM, NEW_EXTRA]]).await;
+    pack.update().await;
+    let (name, files) = &pack.bundles[0];
+    pack.ship(name, files[..1].to_vec()).await;
+    assert_eq!(pack.on().await, ["sodium 0.9.4"]);
+
+    let pack = PackInstance::new(&[OLD_SODIUM, OLD_EXTRA], &[&[NEW_SODIUM, NEW_EXTRA]]).await;
+    pack.update().await;
+    let (name, _) = &pack.bundles[0];
+    let choices = [(name.clone(), false)];
+    let ctx = pack.state.services.content();
+    oneclient_content::bundles::set_bundle_choices(pack.cluster_id, &choices, &ctx)
+        .await
+        .unwrap();
+    assert_eq!(pack.on().await, ["extra 0.9.4", "sodium 0.9.3"]);
+}
+
+#[tokio::test]
+async fn a_clash_is_checked_again_once_the_mods_change() {
+    let pinned = ("pinned", "1.0.0", Some("0.9.3"));
+    let pack = PackInstance::new(&[OLD_SODIUM, pinned], &[&[NEW_SODIUM]]).await;
+    pack.update().await;
+    assert_eq!(pack.on().await, ["pinned 1.0.0", "sodium 0.9.3"]);
+    pack.switch("pinned 1.0.0", false).await;
+    pack.update().await;
+    assert_eq!(pack.on().await, ["sodium 0.9.4"]);
+
+    let mut pack = PackInstance::new(&[OLD_SODIUM, OLD_EXTRA], &[&[NEW_SODIUM]]).await;
+    pack.update().await;
+    assert_eq!(pack.on().await, ["extra 0.9.4", "sodium 0.9.3"]);
+    let (id, version, sodium) = NEW_EXTRA;
+    let hash = pack.cache(id, version, sodium, BUNDLE_DATE).await;
+    let name = format!("Second {}", uuid::Uuid::new_v4());
+    pack.ship(&name, vec![shipped(id, version, &hash)]).await;
+    assert_eq!(pack.on().await, ["extra 0.9.7", "sodium 0.9.4"]);
+}
+
+#[tokio::test]
+async fn a_pack_copy_the_user_picked_stays_through_bundle_updates() {
+    let mut pack = PackInstance::new(&[OLD_SODIUM], &[&[NEW_SODIUM]]).await;
+    pack.update().await;
+    pack.switch("sodium 0.9.4", false).await;
+    pack.switch("sodium 0.9.3", true).await;
+    assert_eq!(pack.on().await, ["sodium 0.9.3"]);
+
+    let hash = pack.cache("sodium", "0.9.5", None, BUNDLE_DATE).await;
+    let name = pack.bundles[0].0.clone();
+    pack.ship(&name, vec![shipped("sodium", "0.9.5", &hash)])
+        .await;
+    assert_eq!(pack.on().await, ["sodium 0.9.3"]);
+    pack.switch("sodium 0.9.5", true).await;
+    assert_eq!(pack.on().await, ["sodium 0.9.5"]);
+}
+
+#[tokio::test]
+async fn updating_the_pack_decides_again() {
+    for (published, expected) in [
+        (PACK_DATE, "sodium 0.9.4"),
+        ("2027-01-01T00:00:00+00:00", "sodium 0.9.5"),
+    ] {
+        let mut pack = PackInstance::new(&[OLD_SODIUM], &[&[NEW_SODIUM]]).await;
+        pack.update().await;
+        let other = cluster_with_tracked_mod(&pack.state).await;
+        let bundled = &pack.hashes["sodium 0.9.4"];
+        artifact_dao::link_cluster_artifact(&pack.state.services.db, other, bundled, "s.jar")
+            .await
+            .unwrap();
+        let hash = pack.cache("sodium", "0.9.5", None, published).await;
+        let scratch = polyio::tempdir().await.unwrap();
+        let archive = scratch.dir_path().join("pack.mrpack");
+        common::write_archive(&archive, vec![("modrinth.index.json", b"{}".to_vec())]).await;
+        let manifest = oneclient_content::modpacks::ModpackManifest {
+            name: "Pack".to_string(),
+            version: "2".to_string(),
+            summary: None,
+            mc_version: MC_VERSION.to_string(),
+            loader: GameLoader::Fabric,
+            loader_version: None,
+            contents: oneclient_content::modpacks::ModpackContents {
+                files: vec![shipped("sodium", "0.9.5", &hash)],
+                ..Default::default()
+            },
+            override_prefixes: Vec::new(),
+        };
+        let report = oneclient_content::modpacks::install_modpack(
+            &archive,
+            None,
+            &manifest,
+            pack.cluster_id,
+            PACK,
+            None,
+            &pack.state.services.content(),
+        )
+        .await
+        .unwrap();
+        assert!(report.failed.is_empty(), "{:?}", report.failed);
+        assert_eq!(pack.on().await, ["sodium 0.9.5"]);
+        pack.update().await;
+        assert_eq!(pack.on().await, [expected]);
+    }
 }

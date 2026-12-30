@@ -1,7 +1,3 @@
-//! Older copies of bundled mods that a modpack brought. A bundle's newer build
-//! goes in next to the pack's copy, which is only ever switched off, so it can
-//! take over again once no bundle ships the mod.
-
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::time::{Duration, Instant};
@@ -26,7 +22,6 @@ use crate::packages::store::PackageStore;
 use crate::packages::types::LinkedArtifactInfo;
 use oneclient_common::domain::ContentType;
 
-/// Launches, checks and the user can all change the record at the same time
 static RECORD: Mutex<()> = Mutex::const_new(());
 
 const PIN_CHECK_BUDGET: Duration = Duration::from_secs(5);
@@ -34,15 +29,11 @@ const PIN_CHECK_BUDGET: Duration = Duration::from_secs(5);
 #[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub(crate) struct PackSwaps {
-    /// Projects whose pack copy gave way to a bundle's build
     pub(crate) swapped: BTreeSet<String>,
-    /// Pack copies no older than the bundle version each is listed with
     pub(crate) kept: BTreeSet<(String, String)>,
     clashes: Clashes,
 }
 
-/// Pack copies whose replacement does not fit the other mods, each with the
-/// bundle version. Holds until the instance `seen` changes
 #[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 struct Clashes {
@@ -74,7 +65,6 @@ impl PackSwaps {
         Ok(())
     }
 
-    /// [`Self::load`] without the clashes that have to be checked again
     pub(crate) async fn load_current(
         cluster_id: i64,
         archives: &[BundleArchive],
@@ -95,7 +85,6 @@ impl PackSwaps {
     }
 }
 
-/// Changes with the mods that are on, the bundles taken and the builds they ship
 async fn seen(cluster_id: i64, archives: &[BundleArchive], ctx: &ContentCtx) -> ContentResult<u64> {
     let mut on: Vec<String> = PackageStore::list_linked_artifacts(cluster_id, ctx)
         .await?
@@ -128,9 +117,6 @@ struct Swap {
     new: Option<ModMeta>,
 }
 
-/// Takes the additions out of `check` that would replace a pack's copy but do
-/// not fit the other mods, or all of those when `deadline` comes first. The
-/// files must be in the package cache already.
 pub(crate) async fn drop_clashing_swaps(
     cluster_id: i64,
     check: &mut BundleUpdateCheckResult,
@@ -149,7 +135,6 @@ pub(crate) async fn drop_clashing_swaps(
         return Ok(());
     }
     let linked = PackageStore::list_linked_artifacts(cluster_id, ctx).await?;
-    // The pack copies each addition would replace, with its version
     let mut replaced: HashMap<String, Vec<(String, String)>> = HashMap::new();
     for addition in &check.additions_available {
         let BundleFileKind::Managed {
@@ -221,7 +206,6 @@ pub(crate) async fn drop_clashing_swaps(
     .await
 }
 
-/// Every bundle is looked at together, so mods that pin each other move together
 async fn clashing_swaps(
     check: &BundleUpdateCheckResult,
     linked: &[LinkedArtifactInfo],
@@ -271,7 +255,6 @@ async fn clashing_swaps(
     settle_clashes(swaps, staying)
 }
 
-/// The swaps that cannot go ahead, until the rest fit each other and `staying`
 fn settle_clashes(mut swaps: Vec<Swap>, mut staying: Vec<ModMeta>) -> HashSet<String> {
     let mut clashing = HashSet::new();
     while let Some(index) = first_clash(&swaps, &staying) {
@@ -299,7 +282,6 @@ fn first_clash(swaps: &[Swap], staying: &[ModMeta]) -> Option<usize> {
     })
 }
 
-/// Whether `meta` declares that it cannot run next to `other`
 fn rejects(meta: &ModMeta, other: &ModMeta) -> bool {
     std::iter::once(&other.id).chain(&other.provides).any(|id| {
         let matches = |ranges: &Ranges| {
@@ -323,9 +305,6 @@ async fn read_hash(hash: &str, ctx: &ContentCtx) -> Option<ModMeta> {
     read_mod(&artifact_path(hash, ctx).await?, hash).await
 }
 
-/// Switches the other build of a mod off after `hash` was switched on, when a
-/// pack and a bundle both brought one. A picked pack copy also keeps the
-/// bundle's build off through later updates
 pub(crate) async fn keep_one_copy(
     cluster_id: i64,
     package_id: &str,
@@ -366,9 +345,6 @@ pub(crate) async fn keep_one_copy(
     .await
 }
 
-/// Switches pack copies back on whose replacement no bundle ships any more. One
-/// that no longer fits the other mods stays off, as does a mod the user removed
-/// or switched off
 pub(crate) async fn restore_pack_copies(cluster_id: i64, ctx: &ContentCtx) -> ContentResult<()> {
     let record = PackSwaps::load(cluster_id, ctx).await?;
     if record.swapped.is_empty() || bisect_dao::is_active(&ctx.db, cluster_id).await? {
@@ -446,9 +422,6 @@ pub(crate) async fn restore_pack_copies(cluster_id: i64, ctx: &ContentCtx) -> Co
     .await
 }
 
-/// Puts the pack's own copies back before its files change. The next bundle
-/// update decides again with the new files. A mod the user switched off keeps
-/// its record.
 pub(crate) async fn undo_swaps(cluster_id: i64, ctx: &ContentCtx) -> ContentResult<()> {
     let record = PackSwaps::load(cluster_id, ctx).await?;
     if record == PackSwaps::default() {

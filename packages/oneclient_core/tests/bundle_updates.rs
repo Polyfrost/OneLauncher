@@ -5482,7 +5482,6 @@ const PACK: &str = "modpack";
 const PACK_DATE: &str = "2026-03-01T00:00:00+00:00";
 const BUNDLE_DATE: &str = "2026-12-01T00:00:00+00:00";
 
-/// `(project and mod id, version, the version of Sodium it needs)`
 type FabricMod<'a> = (&'a str, &'a str, Option<&'a str>);
 
 fn shipped(id: &str, version: &str, hash: &str) -> BundleFile {
@@ -5498,7 +5497,6 @@ fn shipped(id: &str, version: &str, hash: &str) -> BundleFile {
     }
 }
 
-/// An instance made from a pack that then takes bundles, one per entry of `bundles`
 struct PackInstance {
     state: Arc<LauncherState>,
     cluster_id: i64,
@@ -5543,7 +5541,6 @@ impl PackInstance {
                 let hash = instance.cache(id, version, sodium, BUNDLE_DATE).await;
                 files.push(shipped(id, version, &hash));
             }
-            // The tests share one data folder, so each needs its own bundle file
             let name = format!(
                 "{} {}",
                 files[0].path.replace('/', " "),
@@ -5569,7 +5566,6 @@ impl PackInstance {
             |v| serde_json::json!({ "sodium": v }),
         );
         let fabric = serde_json::json!({ "id": id, "version": version, "depends": depends });
-        // Keeps each test's jar its own hash
         let unique = scratch.dir_path().display().to_string();
         common::write_archive(
             &jar,
@@ -5605,7 +5601,6 @@ impl PackInstance {
         row.hash
     }
 
-    /// What a launch does
     async fn update(&self) {
         let ctx = self.state.services.content();
         let bundles = self.state.bundles.as_ref();
@@ -5619,7 +5614,6 @@ impl PackInstance {
             .unwrap();
     }
 
-    /// The next version of a bundle arrives
     async fn ship(&self, name: &str, files: Vec<BundleFile>) {
         seed_bundle_with_pack(&self.state, named_manifest(name, files)).await;
         self.update().await;
@@ -5643,7 +5637,6 @@ impl PackInstance {
         .unwrap();
     }
 
-    /// The mods that are on, as `id version`
     async fn on(&self) -> Vec<&str> {
         let mut on = Vec::new();
         for (key, hash) in &self.hashes {
@@ -5770,7 +5763,6 @@ async fn switching_off_a_replaced_mod_and_its_dependents_leaves_every_copy_off()
     assert_eq!(pack.on().await, ["sodium 0.9.4"]);
 }
 
-/// A provider that never answers
 struct Stalled;
 
 #[async_trait::async_trait]
@@ -5973,7 +5965,6 @@ async fn updating_the_pack_decides_again() {
     ] {
         let mut pack = PackInstance::new(&[OLD_SODIUM], &[&[NEW_SODIUM]]).await;
         pack.update().await;
-        // Another instance keeps the bundle's jar cached, there is no server to fetch it from
         let other = cluster_with_tracked_mod(&pack.state).await;
         let bundled = &pack.hashes["sodium 0.9.4"];
         artifact_dao::link_cluster_artifact(&pack.state.services.db, other, bundled, "s.jar")

@@ -937,11 +937,8 @@ pub(crate) async fn adopt_external_ids(
     Ok(())
 }
 
-/// How long a launch waits to learn which copies are outdated
 pub(crate) const OUTDATED_LOOKUP_BUDGET: Duration = Duration::from_secs(5);
 
-/// [`outdated_user_copies`] of every bundle, with the copies modpacks brought.
-/// With a `deadline` a slow provider leaves them all on until the next check
 pub(crate) async fn outdated_copies(
     cluster_id: i64,
     archives: &[BundleArchive],
@@ -967,8 +964,7 @@ pub(crate) async fn outdated_copies(
 /// They stay on until linking the replacement drops them, so a download that
 /// is late or fails never leaves the cluster without the mod
 ///
-/// `taken` treats `archives` as chosen before the choice is saved. With `packs`
-/// the copies a modpack brought count too, and what stays is recorded there
+/// `taken` treats `archives` as chosen before the choice is saved
 async fn outdated_user_copies(
     cluster_id: i64,
     archives: &[BundleArchive],
@@ -983,7 +979,6 @@ async fn outdated_user_copies(
     }
 
     let linked = PackageStore::list_linked_artifacts(cluster_id, ctx).await?;
-    // An undated copy can never be told to be older
     let dated: std::collections::HashSet<&str> = linked
         .iter()
         .filter(|info| info.enabled && info.published_at.is_some())

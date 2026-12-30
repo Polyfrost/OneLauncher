@@ -1,0 +1,34 @@
+name: Browse check
+on:
+  push:
+    branches: [support/browse-search-flicker-check]
+permissions:
+  contents: read
+jobs:
+  shots:
+    runs-on: ubuntu-22.04
+    env:
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_INCREMENTAL: '0'
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      - uses: ./.github/actions/setup-rust
+        with:
+          restore-cache: false
+      - run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends build-essential cmake pkg-config clang python3 libfontconfig-dev libfreetype-dev libgl1-mesa-dev libx11-dev libxcursor-dev libxi-dev libxrandr-dev libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libdbus-1-dev
+      - run: cargo clippy --locked -p oneclient_app --lib 2>&1 | grep -A12 'browser/index' || true
+      - run: cargo test --locked -p oneclient_app --lib --no-run
+      - run: |
+          mkdir -p shots/new-grid shots/new-list shots/old-grid
+          SHOTS=$PWD/shots/new-grid cargo test --locked -p oneclient_app --lib throwaway_browse -- --nocapture
+          LIST=1 SHOTS=$PWD/shots/new-list cargo test --locked -p oneclient_app --lib throwaway_browse -- --nocapture
+          git fetch --depth=1 origin main
+          git checkout FETCH_HEAD -- packages/oneclient_app/src/view/app/browser/index
+          SHOTS=$PWD/shots/old-grid cargo test --locked -p oneclient_app --lib throwaway_browse -- --nocapture
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: shots
+          path: shots/*/*.png

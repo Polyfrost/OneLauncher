@@ -31,7 +31,7 @@ use crate::bundles::install::{
 };
 use crate::bundles::manager::BundlesManager;
 use crate::bundles::overrides;
-use crate::bundles::pack_copies::{drop_clashing_swaps, is_pack_bundle, settle_pack_copies};
+use crate::bundles::pack_copies::{drop_clashing_swaps, is_pack_bundle, restore_pack_copies};
 use crate::bundles::types::{
     ApplyBundleUpdatesResult, BundleArchive, BundleFile, BundleFileKind, BundleOptionalPackage,
     BundlePackageAddition, BundlePackageRemoval, BundlePackageUpdate, BundleUpdateCheckResult,
@@ -848,7 +848,6 @@ pub async fn apply_bundle_updates_with(
     // the check below never consults `enabled` so unrecorded disables would
     // read as healthy and be left untouched
     heal_bundle_activity(cluster_id, archives, ctx).await?;
-    settle_pack_copies(cluster_id, ctx).await?;
     decline_unasked_skyblock(&cluster, archives, ctx).await?;
     let outdated = outdated_copies(cluster_id, archives, deadline, ctx).await?;
 
@@ -960,7 +959,7 @@ pub async fn apply_bundle_updates_with(
         return Ok(result);
     }
 
-    drop_clashing_swaps(cluster_id, &mut check, &outdated, deadline, ctx).await?;
+    drop_clashing_swaps(cluster_id, &mut check, &outdated, archives, deadline, ctx).await?;
 
     let on_before: HashSet<String> = if has_downloads {
         PackageStore::list_linked_artifacts(cluster_id, ctx)
@@ -1075,6 +1074,8 @@ pub async fn apply_bundle_updates_with(
             }
         }
     }
+
+    restore_pack_copies(cluster_id, ctx).await?;
 
     let applied_something =
         !result.updates_applied.is_empty() || !result.additions_applied.is_empty();

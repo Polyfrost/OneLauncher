@@ -13,7 +13,7 @@ use oneclient_db::models::OverrideType;
 use crate::bundles::error::BundleError;
 use crate::bundles::manager::BundlesManager;
 use crate::bundles::overrides;
-use crate::bundles::pack_copies::{PackSwaps, forget_swap, is_pack_bundle, settle_pack_copies};
+use crate::bundles::pack_copies::{PackSwaps, is_pack_bundle, keep_one_copy, restore_pack_copies};
 use crate::bundles::types::{BundleArchive, BundleFile, BundleFileKind, BundleManifest};
 use crate::bundles::updates::{
     FIRST_BUNDLE_INSTALL_BUDGET, follow_version_move, lookup_bundle_versions, prefetch_until,
@@ -186,7 +186,7 @@ pub async fn set_bundle_choices(
             detach_artifact(cluster_id, &row.hash, ctx).await?;
         }
     }
-    Ok(())
+    restore_pack_copies(cluster_id, ctx).await
 }
 
 const UNASKED_SKYBLOCK: &str = "decline_unasked_skyblock";
@@ -948,7 +948,7 @@ pub(crate) async fn outdated_copies(
     deadline: Option<Instant>,
     ctx: &ContentCtx,
 ) -> ContentResult<std::collections::HashSet<String>> {
-    let packs = PackSwaps::load(cluster_id, ctx).await?;
+    let packs = PackSwaps::load_current(cluster_id, archives, ctx).await?;
     let lookup = outdated_user_copies(cluster_id, archives, archives, false, Some(&packs), ctx);
     let budget =
         time_left(deadline).min(deadline.map_or(Duration::MAX, |_| OUTDATED_LOOKUP_BUDGET));
@@ -1997,10 +1997,7 @@ pub async fn on_user_enable_artifact(
         let Some(package_id) = tracked.package_id else {
             continue;
         };
-        if is_pack_bundle(tracked.bundle_name.as_deref()) {
-            forget_swap(id, &package_id, ctx).await?;
-        }
-        settle_pack_copies(id, ctx).await?;
+        let from_pack = is_pack_bundle(tracked.bundle_name.as_deref());
         let overrides = bundle_dao::list_overrides(&ctx.db, id).await?;
         let removed = tracked.bundle_name.is_some_and(|name| {
             find_override(&overrides, &name, &package_id) == Some(OverrideType::Removed)
@@ -2010,6 +2007,7 @@ pub async fn on_user_enable_artifact(
         } else {
             clear_suppressing_overrides(id, &package_id, ctx).await?;
         }
+        keep_one_copy(id, &package_id, from_pack, ctx).await?;
     }
 
     Ok(())
@@ -2091,7 +2089,7 @@ pub(crate) async fn detach_artifact(
     let link = artifact_dao::get_cluster_artifact(&ctx.db, cluster_id, hash).await?;
     artifact_dao::unlink_cluster_artifact(&ctx.db, cluster_id, hash).await?;
     finish_detach(&cluster, hash, content_type, link, ctx).await;
-    settle_pack_copies(cluster_id, ctx).await
+    Ok(())
 }
 
 /// An Undo owns exactly the manual link its install created.

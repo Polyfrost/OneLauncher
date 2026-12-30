@@ -1,9 +1,10 @@
 //! Older copies of bundled mods that a modpack brought. A bundle's newer build
 //! goes in next to the pack's copy, which is only ever switched off, so it can
-//! take over again once the bundle's build is gone.
+//! take over again once no bundle ships the mod.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
-use std::time::Instant;
+use std::hash::{DefaultHasher, Hash, Hasher};
+use std::time::{Duration, Instant};
 
 use oneclient_db::dao::cluster_bisect as bisect_dao;
 use oneclient_db::dao::cluster_bundle as bundle_dao;
@@ -13,8 +14,8 @@ use polyio::normalize_hash;
 use serde::{Deserialize, Serialize};
 use tokio::sync::Mutex;
 
-use crate::bundles::install::detach_artifact;
-use crate::bundles::types::{BundleFile, BundleFileKind, BundleUpdateCheckResult};
+use crate::bundles::install::{detach_artifact, taken_bundle_names};
+use crate::bundles::types::{BundleArchive, BundleFile, BundleFileKind, BundleUpdateCheckResult};
 use crate::bundles::updates::{past, time_left};
 use crate::ctx::ContentCtx;
 use crate::error::ContentResult;
@@ -28,13 +29,25 @@ use oneclient_common::domain::ContentType;
 /// Launches, checks and the user can all change the record at the same time
 static RECORD: Mutex<()> = Mutex::const_new(());
 
+const PIN_CHECK_BUDGET: Duration = Duration::from_secs(5);
+
 #[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub(crate) struct PackSwaps {
-    /// Projects whose pack copy gives way to a bundle's build
+    /// Projects whose pack copy gave way to a bundle's build
     pub(crate) swapped: BTreeSet<String>,
-    /// Pack copies that stay, each with the bundle version it was compared to
+    /// Pack copies no older than the bundle version each is listed with
     pub(crate) kept: BTreeSet<(String, String)>,
+    clashes: Clashes,
+}
+
+/// Pack copies whose replacement does not fit the other mods, each with the
+/// bundle version. Holds until the instance `seen` changes
+#[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+struct Clashes {
+    seen: u64,
+    copies: BTreeSet<(String, String)>,
 }
 
 impl PackSwaps {
@@ -61,10 +74,48 @@ impl PackSwaps {
         Ok(())
     }
 
-    pub(crate) fn keeps(&self, hash: &str, version_id: &str) -> bool {
-        self.kept
-            .contains(&(hash.to_string(), version_id.to_string()))
+    /// [`Self::load`] without the clashes that have to be checked again
+    pub(crate) async fn load_current(
+        cluster_id: i64,
+        archives: &[BundleArchive],
+        ctx: &ContentCtx,
+    ) -> ContentResult<Self> {
+        let mut record = Self::load(cluster_id, ctx).await?;
+        if !record.clashes.copies.is_empty()
+            && record.clashes.seen != seen(cluster_id, archives, ctx).await?
+        {
+            record.clashes = Clashes::default();
+        }
+        Ok(record)
     }
+
+    pub(crate) fn keeps(&self, hash: &str, version_id: &str) -> bool {
+        let copy = (hash.to_string(), version_id.to_string());
+        self.kept.contains(&copy) || self.clashes.copies.contains(&copy)
+    }
+}
+
+/// Changes with the mods that are on, the bundles taken and the builds they ship
+async fn seen(cluster_id: i64, archives: &[BundleArchive], ctx: &ContentCtx) -> ContentResult<u64> {
+    let mut on: Vec<String> = PackageStore::list_linked_artifacts(cluster_id, ctx)
+        .await?
+        .into_iter()
+        .filter(|info| info.enabled)
+        .map(|info| info.hash)
+        .collect();
+    on.sort_unstable();
+    let taken: BTreeSet<String> = taken_bundle_names(cluster_id, archives, ctx)
+        .await?
+        .into_iter()
+        .collect();
+    let shipped: BTreeSet<(String, String)> = archives
+        .iter()
+        .flat_map(|archive| &archive.manifest.files)
+        .map(|file| (file.kind.package_id(), file.kind.bundle_version_id()))
+        .collect();
+    let mut hasher = DefaultHasher::new();
+    (on, taken, shipped).hash(&mut hasher);
+    Ok(hasher.finish())
 }
 
 pub(crate) fn is_pack_bundle(bundle_name: Option<&str>) -> bool {
@@ -84,6 +135,7 @@ pub(crate) async fn drop_clashing_swaps(
     cluster_id: i64,
     check: &mut BundleUpdateCheckResult,
     outdated: &HashSet<String>,
+    archives: &[BundleArchive],
     deadline: Option<Instant>,
     ctx: &ContentCtx,
 ) -> ContentResult<()> {
@@ -150,14 +202,21 @@ pub(crate) async fn drop_clashing_swaps(
         ?clashing,
         "checked which of the pack's copies the bundles can replace"
     );
+    let copies: Vec<(String, String)> = replaced
+        .into_iter()
+        .filter(|(project_id, _)| clashing.contains(project_id))
+        .flat_map(|(_, copies)| copies)
+        .collect();
+    if copies.is_empty() {
+        return Ok(());
+    }
+    let seen = seen(cluster_id, archives, ctx).await?;
     PackSwaps::update(cluster_id, ctx, |record| {
-        for (project_id, copies) in replaced {
-            if clashing.contains(&project_id) {
-                record.kept.extend(copies);
-            } else {
-                record.swapped.insert(project_id);
-            }
+        if record.clashes.seen != seen {
+            record.clashes = Clashes::default();
         }
+        record.clashes.seen = seen;
+        record.clashes.copies.extend(copies);
     })
     .await
 }
@@ -209,6 +268,11 @@ async fn clashing_swaps(
         }
     }
 
+    settle_clashes(swaps, staying)
+}
+
+/// The swaps that cannot go ahead, until the rest fit each other and `staying`
+fn settle_clashes(mut swaps: Vec<Swap>, mut staying: Vec<ModMeta>) -> HashSet<String> {
     let mut clashing = HashSet::new();
     while let Some(index) = first_clash(&swaps, &staying) {
         let swap = swaps.swap_remove(index);
@@ -259,62 +323,125 @@ async fn read_hash(hash: &str, ctx: &ContentCtx) -> Option<ModMeta> {
     read_mod(&artifact_path(hash, ctx).await?, hash).await
 }
 
-/// Keeps one copy of every swapped mod on: the bundle's build while it is
-/// installed, else the pack's. A mod the user switched off stays off.
-pub(crate) async fn settle_pack_copies(cluster_id: i64, ctx: &ContentCtx) -> ContentResult<()> {
+/// Switches the other build of a mod off after `hash` was switched on, when a
+/// pack and a bundle both brought one. A picked pack copy also keeps the
+/// bundle's build off through later updates
+pub(crate) async fn keep_one_copy(
+    cluster_id: i64,
+    package_id: &str,
+    from_pack: bool,
+    ctx: &ContentCtx,
+) -> ContentResult<()> {
+    if bisect_dao::is_active(&ctx.db, cluster_id).await? {
+        return Ok(());
+    }
+    let others: Vec<BundleTrackedArtifactRow> =
+        bundle_dao::list_bundle_tracked(&ctx.db, cluster_id)
+            .await?
+            .into_iter()
+            .filter(|row| {
+                row.package_id.as_deref() == Some(package_id)
+                    && is_pack_bundle(row.bundle_name.as_deref()) != from_pack
+            })
+            .collect();
+    if others.is_empty() {
+        return Ok(());
+    }
+    for other in &others {
+        if other.enabled != 0 {
+            PackageStore::set_artifact_enabled_to(cluster_id, &other.hash, false, ctx).await?;
+        }
+        if from_pack && let Some(name) = &other.bundle_name {
+            let off = OverrideType::Disabled;
+            bundle_dao::save_override(&ctx.db, cluster_id, name, package_id, off).await?;
+        }
+    }
+    PackSwaps::update(cluster_id, ctx, |record| {
+        if from_pack {
+            record.swapped.remove(package_id);
+        } else {
+            record.swapped.insert(package_id.to_string());
+        }
+    })
+    .await
+}
+
+/// Switches pack copies back on whose replacement no bundle ships any more. One
+/// that no longer fits the other mods stays off, as does a mod the user removed
+/// or switched off
+pub(crate) async fn restore_pack_copies(cluster_id: i64, ctx: &ContentCtx) -> ContentResult<()> {
     let record = PackSwaps::load(cluster_id, ctx).await?;
     if record.swapped.is_empty() || bisect_dao::is_active(&ctx.db, cluster_id).await? {
         return Ok(());
     }
 
-    let from_pack: HashMap<String, bool> = bundle_dao::list_bundle_tracked(&ctx.db, cluster_id)
-        .await?
-        .into_iter()
-        .map(|row| (row.hash, is_pack_bundle(row.bundle_name.as_deref())))
-        .collect();
+    let tracked = bundle_dao::list_bundle_tracked(&ctx.db, cluster_id).await?;
+    let (pack, bundled): (Vec<_>, Vec<_>) = tracked
+        .iter()
+        .partition(|row| is_pack_bundle(row.bundle_name.as_deref()));
     let overrides = bundle_dao::list_overrides(&ctx.db, cluster_id).await?;
     let linked = PackageStore::list_linked_artifacts(cluster_id, ctx).await?;
+    let mut done = Vec::new();
+    let mut returning = HashMap::new();
     for project_id in &record.swapped {
-        let (pack, others): (Vec<_>, Vec<_>) = linked
-            .iter()
-            .filter(|info| info.project_id.as_ref() == Some(project_id))
-            .partition(|info| from_pack.get(&info.hash) == Some(&true));
-        if others.iter().any(|info| info.enabled) {
-            for copy in pack.iter().filter(|info| info.enabled) {
-                PackageStore::set_artifact_enabled_to(cluster_id, &copy.hash, false, ctx).await?;
-            }
+        let is_project =
+            |row: &&&BundleTrackedArtifactRow| row.package_id.as_ref() == Some(project_id);
+        let unwanted = overrides.iter().any(|row| {
+            row.package_id == *project_id
+                && matches!(
+                    OverrideType::parse(&row.override_type),
+                    Some(OverrideType::Disabled | OverrideType::Removed)
+                )
+        });
+        if unwanted || bundled.iter().any(|row| is_project(&row)) {
             continue;
         }
-        let switched_off = overrides.iter().any(|row| {
-            row.package_id == *project_id
-                && OverrideType::parse(&row.override_type) == Some(OverrideType::Disabled)
-        });
-        if !switched_off
-            && !others.iter().any(|info| from_pack.contains_key(&info.hash))
-            && !pack.iter().any(|info| info.enabled)
-            && let Some(copy) = pack.iter().max_by_key(|info| &info.published_at)
-        {
-            PackageStore::set_artifact_enabled_to(cluster_id, &copy.hash, true, ctx).await?;
+        done.push(project_id);
+        let on = linked
+            .iter()
+            .any(|info| info.enabled && info.project_id.as_ref() == Some(project_id));
+        let newest = pack
+            .iter()
+            .filter(is_project)
+            .filter_map(|row| linked.iter().find(|info| info.hash == row.hash))
+            .max_by_key(|info| &info.published_at);
+        if let Some(copy) = newest.filter(|_| !on) {
+            returning.insert(project_id.clone(), copy.hash.clone());
         }
     }
-    Ok(())
-}
 
-/// Leaves the pack copy on that the user switched on next to the bundle's build
-pub(crate) async fn forget_swap(
-    cluster_id: i64,
-    project_id: &str,
-    ctx: &ContentCtx,
-) -> ContentResult<()> {
-    let bundled_is_on = bundled_copies(cluster_id, ctx)
-        .await?
-        .iter()
-        .any(|row| row.enabled != 0 && row.package_id.as_deref() == Some(project_id));
-    if !bundled_is_on {
-        return Ok(());
+    if !returning.is_empty() {
+        let reading = async {
+            let mut staying = Vec::new();
+            for info in &linked {
+                if info.enabled && info.content_type == ContentType::Mod {
+                    staying.extend(read_hash(&info.hash, ctx).await);
+                }
+            }
+            let mut swaps = Vec::new();
+            for (project_id, hash) in &returning {
+                swaps.push(Swap {
+                    project_id: project_id.clone(),
+                    old: Vec::new(),
+                    new: read_hash(hash, ctx).await,
+                });
+            }
+            settle_clashes(swaps, staying)
+        };
+        let Ok(clashing) = tokio::time::timeout(PIN_CHECK_BUDGET, reading).await else {
+            tracing::warn!(cluster_id, "ran out of time checking the pack's copies");
+            return Ok(());
+        };
+        for (project_id, hash) in &returning {
+            if !clashing.contains(project_id) {
+                PackageStore::set_artifact_enabled_to(cluster_id, hash, true, ctx).await?;
+            }
+        }
     }
     PackSwaps::update(cluster_id, ctx, |record| {
-        record.swapped.remove(project_id);
+        for project_id in done {
+            record.swapped.remove(project_id);
+        }
     })
     .await
 }
@@ -327,31 +454,36 @@ pub(crate) async fn undo_swaps(cluster_id: i64, ctx: &ContentCtx) -> ContentResu
     if record == PackSwaps::default() {
         return Ok(());
     }
-    let mut off = HashSet::new();
-    for row in bundled_copies(cluster_id, ctx).await? {
-        let Some(project_id) = row.package_id.filter(|id| record.swapped.contains(id)) else {
+    let (pack, bundled): (Vec<_>, Vec<_>) = bundle_dao::list_bundle_tracked(&ctx.db, cluster_id)
+        .await?
+        .into_iter()
+        .partition(|row| is_pack_bundle(row.bundle_name.as_deref()));
+    let mut undone = Vec::new();
+    for row in bundled.iter().filter(|row| row.enabled != 0) {
+        let Some(project_id) = row
+            .package_id
+            .as_ref()
+            .filter(|id| record.swapped.contains(*id))
+        else {
             continue;
         };
-        if row.enabled != 0 {
-            detach_artifact(cluster_id, &row.hash, ctx).await?;
-        } else {
-            off.insert(project_id);
+        detach_artifact(cluster_id, &row.hash, ctx).await?;
+        for copy in pack
+            .iter()
+            .filter(|copy| copy.package_id.as_ref() == Some(project_id))
+        {
+            PackageStore::set_artifact_enabled_to(cluster_id, &copy.hash, true, ctx).await?;
         }
+        undone.push(project_id);
     }
     PackSwaps::update(cluster_id, ctx, |record| {
         record.kept.clear();
-        record.swapped.retain(|id| off.contains(id));
+        record.clashes = Clashes::default();
+        for project_id in undone {
+            record.swapped.remove(project_id);
+        }
     })
     .await
-}
-
-async fn bundled_copies(
-    cluster_id: i64,
-    ctx: &ContentCtx,
-) -> ContentResult<Vec<BundleTrackedArtifactRow>> {
-    let mut rows = bundle_dao::list_bundle_tracked(&ctx.db, cluster_id).await?;
-    rows.retain(|row| !is_pack_bundle(row.bundle_name.as_deref()));
-    Ok(rows)
 }
 
 #[cfg(test)]
@@ -433,9 +565,16 @@ mod tests {
             ..Default::default()
         };
 
-        drop_clashing_swaps(id, &mut check, &[hash].into(), Some(Instant::now()), &ctx)
-            .await
-            .unwrap();
+        drop_clashing_swaps(
+            id,
+            &mut check,
+            &[hash].into(),
+            &[],
+            Some(Instant::now()),
+            &ctx,
+        )
+        .await
+        .unwrap();
 
         let left: Vec<String> = check
             .additions_available

@@ -5619,6 +5619,19 @@ impl PackInstance {
             .unwrap();
     }
 
+    /// The next version of a bundle arrives
+    async fn ship(&self, name: &str, files: Vec<BundleFile>) {
+        seed_bundle_with_pack(&self.state, named_manifest(name, files)).await;
+        self.update().await;
+    }
+
+    async fn remove(&self, key: &str) {
+        let ctx = self.state.services.content();
+        on_user_remove_artifact(self.cluster_id, &self.hashes[key], &ctx)
+            .await
+            .unwrap();
+    }
+
     async fn switch(&self, key: &str, on: bool) {
         oneclient_core::set_artifact_enabled_to(
             self.cluster_id,
@@ -5845,7 +5858,7 @@ async fn a_slow_provider_keeps_the_pack_copy_and_holds_nothing_else_up() {
 
 #[tokio::test]
 async fn the_pack_copy_comes_back_when_the_bundles_is_gone() {
-    for case in ["removed", "declined", "dropped"] {
+    for case in ["declined", "dropped"] {
         let polydium = ("polydium", "1.0.0", None);
         let pack = PackInstance::new(&[OLD_SODIUM], &[&[polydium, NEW_SODIUM]]).await;
         pack.update().await;
@@ -5854,26 +5867,102 @@ async fn the_pack_copy_comes_back_when_the_bundles_is_gone() {
         let ctx = pack.state.services.content();
         let (name, files) = &pack.bundles[0];
         match case {
-            "removed" => {
-                on_user_remove_artifact(pack.cluster_id, &pack.hashes["sodium 0.9.4"], &ctx)
-                    .await
-                    .unwrap();
-            }
             "declined" => {
                 let choices = [(name.clone(), false)];
                 oneclient_content::bundles::set_bundle_choices(pack.cluster_id, &choices, &ctx)
                     .await
                     .unwrap();
             }
-            _ => {
-                let left = named_manifest(name, files[..1].to_vec());
-                seed_bundle_with_pack(&pack.state, left).await;
-                pack.update().await;
-            }
+            _ => pack.ship(name, files[..1].to_vec()).await,
         }
         assert!(pack.on().await.contains(&"sodium 0.9.3"), "{case}");
         assert!(!pack.on().await.contains(&"sodium 0.9.4"), "{case}");
     }
+}
+
+#[tokio::test]
+async fn a_mod_the_user_removed_does_not_bring_the_pack_copy_back() {
+    for removed in [
+        &["extra 0.9.7"][..],
+        &["sodium 0.9.4", "extra 0.9.7"],
+        &["extra 0.9.7", "sodium 0.9.4"],
+    ] {
+        for switched_off in [false, true] {
+            let pack =
+                PackInstance::new(&[OLD_SODIUM, OLD_EXTRA], &[&[NEW_SODIUM, NEW_EXTRA]]).await;
+            pack.update().await;
+            for key in removed {
+                if switched_off {
+                    pack.switch(key, false).await;
+                }
+                pack.remove(key).await;
+            }
+            let left: &[&str] = if removed.len() == 1 {
+                &["sodium 0.9.4"]
+            } else {
+                &[]
+            };
+            assert_eq!(pack.on().await, left, "{removed:?}");
+            pack.update().await;
+            assert_eq!(pack.on().await, left, "{removed:?} after an update");
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_pack_copy_only_comes_back_when_it_fits() {
+    let pack = PackInstance::new(&[OLD_SODIUM, OLD_EXTRA], &[&[NEW_SODIUM, NEW_EXTRA]]).await;
+    pack.update().await;
+    let (name, files) = &pack.bundles[0];
+    pack.ship(name, files[..1].to_vec()).await;
+    assert_eq!(pack.on().await, ["sodium 0.9.4"]);
+
+    let pack = PackInstance::new(&[OLD_SODIUM, OLD_EXTRA], &[&[NEW_SODIUM, NEW_EXTRA]]).await;
+    pack.update().await;
+    let (name, _) = &pack.bundles[0];
+    let choices = [(name.clone(), false)];
+    let ctx = pack.state.services.content();
+    oneclient_content::bundles::set_bundle_choices(pack.cluster_id, &choices, &ctx)
+        .await
+        .unwrap();
+    assert_eq!(pack.on().await, ["extra 0.9.4", "sodium 0.9.3"]);
+}
+
+#[tokio::test]
+async fn a_clash_is_checked_again_once_the_mods_change() {
+    let pinned = ("pinned", "1.0.0", Some("0.9.3"));
+    let pack = PackInstance::new(&[OLD_SODIUM, pinned], &[&[NEW_SODIUM]]).await;
+    pack.update().await;
+    assert_eq!(pack.on().await, ["pinned 1.0.0", "sodium 0.9.3"]);
+    pack.switch("pinned 1.0.0", false).await;
+    pack.update().await;
+    assert_eq!(pack.on().await, ["sodium 0.9.4"]);
+
+    let mut pack = PackInstance::new(&[OLD_SODIUM, OLD_EXTRA], &[&[NEW_SODIUM]]).await;
+    pack.update().await;
+    assert_eq!(pack.on().await, ["extra 0.9.4", "sodium 0.9.3"]);
+    let (id, version, sodium) = NEW_EXTRA;
+    let hash = pack.cache(id, version, sodium, BUNDLE_DATE).await;
+    let name = format!("Second {}", uuid::Uuid::new_v4());
+    pack.ship(&name, vec![shipped(id, version, &hash)]).await;
+    assert_eq!(pack.on().await, ["extra 0.9.7", "sodium 0.9.4"]);
+}
+
+#[tokio::test]
+async fn a_pack_copy_the_user_picked_stays_through_bundle_updates() {
+    let mut pack = PackInstance::new(&[OLD_SODIUM], &[&[NEW_SODIUM]]).await;
+    pack.update().await;
+    pack.switch("sodium 0.9.4", false).await;
+    pack.switch("sodium 0.9.3", true).await;
+    assert_eq!(pack.on().await, ["sodium 0.9.3"]);
+
+    let hash = pack.cache("sodium", "0.9.5", None, BUNDLE_DATE).await;
+    let name = pack.bundles[0].0.clone();
+    pack.ship(&name, vec![shipped("sodium", "0.9.5", &hash)])
+        .await;
+    assert_eq!(pack.on().await, ["sodium 0.9.3"]);
+    pack.switch("sodium 0.9.5", true).await;
+    assert_eq!(pack.on().await, ["sodium 0.9.5"]);
 }
 
 #[tokio::test]

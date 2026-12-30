@@ -1,6 +1,9 @@
-use std::collections::BTreeMap;
+use std::borrow::Cow;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
 
+use async_zip::base::read1::seek::ZipArchiveReader;
+use futures_lite::io::{AsyncBufRead, AsyncReadExt, AsyncSeek, Cursor};
 use oneclient_cluster::pack_meta::PACK_META;
 use oneclient_common::domain::{ContentType, GameLoader};
 use serde::Deserialize;
@@ -14,6 +17,8 @@ const NEOFORGE: &str = "META-INF/neoforge.mods.toml";
 const FORGE: &str = "META-INF/mods.toml";
 const LEGACY_FORGE: &str = "mcmod.info";
 const LITELOADER: &str = "litemod.json";
+
+const MAX_VERIFIED_JAR_BYTES: u64 = 256 * 1024 * 1024;
 
 const MANIFESTS: [&str; 5] = [FABRIC, QUILT, NEOFORGE, FORGE, LEGACY_FORGE];
 
@@ -603,43 +608,23 @@ fn is_nested_jar(name: &str) -> bool {
 
 #[tracing::instrument(level = "debug", fields(jar = %jar.display()))]
 pub async fn read_jar_dependencies(jar: &Path) -> JarDependencies {
-    read_dependencies(jar, false).await.unwrap_or_default()
-}
-
-/// Returns no dependency proof when nested jars or unfamiliar metadata could
-/// declare additional requirements or mod IDs.
-pub(crate) async fn verified_jar_dependencies(jar: &Path) -> Option<JarDependencies> {
-    read_dependencies(jar, true).await
-}
-
-async fn read_dependencies(jar: &Path, verify: bool) -> Option<JarDependencies> {
-    const JARJAR_METADATA: &str = "META-INF/jarjar/metadata.json";
     let entries = match polyio::read_zip_file_entries(jar, |name| {
-        MANIFESTS.contains(&name) || is_nested_jar(name) || (verify && name == JARJAR_METADATA)
+        MANIFESTS.contains(&name) || is_nested_jar(name)
     })
     .await
     {
         Ok(entries) => entries,
         Err(err) => {
             tracing::debug!("could not read {}: {err}", jar.display());
-            return None;
+            return JarDependencies::default();
         }
     };
 
     let mut out = JarDependencies::default();
     for (name, bytes) in &entries {
-        if is_nested_jar(name) || name == JARJAR_METADATA {
-            if verify {
-                return None;
-            }
+        if is_nested_jar(name) {
             out.bundled.extend(nested_provides(bytes).await);
             continue;
-        }
-        if verify {
-            let text = std::str::from_utf8(bytes).ok()?;
-            if !manifest_can_verify_dependencies(name, text) {
-                return None;
-            }
         }
         let Ok(text) = std::str::from_utf8(bytes) else {
             continue;
@@ -647,61 +632,195 @@ async fn read_dependencies(jar: &Path, verify: bool) -> Option<JarDependencies> 
         if let Some(parsed) = parse_dependencies(name, text) {
             out.provides.extend(parsed.provides);
             out.requires.extend(parsed.requires);
-        } else if verify {
-            return None;
         }
     }
 
-    out.provides.sort();
-    out.provides.dedup();
-    out.bundled.sort();
-    out.bundled.dedup();
-    out.bundled
-        .retain(|id| out.provides.binary_search(id).is_err());
-    out.requires.sort();
-    out.requires.dedup();
+    normalize_dependencies(&mut out);
     out.requires.retain(|id| {
         out.provides.binary_search(id).is_err() && out.bundled.binary_search(id).is_err()
     });
+    out
+}
+
+fn normalize_dependencies(out: &mut JarDependencies) {
+    for ids in [&mut out.provides, &mut out.bundled, &mut out.requires] {
+        ids.sort_unstable();
+        ids.dedup();
+    }
+    out.bundled
+        .retain(|id| out.provides.binary_search(id).is_err());
+}
+
+/// Returns no dependency proof when a relevant archive or manifest can't be verified.
+pub(crate) async fn verified_jar_dependencies(jar: &Path) -> Option<JarDependencies> {
+    let mut reader = polyio::open_bounded_zip_file(jar).await.ok()?;
+    // Bounds total decompression across the tree. Manifests have a smaller limit of their own.
+    let mut budget = MAX_VERIFIED_JAR_BYTES;
+    let mut nested = Vec::new();
+    let mut out = read_verified_archive(&mut reader, &mut nested, &mut budget).await?;
+    while let Some(bytes) = nested.pop() {
+        let mut reader = polyio::open_bounded_zip(Cursor::new(bytes)).await.ok()?;
+        let dependencies = read_verified_archive(&mut reader, &mut nested, &mut budget).await?;
+        out.bundled.extend(dependencies.provides);
+        out.requires.extend(dependencies.requires);
+    }
+    // A loader may select a different version of a nested mod. Check all the
+    // declared requirements without assuming that any bundled copy satisfies them.
+    normalize_dependencies(&mut out);
     Some(out)
 }
 
-fn manifest_can_verify_dependencies(name: &str, text: &str) -> bool {
-    fn no_declared_jars(value: &serde_json::Value) -> bool {
-        value
-            .get("jars")
-            .is_none_or(|jars| jars.as_array().is_some_and(Vec::is_empty))
+async fn read_verified_archive<R: AsyncBufRead + AsyncSeek + Unpin>(
+    reader: &mut ZipArchiveReader<R>,
+    nested: &mut Vec<Vec<u8>>,
+    budget: &mut u64,
+) -> Option<JarDependencies> {
+    const JARJAR_METADATA: &str = "META-INF/jarjar/metadata.json";
+    let mut indices = HashMap::new();
+    let mut jars = HashSet::new();
+    for (index, entry) in reader.cdrs().iter().enumerate() {
+        let Ok(name) = std::str::from_utf8(entry.insecure_file_name.as_bytes()) else {
+            continue;
+        };
+        if is_nested_jar(name) {
+            jars.insert(name.to_owned());
+        }
+        // Ambiguous ZIP names must not supply proof when the loader could read another entry.
+        indices
+            .entry(name.to_owned())
+            .and_modify(|index| *index = None)
+            .or_insert(Some(index));
     }
 
+    let mut out = JarDependencies::default();
+    for name in MANIFESTS.into_iter().chain([JARJAR_METADATA]) {
+        let Some(&index) = indices.get(name) else {
+            continue;
+        };
+        if name == LEGACY_FORGE && !out.provides.is_empty() {
+            continue;
+        }
+        let bytes =
+            read_verified_entry(reader, index?, polyio::MAX_ZIP_ENTRY_BYTES, budget).await?;
+        let text = lenient_manifest_text(name, &bytes)?;
+        let text = text.as_ref();
+        if matches!(name, FABRIC | QUILT | JARJAR_METADATA) {
+            let json: serde_json::Value = serde_json::from_str(text).ok()?;
+            match name {
+                FABRIC => collect_declared_jars(&json, Some("file"), &mut jars)?,
+                QUILT => {
+                    collect_declared_jars(&json, None, &mut jars)?;
+                    collect_declared_jars(json.get("quilt_loader")?, None, &mut jars)?;
+                }
+                _ => {
+                    json.get("jars")?;
+                    collect_declared_jars(&json, Some("path"), &mut jars)?;
+                    continue;
+                }
+            }
+        }
+        if !manifest_can_verify_dependencies(name, text) {
+            return None;
+        }
+        let parsed = parse_dependencies(name, text)?;
+        if parsed.provides.is_empty() {
+            return None;
+        }
+        out.provides.extend(parsed.provides);
+        out.requires.extend(parsed.requires);
+    }
+    for name in jars {
+        let index = (*indices.get(&name)?)?;
+        nested.push(read_verified_entry(reader, index, u64::MAX, budget).await?);
+    }
+    Some(out)
+}
+
+fn lenient_manifest_text<'a>(name: &str, bytes: &'a [u8]) -> Option<Cow<'a, str>> {
+    let text = std::str::from_utf8(bytes).ok()?;
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+    if name.ends_with(".toml") {
+        return Some(Cow::Borrowed(text));
+    }
+    Some(Cow::Owned(
+        text.replace(|c: char| c.is_ascii_control(), " "),
+    ))
+}
+
+async fn read_verified_entry<R: AsyncBufRead + AsyncSeek + Unpin>(
+    reader: &mut ZipArchiveReader<R>,
+    index: usize,
+    limit: u64,
+    budget: &mut u64,
+) -> Option<Vec<u8>> {
+    let size = reader.cdrs()[index].uncompressed_size().ok()?;
+    if size > limit.min(*budget) {
+        return None;
+    }
+    let mut entry = reader.file(index).await.ok()?;
+    let mut bytes = Vec::new();
+    (&mut entry)
+        .take(size + 1)
+        .read_to_end(&mut bytes)
+        .await
+        .ok()?;
+    // The reader also verifies the CRC at EOF.
+    if bytes.len() as u64 != size {
+        return None;
+    }
+    *budget -= size;
+    Some(bytes)
+}
+
+fn collect_declared_jars(
+    metadata: &serde_json::Value,
+    path_field: Option<&str>,
+    jars: &mut HashSet<String>,
+) -> Option<()> {
+    if let Some(entries) = metadata.get("jars") {
+        for entry in entries.as_array()? {
+            let path = match path_field {
+                Some(field) => entry.get(field)?.as_str()?,
+                None => entry.as_str()?,
+            };
+            jars.insert(path.strip_prefix("./").unwrap_or(path).to_owned());
+        }
+    }
+    Some(())
+}
+
+fn manifest_can_verify_dependencies(name: &str, text: &str) -> bool {
     match name {
         FABRIC => serde_json::from_str::<serde_json::Value>(text).is_ok_and(|value| {
-            no_declared_jars(&value)
-                && value.get("requires").is_none()
+            value.get("requires").is_none()
+                && value.get("provides").is_none_or(|entries| {
+                    entries
+                        .as_array()
+                        .is_some_and(|entries| entries.iter().all(|id| id.is_string()))
+                })
                 && value
                     .get("depends")
                     .is_none_or(serde_json::Value::is_object)
         }),
         QUILT => serde_json::from_str::<serde_json::Value>(text).is_ok_and(|value| {
-            no_declared_jars(&value)
-                && value.get("quilt_loader").is_some_and(|loader| {
-                    no_declared_jars(loader)
-                        && ["depends", "provides"].into_iter().all(|key| {
-                            loader.get(key).is_none_or(|entries| {
-                                entries.as_array().is_some_and(|entries| {
-                                    entries.iter().all(|entry| {
-                                        // Group-qualified IDs and dependency
-                                        // alternatives require more than a literal ID.
-                                        quilt_id(entry)
-                                            .is_some_and(|id| !id.is_empty() && !id.contains(':'))
-                                            && entry.get("group").is_none()
-                                            && entry
-                                                .get("optional")
-                                                .is_none_or(serde_json::Value::is_boolean)
-                                    })
-                                })
+            value.get("quilt_loader").is_some_and(|loader| {
+                ["depends", "provides"].into_iter().all(|key| {
+                    loader.get(key).is_none_or(|entries| {
+                        entries.as_array().is_some_and(|entries| {
+                            entries.iter().all(|entry| {
+                                // Group-qualified IDs and dependency
+                                // alternatives require more than a literal ID.
+                                quilt_id(entry)
+                                    .is_some_and(|id| !id.is_empty() && !id.contains(':'))
+                                    && entry.get("group").is_none()
+                                    && entry
+                                        .get("optional")
+                                        .is_none_or(serde_json::Value::is_boolean)
                             })
                         })
+                    })
                 })
+            })
         }),
         LEGACY_FORGE => false,
         _ => true,
@@ -833,7 +952,9 @@ fn quilt_id(value: &serde_json::Value) -> Option<String> {
 fn forge_required(dep: &toml::Value) -> bool {
     match dep.get("type").and_then(|v| v.as_str()) {
         Some(kind) => kind.eq_ignore_ascii_case("required"),
-        None => dep.get("mandatory").and_then(|v| v.as_bool()) == Some(true),
+        // NeoForge allows the type to be omitted. Only an explicit opt-out
+        // lets Undo treat an untyped dependency as optional.
+        None => dep.get("mandatory").and_then(|v| v.as_bool()) != Some(false),
     }
 }
 
@@ -857,27 +978,30 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_fabric_jar_outside_standard_prefixes_is_unverified() {
-        let dir = polyio::testing::ScratchDir::new("undo_external_embedded_jar");
-        let jar = dir.path().join("outer.jar");
+    async fn sloppy_but_loadable_manifests_are_verified() {
+        let dir = polyio::testing::ScratchDir::new("undo_lenient_manifest");
+        let jar = dir.path().join("mod.jar");
         polyio::create_dir_all(dir.path()).await.unwrap();
         let file = tokio::fs::File::create(&jar).await.unwrap();
         let mut writer = async_zip::tokio::write::ZipFileWriter::with_tokio(file);
-        for (name, bytes) in [
-            (
-                FABRIC,
-                br#"{"id":"outer", "jars":[{"file":"assets/extra.jar"}]}"#.as_slice(),
-            ),
-            ("assets/extra.jar", b"opaque nested jar".as_slice()),
-        ] {
-            let entry =
-                async_zip::ZipEntryBuilder::new(name.into(), async_zip::Compression::Stored);
-            writer.write_entry_whole(entry, bytes).await.unwrap();
-        }
+        let entry = async_zip::ZipEntryBuilder::new(FABRIC.into(), async_zip::Compression::Stored);
+        let manifest =
+            "\u{feff}{\"id\":\"etf\",\"description\":\"one\ntwo\",\"depends\":{\"fabric-api\":\"*\"}}";
+        writer
+            .write_entry_whole(entry, manifest.as_bytes())
+            .await
+            .unwrap();
+        let entry =
+            async_zip::ZipEntryBuilder::new(LEGACY_FORGE.into(), async_zip::Compression::Stored);
+        writer
+            .write_entry_whole(entry, br#"[{"modid":"${mod_id}"}]"#)
+            .await
+            .unwrap();
         writer.close().await.unwrap();
 
-        assert_eq!(read_jar_dependencies(&jar).await.provides, ["outer"]);
-        assert!(verified_jar_dependencies(&jar).await.is_none());
+        let verified = verified_jar_dependencies(&jar).await.unwrap();
+        assert_eq!(verified.provides, ["etf"]);
+        assert_eq!(verified.requires, ["fabric-api"]);
     }
 
     #[test]

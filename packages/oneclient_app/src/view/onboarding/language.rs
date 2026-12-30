@@ -1,6 +1,6 @@
 use freya::prelude::*;
 
-use crate::components::{IconType, ScrollArea};
+use crate::components::{IconType, Pressable, ScrollArea};
 use crate::hooks::{
     Actions, has_migration_data, use_dispatch, use_migration, use_onboarding_selection,
     use_settings_snapshot,
@@ -87,7 +87,7 @@ fn language_row(
         Color::TRANSPARENT
     };
 
-    rect()
+    let row = rect()
         .horizontal()
         .width(Size::fill())
         .content(Content::Flex)
@@ -98,7 +98,6 @@ fn language_row(
         .maybe(active, |el| {
             el.border(border_all_color(1., colors::brand()))
         })
-        .a11y_role(AccessibilityRole::Button)
         .cursor(CursorIcon::Pointer)
         .on_press({
             let name = name.clone();
@@ -134,6 +133,8 @@ fn language_row(
                     colors::fg_secondary()
                 })
                 .into_element()
-        }))
+        }));
+    Pressable::new(row)
+        .outline(colors::fg_strong())
         .into_element()
 }

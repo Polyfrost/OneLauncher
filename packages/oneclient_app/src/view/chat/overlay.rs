@@ -1,6 +1,6 @@
 use freya::prelude::*;
 
-use crate::components::{OVERLAY_BASE_LEVEL, OverlayPopup, popup_surface, use_popup_intro};
+use crate::components::{OVERLAY_BASE_LEVEL, OverlayPopup, popup_surface};
 use crate::hooks::{use_chat_allowed, use_dispatch, use_social_open, use_social_popped_notice};
 use crate::i18n::t;
 use crate::theme::{self, colors, rounded, text_size};
@@ -58,7 +58,7 @@ impl Component for DockedPanel {
             )
             .on_close(move |()| dispatch.close_social())
             .child(
-                popup_surface(use_popup_intro())
+                popup_surface()
                     .width(Size::px(DOCKED_WIDTH_PX))
                     .height(Size::px(height))
                     .overflow(Overflow::Clip)

@@ -1,14 +1,21 @@
 {
-  "name": "PolyGlass Dark",
+  "name": "Polyfrost Dark",
   "colors": {
     "light": false,
     "page": "#11171C",
-    "page_elevated": "#151C22",
-    "card": "#1A2229",
+    "page_elevated": "#141B21",
+    "card": "#171F24",
     "component": "#1A2229",
-    "border": "#FFFFFF1A",
+    "border": "#D5DBFF1A",
     "text": "#D5DBFF",
-    "text_secondary": "#757883",
-    "accent": "#2B4BFF"
+    "text_secondary": "#959CBA",
+    "accent": "#405DFF",
+    "danger": "#FB7971",
+    "success": "#19B66F",
+    "warning": "#DC9100",
+    "info": "#00AAEC",
+    "border_control": "#D5DBFF6B",
+    "on_accent": "#FFFFFF",
+    "focus_ring": "#405DFF"
   }
 }

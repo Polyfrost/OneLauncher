@@ -1,10 +1,11 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 
+use accesskit::Toggled;
 use freya::prelude::*;
 use oneclient_content::modpacks::SettingFile;
 
-use crate::components::{Button, Icon, IconType, ScrollArea, TextInput};
+use crate::components::{Button, Icon, IconType, Pressable, ScrollArea, TextInput};
 use crate::i18n::{t, tf};
 use crate::theme::{self, colors, rounded, text_size};
 use crate::ui::border_all_color;
@@ -83,6 +84,11 @@ impl FileChoice {
         }
     }
 
+    #[must_use]
+    pub fn left_out_preserving(&self, previous: &BTreeSet<String>) -> BTreeSet<String> {
+        merge_left_out(previous, &self.all(), self.left_out())
+    }
+
     pub fn leave_out(mut self, left_out: &BTreeSet<String>) {
         if left_out.is_empty() {
             self.chosen.set(None);
@@ -91,6 +97,15 @@ impl FileChoice {
         let chosen: BTreeSet<String> = self.all().difference(left_out).cloned().collect();
         self.chosen.set(Some(chosen));
     }
+}
+
+fn merge_left_out(
+    previous: &BTreeSet<String>,
+    listed: &BTreeSet<String>,
+    mut current: BTreeSet<String>,
+) -> BTreeSet<String> {
+    current.extend(previous.difference(listed).cloned());
+    current
 }
 
 fn next_choice(
@@ -181,17 +196,12 @@ pub fn note(text: impl Into<String>, size: f32) -> Element {
 }
 
 pub fn settings_file_picker(choice: FileChoice, fill: bool) -> Vec<Element> {
-    let files = match choice.files.read().clone() {
-        None => return vec![note(t("oneclient.components.settings_files.loading"), 12.5)],
-        Some(files) if files.is_empty() => {
-            return vec![note(t("oneclient.components.settings_files.empty"), 12.5)];
-        }
-        Some(files) => files,
-    };
+    let files = choice.files.read().clone();
     let search = TextInput::new(choice.query)
         .search()
         .clearable()
         .width(Size::fill())
+        .enabled(files.as_ref().is_some_and(|files| !files.is_empty()))
         .placeholder(t("oneclient.components.settings_files.search"))
         .leading(
             Icon::new(IconType::SearchMd)
@@ -234,6 +244,7 @@ pub fn file_choice_header(choice: FileChoice) -> Element {
             Button::new()
                 .ghost()
                 .small()
+                .enabled(total > 0)
                 .on_press(move |_| chosen.set(Some(BTreeSet::new())))
                 .text(t("oneclient.components.settings_files.select_none")),
         )
@@ -241,18 +252,50 @@ pub fn file_choice_header(choice: FileChoice) -> Element {
             Button::new()
                 .primary()
                 .small()
+                .enabled(total > 0)
                 .on_press(move |_| chosen.set(None))
                 .text(t("oneclient.components.settings_files.select_all")),
         )
         .into_element()
 }
 
-fn file_list(choice: FileChoice, files: Vec<SettingFile>, fill: bool) -> Element {
+fn file_list(choice: FileChoice, files: Option<Vec<SettingFile>>, fill: bool) -> Element {
+    let frame = rect()
+        .width(Size::fill())
+        .height(if fill {
+            Size::flex(1.)
+        } else {
+            Size::px(LIST_HEIGHT)
+        })
+        .corner_radius(rounded(10.))
+        .background(colors::page())
+        .border(border_all_color(1., colors::component_border()))
+        .overflow(Overflow::Clip);
+    let message = |key| {
+        rect()
+            .width(Size::fill())
+            .padding(8.)
+            .child(note(t(key), 12.5))
+    };
+
+    let Some(files) = files else {
+        return frame
+            .child(message("oneclient.components.settings_files.loading"))
+            .into_element();
+    };
+    if files.is_empty() {
+        return frame
+            .child(message("oneclient.components.settings_files.empty"))
+            .into_element();
+    }
+
     let query = choice.query.read().clone();
     let searching = !query.trim().is_empty();
     let groups = group_files(&files, &query);
     if groups.is_empty() {
-        return note(t("oneclient.components.settings_files.no_match"), 12.5);
+        return frame
+            .child(message("oneclient.components.settings_files.no_match"))
+            .into_element();
     }
     let expanded = choice.expanded.read().clone();
     let mut rows = Vec::new();
@@ -267,21 +310,11 @@ fn file_list(choice: FileChoice, files: Vec<SettingFile>, fill: bool) -> Element
     let groups = Rc::new(groups);
     let rows = Rc::new(rows);
     let count = rows.len();
-    let scroll = ScrollArea::new().width(Size::fill());
-    let scroll = if fill {
-        scroll.height(Size::fill())
-    } else {
-        scroll.height(Size::Inner).max_height(Size::px(LIST_HEIGHT))
-    };
-    rect()
-        .width(Size::fill())
-        .height(if fill { Size::flex(1.) } else { Size::Inner })
-        .corner_radius(rounded(10.))
-        .background(colors::page())
-        .border(border_all_color(1., colors::component_border()))
-        .overflow(Overflow::Clip)
+    frame
         .child(
-            scroll
+            ScrollArea::new()
+                .width(Size::fill())
+                .height(Size::fill())
                 .padding(Gaps::new_all(4.))
                 .lazy(count, ROW_HEIGHT, ROW_GAP, move |i| match rows[i] {
                     Row::Group(group) => {
@@ -297,6 +330,16 @@ fn file_list(choice: FileChoice, files: Vec<SettingFile>, fill: bool) -> Element
                 }),
         )
         .into_element()
+}
+
+impl Mark {
+    fn toggled(self) -> Toggled {
+        match self {
+            Mark::Off => Toggled::False,
+            Mark::Some => Toggled::Mixed,
+            Mark::On => Toggled::True,
+        }
+    }
 }
 
 fn tick(mark: Mark) -> Rect {
@@ -351,54 +394,69 @@ fn group_row(group: &Group, files: &[SettingFile], choice: FileChoice, expanded:
     let key = group.key.clone();
     let mut open = choice.expanded;
 
-    rect()
-        .horizontal()
-        .width(Size::fill())
-        .height(Size::fill())
-        .content(Content::Flex)
-        .cross_align(Alignment::Center)
-        .spacing(8.)
-        .padding(Gaps::new(0., 10., 0., 8.))
-        .corner_radius(rounded(8.))
-        .maybe(expanded, |row| row.background(colors::component_bg()))
-        .cursor(CursorIcon::Pointer)
-        .on_press(move |_| {
-            let mut keys = open.read().clone();
-            if !keys.remove(&key) {
-                keys.insert(key.clone());
-            }
-            open.set(keys);
-        })
-        .child(tick(mark).on_press(move |e: Event<PressEventData>| {
-            e.stop_propagation();
-            choice.set_many(paths.clone(), mark != Mark::On);
-        }))
-        .child(
-            Icon::new(if expanded {
-                IconType::ChevronDown
-            } else {
-                IconType::ChevronRight
+    Pressable::new(
+        rect()
+            .horizontal()
+            .width(Size::fill())
+            .height(Size::fill())
+            .content(Content::Flex)
+            .cross_align(Alignment::Center)
+            .spacing(8.)
+            .padding(Gaps::new(0., 10., 0., 8.))
+            .corner_radius(rounded(8.))
+            .maybe(expanded, |row| row.background(colors::component_bg()))
+            .cursor(CursorIcon::Pointer)
+            .on_press(move |_| {
+                let mut keys = open.read().clone();
+                if !keys.remove(&key) {
+                    keys.insert(key.clone());
+                }
+                open.set(keys);
             })
-            .size(14.)
-            .color(colors::fg_secondary()),
-        )
-        .child(
-            label()
-                .text(group.name.clone())
-                .width(Size::flex(1.))
-                .font_size(text_size(13.5))
-                .font_weight(FontWeight::SEMI_BOLD)
-                .max_lines(1)
-                .text_overflow(TextOverflow::Ellipsis)
-                .color(colors::fg_primary()),
-        )
-        .child(
-            label()
-                .text(count)
-                .font_size(text_size(12.5))
+            .child(
+                Pressable::new(
+                    tick(mark)
+                        .a11y_alt(group.name.clone())
+                        .a11y_builder(move |node| node.set_toggled(mark.toggled()))
+                        .on_press(move |e: Event<PressEventData>| {
+                            e.stop_propagation();
+                            choice.set_many(paths.clone(), mark != Mark::On);
+                        }),
+                )
+                .role(AccessibilityRole::CheckBox)
+                .outline(if mark == Mark::Off {
+                    colors::brand()
+                } else {
+                    colors::on_brand()
+                }),
+            )
+            .child(
+                Icon::new(if expanded {
+                    IconType::ChevronDown
+                } else {
+                    IconType::ChevronRight
+                })
+                .size(14.)
                 .color(colors::fg_secondary()),
-        )
-        .into_element()
+            )
+            .child(
+                label()
+                    .text(group.name.clone())
+                    .width(Size::flex(1.))
+                    .font_size(text_size(13.5))
+                    .font_weight(FontWeight::SEMI_BOLD)
+                    .max_lines(1)
+                    .text_overflow(TextOverflow::Ellipsis)
+                    .color(colors::fg_primary()),
+            )
+            .child(
+                label()
+                    .text(count)
+                    .font_size(text_size(12.5))
+                    .color(colors::fg_secondary()),
+            ),
+    )
+    .into_element()
 }
 
 fn file_row(file: &SettingFile, choice: FileChoice) -> Element {
@@ -409,43 +467,46 @@ fn file_row(file: &SettingFile, choice: FileChoice) -> Element {
     let selected = choice.is_chosen(&file.path);
     let toggled = file.path.clone();
 
-    rect()
-        .horizontal()
-        .width(Size::fill())
-        .height(Size::fill())
-        .content(Content::Flex)
-        .cross_align(Alignment::Center)
-        .spacing(10.)
-        .padding(Gaps::new(0., 10., 0., FILE_INDENT))
-        .corner_radius(rounded(8.))
-        .cursor(CursorIcon::Pointer)
-        .on_press(move |_| choice.toggle(&toggled))
-        .child(tick(if selected { Mark::On } else { Mark::Off }))
-        .child(
-            label()
-                .text(name.to_string())
-                .width(Size::flex(1.))
-                .font_size(text_size(13.))
-                .max_lines(1)
-                .text_overflow(TextOverflow::Ellipsis)
-                .color(if selected {
-                    colors::fg_primary()
-                } else {
-                    colors::fg_secondary()
-                }),
-        )
-        .maybe_child((!dir.is_empty()).then(|| {
-            label()
-                .text(format!("{dir}/"))
-                .max_width(Size::px(DIR_MAX_WIDTH))
-                .font_size(text_size(11.5))
-                .font_family(theme::mono_font())
-                .max_lines(1)
-                .text_overflow(TextOverflow::Ellipsis)
-                .color(colors::fg_secondary())
-                .into_element()
-        }))
-        .into_element()
+    Pressable::new(
+        rect()
+            .horizontal()
+            .width(Size::fill())
+            .height(Size::fill())
+            .content(Content::Flex)
+            .cross_align(Alignment::Center)
+            .spacing(10.)
+            .padding(Gaps::new(0., 10., 0., FILE_INDENT))
+            .corner_radius(rounded(8.))
+            .cursor(CursorIcon::Pointer)
+            .a11y_builder(move |node| node.set_toggled(Toggled::from(selected)))
+            .on_press(move |_| choice.toggle(&toggled))
+            .child(tick(if selected { Mark::On } else { Mark::Off }))
+            .child(
+                label()
+                    .text(name.to_string())
+                    .width(Size::flex(1.))
+                    .font_size(text_size(13.))
+                    .max_lines(1)
+                    .text_overflow(TextOverflow::Ellipsis)
+                    .color(if selected {
+                        colors::fg_primary()
+                    } else {
+                        colors::fg_secondary()
+                    }),
+            )
+            .maybe_child((!dir.is_empty()).then(|| {
+                label()
+                    .text(format!("{dir}/"))
+                    .max_width(Size::px(DIR_MAX_WIDTH))
+                    .font_size(text_size(11.5))
+                    .font_family(theme::mono_font())
+                    .max_lines(1)
+                    .text_overflow(TextOverflow::Ellipsis)
+                    .color(colors::fg_secondary())
+                    .into_element()
+            })),
+    )
+    .into_element()
 }
 
 #[cfg(test)]

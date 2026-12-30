@@ -11,7 +11,7 @@ use oneclient_content::bundles::bundle_override_paths;
 use oneclient_content::packages::release_migration::{
     ReleaseMigrationPackage, ReleaseMigrationPlan, SkipReason, add_to_waitlist,
     apply_release_migration_dependency, apply_release_migration_package, has_migratable_packages,
-    has_packages_to_migrate,
+    has_packages_to_migrate, pending_release_migration,
 };
 
 use crate::LauncherResult;
@@ -660,44 +660,79 @@ pub async fn migrate_release_packages(
     packages: Vec<ReleaseMigrationPackage>,
     copy_configs_too: bool,
     title: String,
-) -> Option<MigrationOutcome> {
-    let _write = crate::busy::ClusterWrite::take(target.id);
-    let content = state.services.content();
+) -> oneclient_content::ContentResult<Option<MigrationOutcome>> {
+    migrate_release_packages_with(
+        state,
+        source,
+        target,
+        plan,
+        packages,
+        copy_configs_too,
+        title,
+        || {},
+    )
+    .await
+}
 
+async fn carry_bundle_choices(
+    source: Option<&Cluster>,
+    target: &Cluster,
+    content: &oneclient_content::ContentCtx,
+) {
     if let Some(source) = source
         && let Err(err) =
-            oneclient_content::bundles::inherit_bundle_choices(source.id, target.id, &content).await
+            oneclient_content::bundles::inherit_bundle_choices(source.id, target.id, content).await
     {
         tracing::warn!(error = %err, "could not carry the bundle choices over to the target");
     }
+}
 
-    if packages.is_empty() {
-        return None;
-    }
-
-    let chosen: HashSet<String> = packages
-        .iter()
-        .map(|package| package.source_hash.clone())
-        .collect();
-    let (dependencies, unavailable): (Vec<_>, Vec<_>) = match plan {
-        Some(plan) => (
-            plan.dependencies
-                .iter()
-                .filter(|dependency| dependency.is_needed_by(&chosen))
-                .map(|dependency| (dependency.clone(), dependency.enabled_for(&packages)))
-                .collect(),
-            plan.unavailable
-                .iter()
-                .filter(|skip| skip.reason == SkipReason::NoCompatibleVersion)
-                .cloned()
-                .collect(),
-        ),
-        None => (Vec::new(), Vec::new()),
+#[allow(clippy::too_many_arguments)]
+pub async fn migrate_release_packages_with(
+    state: &Arc<LauncherState>,
+    source: Option<&Cluster>,
+    target: &Cluster,
+    plan: Option<&ReleaseMigrationPlan>,
+    packages: Vec<ReleaseMigrationPackage>,
+    copy_configs_too: bool,
+    title: String,
+    on_validated: impl FnOnce(),
+) -> oneclient_content::ContentResult<Option<MigrationOutcome>> {
+    let _write = crate::busy::ClusterWrite::take(target.id);
+    let content = state.services.content();
+    // Shown from here on, as a running install can hold the instance for minutes
+    let session = (!packages.is_empty())
+        .then(|| oneclient_events::GroupedProgressSession::start(&state.services.events, title));
+    let instance = oneclient_content::packages::instance_package_guard(target.id).await;
+    let Some(session) = session else {
+        carry_bundle_choices(source, target, &content).await;
+        on_validated();
+        return Ok(None);
     };
+
+    let mutation = oneclient_content::packages::package_mutation_guard().await;
+    // A failed check returns here, which leaves the offer for the next start.
+    let (packages, dependencies) =
+        pending_release_migration(target.id, packages, plan, state.bundles.as_ref(), &content)
+            .await?;
+    // The waits above can outlast a launch, and the dialog that blocks this has closed by now
+    if crate::busy::is_launching(target.id) || state.games.is_active(target.id) {
+        return Err(oneclient_content::ContentError::InvalidData {
+            reason: "The game was started before the migration could".into(),
+        });
+    }
+    on_validated();
+    // Taken again for each package, so an Undo elsewhere can get in between downloads
+    drop(mutation);
+    let unavailable: Vec<_> = plan
+        .into_iter()
+        .flat_map(|plan| &plan.unavailable)
+        .filter(|skip| skip.reason == SkipReason::NoCompatibleVersion)
+        .cloned()
+        .collect();
     let waitlisted = !source.is_some_and(|source| source.mc_loader != target.mc_loader);
     let total = packages.len() + dependencies.len();
 
-    let session = oneclient_events::GroupedProgressSession::start(&state.services.events, title);
     session.expect(
         oneclient_events::TaskCategory::Packages,
         total as u64,
@@ -706,21 +741,24 @@ pub async fn migrate_release_packages(
 
     let mut migrated = 0usize;
     let mut blocked: HashSet<String> = HashSet::new();
-    for (dependency, enabled) in &dependencies {
+    for dependency in &dependencies {
+        let enabled = dependency.enabled_for(&packages);
         let child = session.child(
             dependency.project.name.clone(),
             1,
             oneclient_events::TaskCategory::Packages,
         );
-        match apply_release_migration_dependency(
+        let mutation = oneclient_content::packages::package_mutation_guard().await;
+        let applied = apply_release_migration_dependency(
             target.id,
             dependency,
-            *enabled,
+            enabled,
             Some(&child),
             &content,
         )
-        .await
-        {
+        .await;
+        drop(mutation);
+        match applied {
             Ok(_) => migrated += 1,
             Err(err) => {
                 tracing::warn!(
@@ -748,7 +786,11 @@ pub async fn migrate_release_packages(
             child.finish();
             continue;
         }
-        match apply_release_migration_package(target.id, package, Some(&child), &content).await {
+        let mutation = oneclient_content::packages::package_mutation_guard().await;
+        let applied =
+            apply_release_migration_package(target.id, package, Some(&child), &content).await;
+        drop(mutation);
+        match applied {
             Ok(_) => migrated += 1,
             Err(err) => tracing::warn!(
                 package = %package.display_name,
@@ -758,6 +800,10 @@ pub async fn migrate_release_packages(
         }
         child.finish();
     }
+
+    // Even if every download failed: the offer is gone by now, so nothing else would copy them
+    carry_bundle_choices(source, target, &content).await;
+    drop(instance);
 
     if !waitlisted {
         tracing::info!(
@@ -776,9 +822,9 @@ pub async fn migrate_release_packages(
         }
     }
 
-    Some(MigrationOutcome {
+    Ok(Some(MigrationOutcome {
         migrated,
         total,
         session_id: session.detach(),
-    })
+    }))
 }

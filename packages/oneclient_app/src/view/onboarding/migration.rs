@@ -2,7 +2,7 @@ use freya::prelude::*;
 use freya::router::RouterContext;
 use oneclient_core::{MigrationDetection, MigrationSource, SourceInstance};
 
-use crate::components::{Button, Icon, IconType, ScrollArea};
+use crate::components::{Button, Icon, IconType, Pressable, ScrollArea};
 use crate::hooks::{
     ClusterBundles, migration_detection, onboarding_bundles_items, use_migration,
     use_onboarding_bundles, use_onboarding_selection,
@@ -311,7 +311,6 @@ fn version_card(
 
     if importable {
         card = card
-            .a11y_role(AccessibilityRole::Button)
             .cursor(CursorIcon::Pointer)
             .on_press(move |_| on_select(()));
     }
@@ -350,7 +349,13 @@ fn version_card(
         card = card.child(targets);
     }
 
-    card.into_element()
+    if importable {
+        Pressable::new(card)
+            .outline(colors::fg_strong())
+            .into_element()
+    } else {
+        card.into_element()
+    }
 }
 
 /// A standalone import choice with no associated version (e.g. "Don't import")
@@ -368,7 +373,7 @@ fn import_choice_card(
         (colors::page_elevated(), colors::component_border())
     };
 
-    rect()
+    let card = rect()
         .horizontal()
         .width(Size::fill())
         .content(Content::Flex)
@@ -378,7 +383,6 @@ fn import_choice_card(
         .corner_radius(rounded(10.))
         .background(bg)
         .border(border_all_color(1., border_color))
-        .a11y_role(AccessibilityRole::Button)
         .cursor(CursorIcon::Pointer)
         .on_press(move |_| on_press(()))
         .child(
@@ -416,7 +420,9 @@ fn import_choice_card(
                         .color(colors::on_brand())
                 })
                 .or_else(|| trailing.map(|i| Icon::new(i).size(16.))),
-        )
+        );
+    Pressable::new(card)
+        .outline(colors::fg_strong())
         .into_element()
 }
 

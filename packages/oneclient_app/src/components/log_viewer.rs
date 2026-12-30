@@ -224,7 +224,13 @@ impl Component for LogViewer {
             .unwrap_or(count);
         let max_digits = (max_number.max(1) as f32).log10().floor() as usize + 1;
         let num_col_w = max_digits as f32 * (LINE_FONT_SIZE * 0.62) + 6.;
-        let content_w = ROW_PAD_X + num_col_w + NUM_GAP + max_chars as f32 * CHAR_W + ROW_PAD_X;
+        // Ends clear of the scrollbar, so the longest line can be read to its last letter
+        let content_w = ROW_PAD_X
+            + num_col_w
+            + NUM_GAP
+            + max_chars as f32 * CHAR_W
+            + ROW_PAD_X
+            + crate::components::SCROLLBAR_GUTTER;
 
         let scroll = use_scroll_controller(ScrollConfig::default);
         let mut auto_scroll = use_state(|| streaming);
@@ -241,54 +247,91 @@ impl Component for LogViewer {
 
         rect()
             .vertical()
+            .content(Content::Flex)
             .width(Size::fill())
             .height(Size::fill())
             .overflow(Overflow::Clip)
             .background(colors::page_elevated())
-            .corner_radius(rounded(12.))
+            .corner_radius(theme::rounded(12.))
+            .border(
+                crate::ui::border_all_color(1., colors::component_border())
+                    .alignment(BorderAlignment::Inner),
+            )
             .maybe_child(
                 (!self.title.is_empty() || self.actions.is_some())
                     .then(|| toolbar(self.title.clone(), self.actions.clone())),
             )
             .maybe_child(self.header.clone())
             .child(
-                ScrollArea::new()
-                    .scroll_controller(scroll)
-                    .horizontal(content_w)
-                    .stick_bottom(stick_bottom)
-                    .on_user_scroll(move |_| {
-                        if streaming {
-                            auto_scroll.set_if_modified(false);
-                        }
-                    })
-                    .on_overscroll_bottom(move |_| {
-                        if streaming {
-                            auto_scroll.set_if_modified(true);
-                        }
-                    })
-                    .content(move |ctx: ScrollAreaCtx| {
-                        scroll_body(BodyArgs {
-                            ctx,
-                            scroll,
-                            lines: lines.clone(),
-                            content_h,
-                            content_w,
-                            num_col_w,
-                            count,
-                            sel_anchor,
-                            sel_focus,
-                            selecting,
-                            numbers: numbers.clone(),
-                            on_jump: on_jump.clone(),
-                            jump_to,
-                            auto_scroll,
-                            flash_line,
-                            flash_anim,
-                            flash,
-                        })
-                    }),
+                rect()
+                    .width(Size::fill())
+                    .height(Size::flex(1.))
+                    // Inside the frame's border, which this fill would paint over
+                    .margin(Gaps::new(0., 1., 1., 1.))
+                    // Square under the header, round where it meets the frame's corners
+                    .corner_radius(CornerRadius::new(
+                        0.,
+                        0.,
+                        theme::rounded_px(11.),
+                        theme::rounded_px(11.),
+                    ))
+                    .overflow(Overflow::Clip)
+                    .background(colors::page())
+                    .maybe_child((streaming && count == 0).then(|| {
+                        rect()
+                            .position(Position::new_absolute().top(0.).left(0.))
+                            .width(Size::percent(100.))
+                            .height(Size::percent(100.))
+                            .center()
+                            .interactive(false)
+                            .child(
+                                label()
+                                    .text(t("oneclient.components.log_viewer.waiting"))
+                                    .font_size(text_size(13.))
+                                    .color(colors::fg_secondary()),
+                            )
+                    }))
+                    .child(
+                        ScrollArea::new()
+                            .scroll_controller(scroll)
+                            .horizontal(content_w)
+                            .stick_bottom(stick_bottom)
+                            .on_user_scroll(move |_| {
+                                if streaming {
+                                    auto_scroll.set_if_modified(false);
+                                }
+                            })
+                            .on_overscroll_bottom(move |_| {
+                                if streaming {
+                                    auto_scroll.set_if_modified(true);
+                                }
+                            })
+                            .content(move |ctx: ScrollAreaCtx| {
+                                scroll_body(BodyArgs {
+                                    ctx,
+                                    scroll,
+                                    lines: lines.clone(),
+                                    content_h,
+                                    content_w,
+                                    num_col_w,
+                                    count,
+                                    sel_anchor,
+                                    sel_focus,
+                                    selecting,
+                                    numbers: numbers.clone(),
+                                    on_jump: on_jump.clone(),
+                                    jump_to,
+                                    auto_scroll,
+                                    flash_line,
+                                    flash_anim,
+                                    flash,
+                                })
+                            }),
+                    ),
             )
-            .maybe_child(streaming.then(|| AutoScrollFab { auto_scroll }.into_element()))
+            .maybe_child(
+                (streaming && count > 0).then(|| AutoScrollFab { auto_scroll }.into_element()),
+            )
     }
 }
 
@@ -300,7 +343,7 @@ fn toolbar(title: String, actions: Option<Element>) -> impl IntoElement {
         .cross_align(Alignment::Center)
         .content(Content::Flex)
         .padding(if has_actions {
-            Gaps::new(10., 14., 10., 20.)
+            Gaps::new(8., 12., 8., 20.)
         } else {
             Gaps::new(12., 20., 0., 20.)
         })
@@ -349,7 +392,11 @@ impl Component for AutoScrollFab {
             .position(Position::new_absolute().bottom(16.).right(22.))
             // Above the ScrollArea thumbs (Layer 999) so it paints and takes pointer events on top
             .layer(Layer::Relative(1000))
-            .child(if on { button.primary() } else { button.secondary() })
+            .child(if on {
+                button.primary()
+            } else {
+                button.secondary()
+            })
     }
 }
 
@@ -466,6 +513,10 @@ fn scroll_body(args: BodyArgs) -> Element {
 
     let lines_down = lines.clone();
     let on_body_down = move |e: Event<PointerEventData>| {
+        // Middle-button scrolling must not lose the selected text
+        if !e.data().is_primary() {
+            return;
+        }
         let pos = pos_at_screen(
             &lines_down,
             geom,

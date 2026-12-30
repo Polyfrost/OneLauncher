@@ -45,6 +45,12 @@ jobs:
       - name: Live, stock Windows
         shell: bash
         run: cargo test --locked -p oneclient_net --test live_tls -- --nocapture
+      - name: Save Starfield G2
+        shell: pwsh
+        run: |
+          $c = Get-ChildItem Cert:\LocalMachine\Root, Cert:\LocalMachine\AuthRoot | Where-Object Subject -like '*Starfield Root Certificate Authority - G2*' | Select-Object -First 1
+          if (-not $c) { throw 'Starfield G2 not found' }
+          Export-Certificate -Cert $c -FilePath "$env:RUNNER_TEMP\g2.cer"
       - name: Remove Starfield G2 and turn off root updates
         shell: pwsh
         run: |
@@ -61,4 +67,26 @@ jobs:
       - name: Live, Starfield G2 missing
         shell: bash
         run: cargo test --locked -p oneclient_net --test live_tls -- --nocapture
-
+      - name: Live, Starfield G2 distrusted and missing
+        shell: pwsh
+        run: |
+          Import-Certificate "$env:RUNNER_TEMP\g2.cer" -CertStoreLocation Cert:\LocalMachine\Disallowed
+          $out = cargo test --locked -p oneclient_net --test live_tls -- --nocapture 2>&1 | Out-String
+          $out
+          if ($out -notmatch 'ERR https://cdn.modrinth.com/') { throw 'distrusted root was accepted' }
+          exit 0
+      - name: Live, Starfield G2 distrusted and installed
+        if: ${{ !cancelled() }}
+        shell: pwsh
+        run: |
+          Import-Certificate "$env:RUNNER_TEMP\g2.cer" -CertStoreLocation Cert:\LocalMachine\Root
+          $out = cargo test --locked -p oneclient_net --test live_tls -- --nocapture 2>&1 | Out-String
+          $out
+          if ($out -notmatch 'ERR https://cdn.modrinth.com/') { throw 'distrusted root was accepted' }
+          exit 0
+      - name: Crash report transport and command line build
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          cargo test --locked -p oneclient_core --lib reporting
+          cargo check --locked -p oneclient_cli

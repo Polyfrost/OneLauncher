@@ -396,13 +396,11 @@ async fn a_failed_placement_keeps_the_requested_mod_on() {
         .is_err()
     );
     assert_eq!(std::fs::read(&existing).unwrap(), jar("old"));
-    assert_eq!(
-        manifest::load(&cluster_dir, manifest::MODS_MANIFEST_NAME)
-            .await
-            .unwrap()
-            .entries,
-        previous.entries
-    );
+    let kept = manifest::load(&cluster_dir, manifest::MODS_MANIFEST_NAME)
+        .await
+        .unwrap();
+    assert_eq!(kept.entries.len(), 1);
+    assert!(kept.lists(&previous.entries[0]));
 
     sync_cluster_mods(&state, cluster.id).await;
     let links = PackageStore::list_linked_artifacts(cluster.id, &ctx)
@@ -1517,6 +1515,64 @@ async fn a_hard_linked_jar_overwritten_in_place_with_the_same_size_is_a_new_mod(
     assert_eq!(on.len(), 1);
     assert_ne!(on[0].hash, old);
     assert_eq!(std::fs::read(&placed).unwrap(), jar("new"));
+}
+
+fn swap_content_behind_the_stamp(path: &std::path::Path) {
+    let modified = std::fs::metadata(path).unwrap().modified().unwrap();
+    let mut bytes = std::fs::read(path).unwrap();
+    let last = bytes.len() - 1;
+    bytes[last] ^= 1;
+    std::fs::write(path, bytes).unwrap();
+    std::fs::File::options()
+        .write(true)
+        .open(path)
+        .unwrap()
+        .set_modified(modified)
+        .unwrap();
+}
+
+#[tokio::test]
+async fn an_unchanged_copied_jar_is_not_hashed_again() {
+    let _shared_dir = SHARED_DIR.lock().await;
+    let state = oneclient_core::dev::ephemeral_state().await.unwrap();
+    let (cluster, mods) = forge_instance(&state, "Stamped Copies").await;
+    assert!(forge_launch(&state, &cluster, true).await);
+    let old = linked(&state, cluster.id, "alpha.jar").await.hash;
+
+    let placed = mods.join("alpha.jar");
+    swap_content_behind_the_stamp(&placed);
+    assert!(!sync_cluster_mods(&state, cluster.id).await);
+    assert_eq!(linked(&state, cluster.id, "alpha.jar").await.hash, old);
+
+    let edited = std::fs::read(&placed).unwrap();
+    std::fs::remove_file(&placed).unwrap();
+    std::fs::write(&placed, edited).unwrap();
+    assert!(sync_cluster_mods(&state, cluster.id).await);
+    let links = PackageStore::list_linked_artifacts(cluster.id, &state.services.content())
+        .await
+        .unwrap();
+    assert!(
+        links
+            .iter()
+            .any(|link| link.enabled && link.cluster_file_name == "alpha.jar" && link.hash != old),
+        "a new date makes the jar count as changed"
+    );
+}
+
+#[tokio::test]
+async fn an_unchanged_hard_linked_jar_is_not_hashed_again() {
+    let _shared_dir = SHARED_DIR.lock().await;
+    let state = oneclient_core::dev::ephemeral_state().await.unwrap();
+    let (cluster, mods) = forge_instance(&state, "Stamped Links").await;
+    let old = linked(&state, cluster.id, "alpha.jar").await.hash;
+    let placed = mods.join("alpha.jar");
+    std::fs::remove_file(&placed).unwrap();
+    std::fs::hard_link(cached_jar(&state, &old).await, &placed).unwrap();
+    assert!(!sync_cluster_mods(&state, cluster.id).await);
+
+    swap_content_behind_the_stamp(&placed);
+    assert!(!sync_cluster_mods(&state, cluster.id).await);
+    assert_eq!(linked(&state, cluster.id, "alpha.jar").await.hash, old);
 }
 
 #[tokio::test]

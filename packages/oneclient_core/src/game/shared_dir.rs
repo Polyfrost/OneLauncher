@@ -1562,17 +1562,17 @@ pub async fn sync_cluster_mods(state: &LauncherState, cluster_id: i64) -> bool {
     let Some(linked) = linked_mods(&cluster, &state.services.content()).await else {
         return false;
     };
-    let Some(on_disk) = jars_on_disk(&state.services, &dir, &linked).await else {
+    let Some(on_disk) = jars_on_disk(&state.services, &dir, &linked, None).await else {
         return false;
     };
     let added: Vec<&str> = on_disk
         .iter()
-        .filter(|(name, hash)| {
+        .filter(|jar| {
             !linked
                 .iter()
-                .any(|link| link.hash == *hash || link.cluster_file_name == *name)
+                .any(|link| link.hash == jar.hash || link.cluster_file_name == jar.name)
         })
-        .map(|(name, _)| name.as_str())
+        .map(|jar| jar.name.as_str())
         .collect();
 
     let changed = import_added(&state.services, &cluster, &dir, &added, true).await;
@@ -1697,10 +1697,10 @@ fn merge_live_writes(
 ) -> MaterializedManifest {
     current
         .entries
-        .retain(|entry| !previous.entries.contains(entry) || fresh.entries.contains(entry));
+        .retain(|entry| !previous.lists(entry) || fresh.lists(entry));
 
     for entry in &fresh.entries {
-        if !previous.entries.contains(entry) && !current.contains(&entry.path) {
+        if !previous.lists(entry) && !current.contains(&entry.path) {
             current.entries.push(entry.clone());
         }
     }
@@ -1755,7 +1755,7 @@ async fn sync_mods_folder(
     let Some(linked) = linked_mods(cluster, &ctx).await else {
         return false;
     };
-    let Some(on_disk) = jars_on_disk(services, &dir, &linked).await else {
+    let Some(on_disk) = jars_on_disk(services, &dir, &linked, Some(&previous)).await else {
         return false;
     };
     let mut changed = false;
@@ -1763,7 +1763,7 @@ async fn sync_mods_folder(
     let mut added = Vec::new();
     let mut replaced: Vec<(String, String, String)> = Vec::new();
 
-    for (name, hash) in &on_disk {
+    for DiskJar { name, hash, .. } in &on_disk {
         let relative = manifest::entry_path(ContentType::Mod.folder_name(), name);
         let materialized = previous
             .entries
@@ -1786,7 +1786,9 @@ async fn sync_mods_folder(
 
         if let Some(link) = linked.iter().find(|link| &link.hash == hash) {
             if link.cluster_file_name != *name
-                && !on_disk.contains(&(link.cluster_file_name.clone(), hash.clone()))
+                && !on_disk
+                    .iter()
+                    .any(|jar| jar.name == link.cluster_file_name && jar.hash == *hash)
             {
                 tracing::info!(from = %link.cluster_file_name, to = %name, "mod renamed by hand");
                 match artifact_dao::link_cluster_artifact(&services.db, cluster.id, hash, name)
@@ -1834,7 +1836,9 @@ async fn sync_mods_folder(
         detach_overwritten_link(services, &dir.join(name), old_hash).await;
         let relative = manifest::entry_path(ContentType::Mod.folder_name(), name);
         forget_manifest_entries(root, folder.manifest_name, &[relative]).await;
-        if let Some((moved_to, _)) = on_disk.iter().find(|(_, hash)| hash == old_hash) {
+        if let Some(DiskJar { name: moved_to, .. }) =
+            on_disk.iter().find(|jar| jar.hash == *old_hash)
+        {
             // Writing over a linked jar damages the cached copy, and this may be the only good one left
             if let Err(err) = cache_local_file(&dir.join(moved_to), ContentType::Mod, &ctx).await {
                 tracing::warn!(file = %moved_to, error = %err, "failed to cache a renamed mod");
@@ -1862,7 +1866,7 @@ async fn sync_mods_folder(
         match manifest::load(root, folder.manifest_name).await {
             Some(fresh) => {
                 let mut live = live_mod_entries(&previous, &linked);
-                live.entries.retain(|entry| fresh.entries.contains(entry));
+                live.entries.retain(|entry| fresh.lists(entry));
                 hand_removed_or_renamed(&dir, ContentType::Mod, Some(&live), user_added).await
             }
             None => Default::default(),
@@ -1963,17 +1967,17 @@ async fn sync_mods_folder(
 
 fn next_mods_manifest(
     previous: &MaterializedManifest,
-    on_disk: Vec<(String, String)>,
+    on_disk: Vec<DiskJar>,
     linked: &[oneclient_content::packages::LinkedArtifactInfo],
 ) -> MaterializedManifest {
     let on_disk = MaterializedManifest::new(
         previous.cluster_id,
         on_disk
             .into_iter()
-            .map(|(name, hash)| ManifestEntry {
-                path: manifest::entry_path(ContentType::Mod.folder_name(), &name),
-                hash,
-                stamp: None,
+            .map(|jar| ManifestEntry {
+                path: manifest::entry_path(ContentType::Mod.folder_name(), &jar.name),
+                hash: jar.hash,
+                stamp: jar.stamp,
             })
             .collect(),
     );
@@ -1982,7 +1986,7 @@ fn next_mods_manifest(
     let entries = on_disk
         .entries
         .into_iter()
-        .filter(|entry| live.entries.contains(entry) || previous.entries.contains(entry))
+        .filter(|entry| live.lists(entry) || previous.lists(entry))
         .collect();
 
     MaterializedManifest::new(previous.cluster_id, entries)
@@ -2006,11 +2010,18 @@ async fn linked_mods(
     }
 }
 
+struct DiskJar {
+    name: String,
+    hash: String,
+    stamp: Option<FileStamp>,
+}
+
 async fn jars_on_disk(
     services: &LauncherServices,
     dir: &Path,
     linked: &[oneclient_content::packages::LinkedArtifactInfo],
-) -> Option<Vec<(String, String)>> {
+    previous: Option<&MaterializedManifest>,
+) -> Option<Vec<DiskJar>> {
     let mut entries = match polyio::read_dir(dir).await {
         Ok(entries) => entries,
         Err(err) => {
@@ -2038,13 +2049,24 @@ async fn jars_on_disk(
         }
 
         if let Some(hash) = cache_link_hash(services, &path, &name, linked).await {
-            out.push((name, hash));
+            out.push(DiskJar {
+                name,
+                hash,
+                stamp: None,
+            });
             continue;
         }
 
+        let mut stamp = None;
         let hash = match polyio::stat(&path).await {
             Ok(meta) if !meta.is_file() || meta.len() == 0 => continue,
-            Ok(_) => polyio::sha1_file(&path).await,
+            Ok(meta) => {
+                stamp = FileStamp::of(&meta);
+                match stamped_hash(previous, &name, stamp) {
+                    Some(hash) => Ok(hash),
+                    None => polyio::sha1_file(&path).await,
+                }
+            }
             Err(err) => Err(err),
         };
         let hash = match hash {
@@ -2062,10 +2084,29 @@ async fn jars_on_disk(
             tracing::debug!(file = %name, error = %err, "not a whole jar yet; leaving it for a later pass");
             continue;
         }
-        out.push((name, hash));
+        out.push(DiskJar { name, hash, stamp });
     }
 
     Some(out)
+}
+
+fn stamped_hash(
+    previous: Option<&MaterializedManifest>,
+    name: &str,
+    stamp: Option<FileStamp>,
+) -> Option<String> {
+    let stamp = stamp?;
+    let relative = manifest::entry_path(ContentType::Mod.folder_name(), name);
+    previous?
+        .entries
+        .iter()
+        .find(|entry| entry.path == relative && entry.stamp == Some(stamp))
+        .map(|entry| entry.hash.clone())
+}
+
+async fn file_stamp(path: &Path) -> Option<FileStamp> {
+    let meta = polyio::symlink_metadata(path).await.ok()?;
+    meta.is_file().then(|| FileStamp::of(&meta)).flatten()
 }
 
 async fn cache_link_hash(
@@ -2104,7 +2145,9 @@ async fn detach_overwritten_link(services: &LauncherServices, path: &Path, old_h
     let Ok(target) = polyio::read_link(path).await else {
         if let Some(cached) = cached
             && cached.is_file()
-            && !hash_matches(&cached, old_hash).await
+            && polyio::sha1_file(&cached)
+                .await
+                .is_ok_and(|disk| polyio::normalize_hash(&disk) != old_hash)
             && let Err(err) = polyio::remove_file(&cached).await
         {
             tracing::warn!(file = %path.display(), error = %err, "failed to drop an overwritten mod from the cache");
@@ -2964,7 +3007,7 @@ async fn link_desired(
                 entries.push(ManifestEntry {
                     path: item.relative_path(),
                     hash: item.hash.clone(),
-                    stamp: None,
+                    stamp: file_stamp(&dest).await,
                 });
                 continue;
             }
@@ -2987,7 +3030,7 @@ async fn link_desired(
             entries.push(ManifestEntry {
                 path: item.relative_path(),
                 hash: item.hash.clone(),
-                stamp: None,
+                stamp: file_stamp(&dest).await,
             });
         } else if item.content_type == ContentType::Mod && !item.file_name.ends_with(".disabled") {
             failed.linked.push(item.file_name.clone());
@@ -3522,6 +3565,7 @@ async fn import_from_dir(
             hash = Some(sha1);
         }
 
+        let stamp = file_stamp(&path).await;
         match adopt_file(
             services,
             cluster,
@@ -3542,7 +3586,12 @@ async fn import_from_dir(
                     // left unlisted, a switched-off mod put back by hand is switched on by the next sync
                     && !matches_disabled_link(services, cluster, &path, &row.hash).await
                 {
-                    list_adopted_mod(cluster, root, relative, row.hash).await;
+                    let entry = ManifestEntry {
+                        path: relative,
+                        hash: row.hash,
+                        stamp,
+                    };
+                    list_adopted_mod(cluster, root, entry).await;
                 }
             }
             Some(Err(_)) => {
@@ -3606,7 +3655,7 @@ async fn adopt_file(
 
 /// An unlisted jar reads as added since, so the next sync would switch it back
 /// on after the user switched it off
-async fn list_adopted_mod(cluster: &Cluster, root: &Path, path: String, hash: String) {
+async fn list_adopted_mod(cluster: &Cluster, root: &Path, entry: ManifestEntry) {
     let manifest_name = if manifest::mods_live_in_cluster(root).await {
         manifest::MODS_MANIFEST_NAME
     } else {
@@ -3615,13 +3664,9 @@ async fn list_adopted_mod(cluster: &Cluster, root: &Path, path: String, hash: St
     let _guard = manifest::lock().await;
     if let Some(mut loaded) = manifest::load(root, manifest_name).await
         && loaded.cluster_id == cluster.id
-        && !loaded.contains(&path)
+        && !loaded.contains(&entry.path)
     {
-        loaded.entries.push(ManifestEntry {
-            path,
-            hash,
-            stamp: None,
-        });
+        loaded.entries.push(entry);
         manifest::save(root, manifest_name, &loaded).await;
     }
 }
@@ -5143,15 +5188,21 @@ mod tests {
     #[test]
     fn the_next_manifest_keeps_live_jars_and_the_launchers_leftovers() {
         let previous = mods_manifest(&["leftover.jar"]);
-        let on_disk = vec![
-            ("leftover.jar".to_owned(), "hash-leftover.jar".to_owned()),
-            ("live.jar".to_owned(), "live.jar-hash".to_owned()),
-            ("off.jar".to_owned(), "off.jar-hash".to_owned()),
-            (
-                "unregistered.jar".to_owned(),
-                "unregistered-hash".to_owned(),
-            ),
-        ];
+        let on_disk = [
+            ("leftover.jar", "hash-leftover.jar"),
+            ("live.jar", "live.jar-hash"),
+            ("off.jar", "off.jar-hash"),
+            ("unregistered.jar", "unregistered-hash"),
+        ]
+        .map(|(name, hash)| DiskJar {
+            name: name.to_owned(),
+            hash: hash.to_owned(),
+            stamp: Some(FileStamp {
+                size: 1,
+                modified: std::time::SystemTime::UNIX_EPOCH,
+            }),
+        })
+        .into();
 
         let next = next_mods_manifest(
             &previous,

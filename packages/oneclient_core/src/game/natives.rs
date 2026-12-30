@@ -14,7 +14,7 @@ pub(crate) fn native_java_ok(version_info: &VersionInfo) -> bool {
     oneclient_mc::natives_cover(
         &version_info.libraries,
         HostTarget::native().arch.os_arch(),
-        HostTarget::fallback_arch().os_arch(),
+        HostTarget::emulated_arch().os_arch(),
     )
 }
 

@@ -450,7 +450,7 @@ impl JavaService {
         // No vendor ships an ARM64 build that old for Windows
         let never_native = cfg!(windows) && major < 11;
         if never_native
-            || HostTarget::native().arch == HostTarget::fallback_arch()
+            || HostTarget::native().arch == HostTarget::emulated_arch()
             || UNAVAILABLE.lock().unwrap().contains(&major)
         {
             return None;

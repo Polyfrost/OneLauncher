@@ -19,4 +19,4 @@ jobs:
       - uses: ./.github/actions/setup-rust
         with:
           restore-cache: false
-      - run: cargo test --locked -p oneclient_core --test mods_folder_sync -- --nocapture --test-threads 1 a_mod_renamed_into
+      - run: cargo test --locked -p oneclient_core --no-fail-fast

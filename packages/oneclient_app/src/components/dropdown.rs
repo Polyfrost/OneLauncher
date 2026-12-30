@@ -1,13 +1,15 @@
-use freya::prelude::*;
+use freya::{animation::*, prelude::*};
 
 use crate::components::{Icon, IconType, ScrollArea, TooltipPlacement, use_tooltip_anchor};
 use crate::hooks::use_overlay_claim_when;
-use crate::theme::{colors, rounded, text_size};
+use crate::theme::{colors, glass, rounded, rounded_px, text_size};
 use crate::ui::{border_all_color, window_logical_size};
 
 const OPTION_HEIGHT: f32 = 28.;
 const OPTION_SPACING: f32 = 2.;
 const MAX_VISIBLE_OPTIONS: usize = 8;
+/// Triggers shorter than this (inline pickers in dense rows) get a tighter inset and smaller text
+const COMPACT_BELOW: f32 = 30.;
 
 #[derive(Clone, PartialEq)]
 pub struct Dropdown {
@@ -17,13 +19,64 @@ pub struct Dropdown {
     leading: Option<Element>,
     width: Size,
     height: Size,
-    outlined: bool,
+    solid_menu: bool,
     checked: Option<Vec<bool>>,
     tooltip: Option<Box<str>>,
     key: DiffKey,
 }
 
 impl Dropdown {
+    /// Shared face for a dropdown and the instance picker that opens a dialog.
+    pub(crate) fn trigger(
+        height: Size,
+        selected: String,
+        leading: Option<Element>,
+        hovered: bool,
+        focused: bool,
+    ) -> Rect {
+        let compact = matches!(&height, Size::Pixels(height) if height.get() < COMPACT_BELOW);
+        // One style everywhere: a filled control a step above the surface it sits on
+        let trigger_bg = if hovered {
+            colors::component_bg_pressed()
+        } else {
+            colors::component_bg_hover()
+        };
+        let trigger_border = if focused {
+            colors::brand()
+        } else if hovered {
+            colors::component_border_hover()
+        } else {
+            colors::component_border()
+        };
+
+        rect()
+            .width(Size::fill())
+            .height(height)
+            .horizontal()
+            .content(Content::Flex)
+            .cross_align(Alignment::Center)
+            .spacing(6.)
+            .padding(Gaps::new_symmetric(0., if compact { 8. } else { 12. }))
+            .corner_radius(glass::control_radius(if compact { 6. } else { 8. }))
+            .background(trigger_bg)
+            .border(border_all_color(1., trigger_border).alignment(BorderAlignment::Inner))
+            .maybe_child(leading)
+            .child(
+                label()
+                    .text(selected)
+                    .width(Size::flex(1.))
+                    .max_lines(1)
+                    .text_overflow(TextOverflow::Ellipsis)
+                    .font_size(text_size(if compact { 12. } else { 13. }))
+                    .color(colors::fg_primary()),
+            )
+            .child(
+                Icon::new(IconType::ChevronDown)
+                    .size(14.)
+                    .color(colors::fg_secondary()),
+            )
+    }
+
     pub fn new(selected: impl Into<String>, options: Vec<String>) -> Self {
         Self {
             selected: selected.into(),
@@ -32,7 +85,7 @@ impl Dropdown {
             leading: None,
             width: Size::px(72.),
             height: Size::px(24.),
-            outlined: false,
+            solid_menu: false,
             checked: None,
             tooltip: None,
             key: DiffKey::None,
@@ -51,8 +104,8 @@ impl Dropdown {
         self
     }
 
-    pub fn outlined(mut self) -> Self {
-        self.outlined = true;
+    pub(crate) fn solid_menu(mut self) -> Self {
+        self.solid_menu = true;
         self
     }
 
@@ -99,40 +152,64 @@ impl Component for Dropdown {
         let leading = self.leading.clone();
         let options = self.options.clone();
         let on_select = self.on_select.clone();
-        let outlined = self.outlined;
         let checked = self.checked.clone();
         let multi = checked.is_some();
-        let is_open = open();
+        let checked = checked.unwrap_or_else(|| {
+            // Two Java installs can share a label, and then which one is selected can't be told
+            let unique = options.iter().filter(|o| **o == self.selected).count() == 1;
+            options
+                .iter()
+                .map(|option| unique && *option == self.selected)
+                .collect()
+        });
+        let requested_open = open();
+        let (is_open, escape) =
+            super::overlay_popup::use_transient_escape(super::OVERLAY_MAX_LEVEL, requested_open);
 
         use_overlay_claim_when(is_open);
+        if requested_open && !is_open {
+            open.set(false);
+        }
+
+        let mut unfold = use_animation(|_| {
+            AnimNum::new(0., 1.)
+                .time(150)
+                .ease(Ease::Out)
+                .function(Function::Cubic)
+        });
+        // Started while rendering, so the first frame never shows the list already open
+        let mut was_open = use_state(|| false);
+        if *was_open.peek() != is_open {
+            was_open.set(is_open);
+            if is_open {
+                unfold.start();
+            }
+        }
+        let animated = super::overlay_popup::popup_animations_enabled();
+        let unfolded = if is_open && animated {
+            unfold.read().value().clamp(0., 1.)
+        } else {
+            1.
+        };
 
         if !is_open && list_area().is_some() {
             let _ = list_area.take();
         }
 
-        let trigger_bg = if hovering() {
-            colors::ghost_overlay_hover()
-        } else {
-            colors::ghost_overlay()
-        };
-
         let visible = options.len().min(MAX_VISIBLE_OPTIONS);
         let list_h =
             visible as f32 * OPTION_HEIGHT + visible.saturating_sub(1) as f32 * OPTION_SPACING;
 
-        let offset_y = match (button_area(), list_area()) {
-            (Some(button), Some(list)) => {
-                let root_height = window_logical_size().height;
-                let space_below = root_height - button.max_y();
-                let space_above = button.min_y();
-                if list.height() > space_below && list.height() <= space_above {
-                    -(button.height() + list.height() + 8.)
-                } else {
-                    0.
-                }
+        let menu_height = list_h + 8.;
+        let shown_height = menu_height * unfolded;
+        let top = button_area().map_or(4., |button| {
+            let space_below = window_logical_size().height - button.max_y();
+            if menu_height + 4. > space_below && menu_height + 4. <= button.min_y() {
+                -(button.height() + shown_height + 4.)
+            } else {
+                4.
             }
-            _ => 0.,
-        };
+        });
 
         let list_width = button_area()
             .map(|b| Size::px(b.width()))
@@ -140,10 +217,8 @@ impl Component for Dropdown {
 
         let on_global_pointer_up = move |e: Event<PointerEventData>| {
             let loc = e.global_location();
-            let inside = list_area().is_some_and(|area| {
-                area.translate((0., offset_y).into())
-                    .contains((loc.x as f32, loc.y as f32).into())
-            });
+            let inside =
+                list_area().is_some_and(|area| area.contains((loc.x as f32, loc.y as f32).into()));
             if !(multi && inside) {
                 open.set_if_modified(false);
             }
@@ -152,73 +227,57 @@ impl Component for Dropdown {
         rect()
             .width(self.width.clone())
             .on_global_key_down(move |e: Event<KeyboardEventData>| {
-                if e.key == Key::Named(NamedKey::Escape) {
-                    open.set_if_modified(false);
+                if e.key == Key::Named(NamedKey::Escape) && *open.peek() && escape.is_topmost() {
+                    open.set(false);
+                    a11y_id.request_focus();
                 }
             })
+            // Measured on a wrapper: the tooltip needs the trigger's own on_sized for its anchor
             .child(
-                tooltip
-                    .attach(rect())
+                rect()
                     .width(Size::fill())
-                    .height(self.height.clone())
-                    .horizontal()
-                    .center()
-                    .spacing(4.)
-                    .padding(Gaps::new_symmetric(0., if outlined { 12. } else { 8. }))
-                    .corner_radius(rounded(if outlined { 8. } else { 6. }))
-                    .background(trigger_bg)
-                    .maybe(outlined, |el| {
-                        el.main_align(Alignment::SpaceBetween)
-                            .border(border_all_color(1., colors::component_border()))
-                    })
-                    .a11y_id(a11y_id)
-                    .a11y_focusable(true)
-                    .a11y_role(AccessibilityRole::Button)
-                    .maybe(focus().is_focused(), |el| {
-                        el.border(border_all_color(1., colors::brand()))
-                    })
-                    .on_pointer_over(move |_| hovering.set(true))
-                    .on_pointer_out(move |_| hovering.set(false))
-                    .on_global_pointer_up(on_global_pointer_up)
                     .on_sized(move |e: Event<SizedEventData>| {
                         button_area.set_if_modified(Some(e.area));
                     })
-                    .on_press(move |e: Event<PressEventData>| {
-                        e.prevent_default();
-                        e.stop_propagation();
-                        open.toggle();
-                    })
-                    .maybe_child(leading)
                     .child(
-                        label()
-                            .text(selected)
-                            .font_size(text_size(if outlined { 13. } else { 12. }))
-                            .color(colors::fg_primary()),
-                    )
-                    .child(
-                        Icon::new(IconType::ChevronDown)
-                            .size(14.)
-                            .color(colors::fg_secondary()),
+                        tooltip
+                            .attach(Self::trigger(
+                                self.height.clone(),
+                                selected,
+                                leading,
+                                hovering(),
+                                crate::layout::own_keyboard_ring(focus()),
+                            ))
+                            .a11y_id(a11y_id)
+                            .a11y_focusable(true)
+                            .a11y_role(AccessibilityRole::ComboBox)
+                            .a11y_builder(move |node| node.set_expanded(is_open))
+                            .on_pointer_over(move |_| hovering.set(true))
+                            .on_pointer_out(move |_| hovering.set(false))
+                            .on_global_pointer_up(on_global_pointer_up)
+                            .on_press(move |e: Event<PressEventData>| {
+                                e.prevent_default();
+                                e.stop_propagation();
+                                open.toggle();
+                            }),
                     ),
             )
             .maybe_child(is_open.then(|| {
                 rect().width(Size::px(0.)).height(Size::px(0.)).child(
                     rect()
                         .layer(Layer::Overlay)
+                        .a11y_role(AccessibilityRole::Menu)
                         .width(list_width)
-                        .margin(Gaps::new(4., 0., 0., 0.))
-                        .offset_y(offset_y)
-                        .content(Content::Fit)
+                        .position(Position::new_absolute().top(top).left(0.))
+                        .height(Size::px(shown_height))
+                        .overflow(Overflow::Clip)
                         .on_sized(move |e: Event<SizedEventData>| {
                             list_area.set_if_modified(Some(e.area));
                         })
                         .child(
-                            rect()
+                            menu_surface(self.solid_menu)
                                 .width(Size::fill())
                                 .padding(4.)
-                                .corner_radius(rounded(8.))
-                                .border(border_all_color(1., colors::component_border()))
-                                .background(colors::page_elevated())
                                 .overflow(Overflow::Clip)
                                 .child(
                                     ScrollArea::new()
@@ -227,15 +286,17 @@ impl Component for Dropdown {
                                         .children(options.into_iter().enumerate().map(
                                             |(idx, option)| {
                                                 let on_select = on_select.clone();
-                                                let checked = checked
-                                                    .as_ref()
-                                                    .map(|c| c.get(idx).copied().unwrap_or(false));
-                                                DropdownOption::new(option, checked, move |_| {
+                                                let checked =
+                                                    checked.get(idx).copied().unwrap_or(false);
+                                                DropdownOption::new(option, checked, move |e: Event<PressEventData>| {
                                                     if let Some(handler) = &on_select {
                                                         handler.call(idx);
                                                     }
                                                     if !multi {
                                                         open.set(false);
+                                                        if matches!(e.data(), PressEventData::Keyboard(_)) {
+                                                            a11y_id.request_focus();
+                                                        }
                                                     }
                                                 })
                                                 .into_element()
@@ -252,16 +313,31 @@ impl Component for Dropdown {
     }
 }
 
+/// The open list. PolyGlass floats it as real glass over the page, tinted densely enough
+/// that a control behind it doesn't show between the options; other themes keep the solid card.
+fn menu_surface(solid: bool) -> Rect {
+    let theme = colors::active_theme();
+    if theme.liquid_glass && !solid {
+        let tint = colors::page_elevated().with_a(if theme.colors.light { 248 } else { 247 });
+        glass::panel(rect(), &theme, rounded_px(10.), tint)
+    } else {
+        rect()
+            .corner_radius(rounded(8.))
+            .border(border_all_color(1., colors::component_border()))
+            .background(colors::page_elevated().with_a(255))
+    }
+}
+
 struct DropdownOption {
     text: String,
-    checked: Option<bool>,
+    checked: bool,
     on_press: EventHandler<Event<PressEventData>>,
 }
 
 impl DropdownOption {
     pub fn new(
         text: impl Into<String>,
-        checked: Option<bool>,
+        checked: bool,
         on_press: impl Into<EventHandler<Event<PressEventData>>>,
     ) -> Self {
         Self {
@@ -292,7 +368,7 @@ impl Component for DropdownOption {
             .corner_radius(rounded(6.))
             .a11y_id(a11y_id)
             .a11y_focusable(true)
-            .a11y_role(AccessibilityRole::Button)
+            .a11y_role(AccessibilityRole::ListBoxOption)
             .background(if hovering() || focus().is_focused() {
                 colors::ghost_overlay_hover()
             } else {
@@ -311,16 +387,10 @@ impl Component for DropdownOption {
                     .font_size(text_size(12.))
                     .color(colors::fg_primary()),
             )
-            .maybe_child(self.checked.map(|checked| {
-                rect()
-                    .width(Size::px(14.))
-                    .height(Size::px(14.))
-                    .maybe_child(checked.then(|| {
-                        Icon::new(IconType::Check)
-                            .size(14.)
-                            .color(colors::brand())
-                            .into_element()
-                    }))
+            .maybe_child(self.checked.then(|| {
+                Icon::new(IconType::Check)
+                    .size(14.)
+                    .color(colors::fg_primary())
                     .into_element()
             }))
     }

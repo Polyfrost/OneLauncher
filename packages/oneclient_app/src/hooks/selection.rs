@@ -44,6 +44,11 @@ impl<K: Clone + Eq + Hash + 'static> Selection<K> {
     pub fn track_modifiers<E: EventHandlersExt>(self, el: E) -> E {
         let mut down = self.modifiers;
         let mut up = self.modifiers;
+        // Keys released in another app never report here
+        let focused = *Platform::get().current_window().is_app_focused.read();
+        if !focused {
+            down.set_if_modified(Modifiers::empty());
+        }
         el.on_global_key_down(move |e: Event<KeyboardEventData>| {
             down.set_if_modified(held_after(&e, true));
         })
@@ -108,6 +113,10 @@ impl<K: Clone + Eq + Hash + 'static> Selection<K> {
     }
 
     pub fn toggle_all(mut self, order: &[K]) {
+        // A search without matches must not drop what was picked before it
+        if order.is_empty() {
+            return;
+        }
         let all = order.iter().all(|k| self.keys.peek().contains(k));
         if all {
             self.clear();

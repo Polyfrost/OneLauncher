@@ -1,4 +1,5 @@
-//! Its own Freya window sharing no radio station or query storage with the main one all it needs is the process-wide channel in [`oneclient_core::logger::console`]
+//! Its own Freya window. The log lines come from the process-wide channel in
+//! [`oneclient_core::logger::console`]; the shared controls read settings from the app's station.
 
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -11,9 +12,14 @@ use tokio::sync::broadcast::error::RecvError;
 use tracing::Level;
 
 use crate::components::{Button, Icon, IconType, LogViewer, Segment, SegmentedControl, TextInput};
-use crate::hooks::{OverlayClaims, use_provide_search_targets, use_search_targets};
+use crate::hooks::{
+    OverlayClaims, use_provide_search_targets, use_provide_station, use_search_targets,
+};
 use crate::i18n::{t, tf};
 use crate::keyboard_shortcuts::{AppShortcut, app_shortcut};
+use crate::layout::SharedFocusRing;
+use crate::motion::{AnimationClockDriver, use_provide_system_prefs};
+use crate::state::AppState;
 use crate::theme::{colors, text_size};
 use crate::view::single_window::{Claim, SingleWindow};
 
@@ -101,7 +107,14 @@ struct LogConsoleApp;
 
 impl App for LogConsoleApp {
     fn render(&self) -> impl IntoElement {
-        LogConsole
+        use_provide_station(AppState::default);
+        use_provide_system_prefs();
+        rect()
+            .width(Size::fill())
+            .height(Size::fill())
+            .child(LogConsole)
+            .child(AnimationClockDriver)
+            .child(SharedFocusRing)
     }
 }
 

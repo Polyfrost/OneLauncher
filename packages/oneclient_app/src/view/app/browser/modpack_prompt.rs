@@ -7,7 +7,7 @@ use oneclient_content::packages::ProviderId;
 use oneclient_content::packages::types::{ReleaseType, VersionSummary};
 use oneclient_core::clusters::{Cluster, ModpackSource};
 
-use crate::components::{Button, Icon, IconType, ScrollArea};
+use crate::components::{Button, Icon, IconType, Pressable, ScrollArea};
 use crate::hooks::{listed, use_dispatch};
 use crate::i18n::{t, tf};
 use crate::theme::{colors, rounded, text_size};
@@ -264,7 +264,7 @@ pub(crate) fn instance_choices(
             };
             Some(InstanceChoice {
                 cluster_id: cluster.id,
-                name: cluster.name.clone(),
+                name: cluster.display_name(),
                 detail: tf(
                     "oneclient.browser.modpack_prompt.instance.detail",
                     &[&cluster.mc_version, &loader, &pick.version_number],
@@ -486,40 +486,42 @@ fn radio_row(
                 .background(colors::brand())
         }));
 
-    rect()
-        .horizontal()
-        .width(Size::fill())
-        .height(Size::px(ROW_H))
-        .cross_align(Alignment::Center)
-        .content(Content::Flex)
-        .spacing(10.)
-        .padding(Gaps::new_symmetric(0., 12.))
-        .corner_radius(rounded(8.))
-        .background(colors::component_bg())
-        .border(border_all_color(1., ring))
-        .on_press(move |_| on_select())
-        .child(radio)
-        .child(
-            rect()
-                .vertical()
-                .width(Size::flex(1.))
-                .spacing(2.)
-                .child(
-                    label()
-                        .text(title)
-                        .font_size(text_size(13.))
-                        .font_weight(FontWeight::SEMI_BOLD)
-                        .max_lines(1)
-                        .color(colors::fg_primary()),
-                )
-                .child(
-                    label()
-                        .text(detail)
-                        .font_size(text_size(11.))
-                        .max_lines(1)
-                        .color(colors::fg_secondary()),
-                ),
-        )
+    Pressable::new(
+        rect()
+            .horizontal()
+            .width(Size::fill())
+            .height(Size::px(ROW_H))
+            .cross_align(Alignment::Center)
+            .content(Content::Flex)
+            .spacing(10.)
+            .padding(Gaps::new_symmetric(0., 12.))
+            .corner_radius(rounded(8.))
+            .background(colors::component_bg())
+            .border(border_all_color(1., ring))
+            .on_press(move |_| on_select())
+            .child(radio)
+            .child(
+                rect()
+                    .vertical()
+                    .width(Size::flex(1.))
+                    .spacing(2.)
+                    .child(
+                        label()
+                            .text(title)
+                            .font_size(text_size(13.))
+                            .font_weight(FontWeight::SEMI_BOLD)
+                            .max_lines(1)
+                            .color(colors::fg_primary()),
+                    )
+                    .child(
+                        label()
+                            .text(detail)
+                            .font_size(text_size(11.))
+                            .max_lines(1)
+                            .color(colors::fg_secondary()),
+                    ),
+            ),
+    )
 }
 
 #[cfg(test)]

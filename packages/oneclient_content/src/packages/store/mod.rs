@@ -2,8 +2,8 @@ mod download;
 mod gc;
 mod link;
 pub mod manifest;
-pub mod undo;
 mod paths;
+pub mod undo;
 
 pub(crate) use download::{CachedCopy, cached_copy, refile_pack, store_release_dependencies};
 pub use download::{
@@ -167,7 +167,7 @@ impl PackageStore {
         child: Option<&GroupedProgressChild>,
         ctx: &ContentCtx,
     ) -> ContentResult<(ArtifactRow, LiveSync)> {
-        Self::install_to_cluster_recording_link(
+        Self::install_to_cluster_inner(
             provider_id,
             project,
             version,
@@ -176,6 +176,7 @@ impl PackageStore {
             force_download,
             OldVersions::Drop,
             None,
+            false,
             child,
             ctx,
         )
@@ -183,11 +184,40 @@ impl PackageStore {
         .map(|(artifact, live, _)| (artifact, live))
     }
 
-    /// Returns the new link's timestamp when this install created it. Upserts of
-    /// existing links return no timestamp, so an Undo cannot claim them.
+    /// Also returns the new link's timestamp, unless the package was already linked
+    /// or linking replaced another release of the same project.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn install_to_cluster_recording_undo(
+        provider_id: ProviderId,
+        project: &ProjectDetail,
+        version: &VersionDetail,
+        cluster_id: i64,
+        skip_compatibility: bool,
+        force_download: bool,
+        child: Option<&GroupedProgressChild>,
+        ctx: &ContentCtx,
+    ) -> ContentResult<(ArtifactRow, LiveSync, Option<String>)> {
+        Self::install_to_cluster_inner(
+            provider_id,
+            project,
+            version,
+            cluster_id,
+            skip_compatibility,
+            force_download,
+            OldVersions::Drop,
+            None,
+            true,
+            child,
+            ctx,
+        )
+        .await
+    }
+
+    /// Without `record_undo` the caller may already hold the mutation guard. A second read
+    /// would deadlock behind a queued Undo.
     #[allow(clippy::too_many_arguments)]
     #[tracing::instrument(skip(project, version, meta, child, ctx), fields(project_id = %project.id, version_id = %version.version_id))]
-    pub async fn install_to_cluster_recording_link(
+    pub(crate) async fn install_to_cluster_inner(
         provider_id: ProviderId,
         project: &ProjectDetail,
         version: &VersionDetail,
@@ -196,6 +226,7 @@ impl PackageStore {
         force_download: bool,
         old: OldVersions<'_>,
         meta: Option<&DownloadMeta>,
+        record_undo: bool,
         child: Option<&GroupedProgressChild>,
         ctx: &ContentCtx,
     ) -> ContentResult<(ArtifactRow, LiveSync, Option<String>)> {
@@ -221,11 +252,19 @@ impl PackageStore {
         )
         .await?;
 
+        let _mutation = if record_undo {
+            Some(crate::packages::package_mutation_guard().await)
+        } else {
+            None
+        };
         let (enabled, added_at) =
             Self::link_artifact_recording_addition(&artifact, &cluster, None, ctx).await?;
 
-        if old != OldVersions::Keep {
-            Self::replace_other_versions(
+        // Another release may have been linked during the download. This one then replaces it,
+        // and undoing it would leave neither. Checked after linking, so that of two installs
+        // at once the later one always sees the other.
+        let had_other = old != OldVersions::Keep
+            && Self::replace_other_versions(
                 cluster_id,
                 provider_id,
                 &project.id,
@@ -234,7 +273,7 @@ impl PackageStore {
                 ctx,
             )
             .await?;
-        }
+        let added_at = added_at.filter(|_| !had_other);
 
         let live = if enabled {
             link::try_link_materialized(&cluster, &artifact, &artifact.file_name).await
@@ -245,7 +284,7 @@ impl PackageStore {
         Ok((artifact, live, added_at))
     }
 
-    /// Bundle-owned copies are stepped over
+    /// Returns whether the cluster had any. Bundle-owned copies are stepped over
     /// unlinking one here would have the next bundle sync put it straight back
     #[tracing::instrument(level = "debug", skip(ctx))]
     pub async fn replace_other_versions(
@@ -255,7 +294,7 @@ impl PackageStore {
         keep_hash: &str,
         old: OldVersions<'_>,
         ctx: &ContentCtx,
-    ) -> ContentResult<()> {
+    ) -> ContentResult<bool> {
         let others = artifact_dao::list_cluster_artifacts_for_project(
             &ctx.db,
             cluster_id,
@@ -265,6 +304,7 @@ impl PackageStore {
         )
         .await?;
 
+        let had_other = !others.is_empty();
         for link in others {
             if bundle_dao::get_bundle_tracked(&ctx.db, cluster_id, &link.hash)
                 .await?
@@ -286,7 +326,7 @@ impl PackageStore {
             Self::unlink_superseded(cluster_id, &link.hash, old, ctx).await?;
         }
 
-        Ok(())
+        Ok(had_other)
     }
 
     /// Not `bundles::remove_artifact_from_cluster`
@@ -362,8 +402,13 @@ impl PackageStore {
 
         let name = cluster_file_name.unwrap_or(&artifact.file_name);
 
-        let (link, added_at) =
-            artifact_dao::link_cluster_artifact_recording_addition(&ctx.db, cluster.id, &artifact.hash, name).await?;
+        let (link, added_at) = artifact_dao::link_cluster_artifact_recording_addition(
+            &ctx.db,
+            cluster.id,
+            &artifact.hash,
+            name,
+        )
+        .await?;
 
         Ok((link.enabled != 0, added_at))
     }

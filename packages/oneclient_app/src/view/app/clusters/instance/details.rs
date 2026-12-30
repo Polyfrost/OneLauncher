@@ -5,7 +5,7 @@ use oneclient_cluster::naming::{MAX_TAG_CHARS, NameProblem, is_allowed_name_char
 
 use crate::components::{
     ART_PREVIEW_EDGE, Button, DynamicArt, GALLERY_COVER_EDGE, Icon, IconType, LocalImage,
-    TextInput, VersionArtGallery,
+    Pressable, TextInput, VersionArtGallery,
 };
 use crate::i18n::t;
 use crate::theme::{colors, rounded, text_size};
@@ -272,50 +272,52 @@ impl Component for PresetChip {
         let mut tags = self.tags;
         let preset = self.preset;
 
-        rect()
-            .key(preset)
-            .horizontal()
-            .cross_align(Alignment::Center)
-            .spacing(6.)
-            .height(Size::px(26.))
-            .padding(Gaps::new_symmetric(0., 10.))
-            .corner_radius(rounded(8.))
-            .background(if hovered {
-                colors::component_bg_hover()
-            } else {
-                colors::component_bg()
-            })
-            .border(border_all_color(
-                1.,
-                if hovered {
-                    colors::component_border_hover()
+        Pressable::new(
+            rect()
+                .key(preset)
+                .horizontal()
+                .cross_align(Alignment::Center)
+                .spacing(6.)
+                .height(Size::px(26.))
+                .padding(Gaps::new_symmetric(0., 10.))
+                .corner_radius(rounded(8.))
+                .background(if hovered {
+                    colors::component_bg_hover()
                 } else {
-                    colors::component_border()
-                },
-            ))
-            .cursor(CursorIcon::Pointer)
-            .on_press(move |_| {
-                if !already_taken(&tags.read(), preset) {
-                    let mut next = tags.read().clone();
-                    next.push(preset.to_string());
-                    tags.set(next);
-                }
-            })
-            .on_pointer_enter(move |_| hovering.set(true))
-            .on_pointer_leave(move |_| hovering.set(false))
-            .child(
-                Icon::new(IconType::Plus)
-                    .size(9.)
-                    .color(colors::fg_secondary()),
-            )
-            .child(
-                label()
-                    .text(preset)
-                    .max_lines(1)
-                    .font_size(text_size(12.))
-                    .font_weight(FontWeight::MEDIUM)
-                    .color(colors::fg_secondary()),
-            )
+                    colors::component_bg()
+                })
+                .border(border_all_color(
+                    1.,
+                    if hovered {
+                        colors::component_border_hover()
+                    } else {
+                        colors::component_border()
+                    },
+                ))
+                .cursor(CursorIcon::Pointer)
+                .on_press(move |_| {
+                    if !already_taken(&tags.read(), preset) {
+                        let mut next = tags.read().clone();
+                        next.push(preset.to_string());
+                        tags.set(next);
+                    }
+                })
+                .on_pointer_enter(move |_| hovering.set(true))
+                .on_pointer_leave(move |_| hovering.set(false))
+                .child(
+                    Icon::new(IconType::Plus)
+                        .size(9.)
+                        .color(colors::fg_secondary()),
+                )
+                .child(
+                    label()
+                        .text(preset)
+                        .max_lines(1)
+                        .font_size(text_size(12.))
+                        .font_weight(FontWeight::MEDIUM)
+                        .color(colors::fg_secondary()),
+                ),
+        )
     }
 }
 
@@ -333,39 +335,42 @@ fn chosen_tags(state: DetailsState, tags: &[String], open: bool) -> Element {
         .spacing(8.)
         .children(tags.iter().map(|tag| {
             let removed = tag.clone();
-            rect()
-                .horizontal()
-                .cross_align(Alignment::Center)
-                .spacing(8.)
-                .height(Size::px(TAG_ROW_H))
-                .padding(Gaps::new_symmetric(0., 10.))
-                .corner_radius(rounded(8.))
-                .background(colors::brand())
-                .cursor(CursorIcon::Pointer)
-                .on_press(move |_| {
-                    let next: Vec<String> = all_tags
-                        .read()
-                        .iter()
-                        .filter(|tag| *tag != &removed)
-                        .cloned()
-                        .collect();
-                    all_tags.set(next);
-                })
-                .child(
-                    label()
-                        .text(tag.clone())
-                        .max_lines(1)
-                        .text_overflow(TextOverflow::Ellipsis)
-                        .font_size(text_size(12.))
-                        .font_weight(FontWeight::MEDIUM)
-                        .color(colors::on_brand()),
-                )
-                .child(
-                    Icon::new(IconType::XClose)
-                        .size(10.)
-                        .color(colors::on_brand()),
-                )
-                .into_element()
+            Pressable::new(
+                rect()
+                    .horizontal()
+                    .cross_align(Alignment::Center)
+                    .spacing(8.)
+                    .height(Size::px(TAG_ROW_H))
+                    .padding(Gaps::new_symmetric(0., 10.))
+                    .corner_radius(rounded(8.))
+                    .background(colors::brand())
+                    .cursor(CursorIcon::Pointer)
+                    .on_press(move |_| {
+                        let next: Vec<String> = all_tags
+                            .read()
+                            .iter()
+                            .filter(|tag| *tag != &removed)
+                            .cloned()
+                            .collect();
+                        all_tags.set(next);
+                    })
+                    .child(
+                        label()
+                            .text(tag.clone())
+                            .max_lines(1)
+                            .text_overflow(TextOverflow::Ellipsis)
+                            .font_size(text_size(12.))
+                            .font_weight(FontWeight::MEDIUM)
+                            .color(colors::on_brand()),
+                    )
+                    .child(
+                        Icon::new(IconType::XClose)
+                            .size(10.)
+                            .color(colors::on_brand()),
+                    ),
+            )
+            .outline(colors::on_brand())
+            .into_element()
         }))
         .child(if open {
             rect()

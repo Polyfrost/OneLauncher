@@ -28,8 +28,8 @@ pub(crate) use controller::{
 mod dialog_focus;
 mod workspace_dialog;
 pub(crate) use workspace_dialog::{
-    CoveredPage, DisplayedWorkspace, PAGE_TOP_GAP, page_gutter, picture_open, use_lift_toasts,
-    use_page_gutter,
+    CoveredPage, DisplayedWorkspace, PAGE_TOP_GAP, UnseenPage, page_gutter, picture_open,
+    use_lift_toasts, use_page_gutter,
 };
 mod workspace_rail;
 pub(crate) use workspace_dialog::{

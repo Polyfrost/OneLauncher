@@ -928,6 +928,13 @@ impl Component for ContentBox {
             })
             .collect();
         use_side_effect_with_deps(&copy_groups, move |groups| {
+            let resolved = copies_of
+                .peek()
+                .as_ref()
+                .is_some_and(|open| !groups.iter().any(|(package_id, _)| package_id == open));
+            if resolved {
+                copies_of.set(None);
+            }
             let mut request = crate::hooks::COPIES_REQUEST
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);

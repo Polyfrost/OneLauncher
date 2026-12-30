@@ -19,7 +19,7 @@ use super::workspace_rail;
 use crate::view::app::ExportInstanceModal;
 use crate::view::app::cluster::is_litematica;
 use crate::view::app::{
-    launch_button_label, launch_button_state, launch_syncing, use_shared_dir_taken,
+    launch_button_state, launch_syncing, use_shared_dir_taken,
 };
 
 /// Launch button height; the icon buttons beside it are squares of the same size
@@ -457,7 +457,7 @@ impl Component for InstanceHeader {
                         .child(Icon::new(IconType::Square).size(ACTION_ICON_SIZE)),
                 )
             })
-            .child(launch_button_label(
+            .child(
                 Button::new()
                     .primary()
                     .medium()
@@ -473,9 +473,9 @@ impl Component for InstanceHeader {
                         if launch_enabled {
                             dispatch.launch_cluster(cluster_id);
                         }
-                    }),
-                launch_label,
-            ))
+                    })
+                    .text(launch_label),
+            )
             .maybe_child(close.as_ref().map(|_| {
                 rect()
                     .width(Size::px(1.))

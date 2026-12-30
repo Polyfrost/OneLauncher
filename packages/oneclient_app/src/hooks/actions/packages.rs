@@ -100,15 +100,6 @@ impl Actions {
         });
     }
 
-    pub fn import_local_file(
-        &self,
-        cluster_id: ClusterId,
-        content_type: ContentType,
-        path: PathBuf,
-    ) {
-        self.import_local_files(cluster_id, vec![(path, content_type)]);
-    }
-
     pub fn import_local_files(&self, cluster_id: ClusterId, files: Vec<(PathBuf, ContentType)>) {
         if files.is_empty() || self.refuse_during_update_check(cluster_id) {
             return;

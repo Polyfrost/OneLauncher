@@ -806,7 +806,10 @@ pub(crate) fn dialog_at(
                 .width(Size::window_percent(100.))
                 .height(Size::window_percent(100.))
                 .center()
-                .on_press(move |_| (outside.borrow_mut())())
+                .on_press(move |e: Event<PressEventData>| {
+                    e.stop_propagation();
+                    (outside.borrow_mut())();
+                })
                 .child(
                     crate::theme::glass::popup_panel(rect(), ROW_RADIUS, colors::card())
                         .vertical()

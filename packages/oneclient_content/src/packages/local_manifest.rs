@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
 
@@ -16,6 +17,8 @@ const NEOFORGE: &str = "META-INF/neoforge.mods.toml";
 const FORGE: &str = "META-INF/mods.toml";
 const LEGACY_FORGE: &str = "mcmod.info";
 const LITELOADER: &str = "litemod.json";
+
+const MAX_VERIFIED_JAR_BYTES: u64 = 256 * 1024 * 1024;
 
 const MANIFESTS: [&str; 5] = [FABRIC, QUILT, NEOFORGE, FORGE, LEGACY_FORGE];
 
@@ -634,7 +637,7 @@ fn normalize_dependencies(out: &mut JarDependencies) {
 pub(crate) async fn verified_jar_dependencies(jar: &Path) -> Option<JarDependencies> {
     let mut reader = polyio::open_bounded_zip_file(jar).await.ok()?;
     // Bounds total decompression across the tree. Manifests have a smaller limit of their own.
-    let mut budget = polyio::MAX_METADATA_ENTRY_BYTES;
+    let mut budget = MAX_VERIFIED_JAR_BYTES;
     let mut nested = Vec::new();
     let mut out = read_verified_archive(&mut reader, &mut nested, &mut budget).await?;
     while let Some(bytes) = nested.pop() {
@@ -676,9 +679,13 @@ async fn read_verified_archive<R: AsyncBufRead + AsyncSeek + Unpin>(
         let Some(&index) = indices.get(name) else {
             continue;
         };
+        if name == LEGACY_FORGE && !out.provides.is_empty() {
+            continue;
+        }
         let bytes =
             read_verified_entry(reader, index?, polyio::MAX_ZIP_ENTRY_BYTES, budget).await?;
-        let text = std::str::from_utf8(&bytes).ok()?;
+        let text = lenient_manifest_text(name, &bytes)?;
+        let text = text.as_ref();
         if matches!(name, FABRIC | QUILT | JARJAR_METADATA) {
             let json: serde_json::Value = serde_json::from_str(text).ok()?;
             match name {
@@ -709,6 +716,17 @@ async fn read_verified_archive<R: AsyncBufRead + AsyncSeek + Unpin>(
         nested.push(read_verified_entry(reader, index, u64::MAX, budget).await?);
     }
     Some(out)
+}
+
+fn lenient_manifest_text<'a>(name: &str, bytes: &'a [u8]) -> Option<Cow<'a, str>> {
+    let text = std::str::from_utf8(bytes).ok()?;
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+    if name.ends_with(".toml") {
+        return Some(Cow::Borrowed(text));
+    }
+    Some(Cow::Owned(
+        text.replace(|c: char| c.is_ascii_control(), " "),
+    ))
 }
 
 async fn read_verified_entry<R: AsyncBufRead + AsyncSeek + Unpin>(
@@ -939,6 +957,33 @@ mod tests {
 
     fn parse_mod_version(manifest: &str, text: &str) -> Option<String> {
         parse_mod(manifest, text)?.version
+    }
+
+    #[tokio::test]
+    async fn sloppy_but_loadable_manifests_are_verified() {
+        let dir = polyio::testing::ScratchDir::new("undo_lenient_manifest");
+        let jar = dir.path().join("mod.jar");
+        polyio::create_dir_all(dir.path()).await.unwrap();
+        let file = tokio::fs::File::create(&jar).await.unwrap();
+        let mut writer = async_zip::tokio::write::ZipFileWriter::with_tokio(file);
+        let entry = async_zip::ZipEntryBuilder::new(FABRIC.into(), async_zip::Compression::Stored);
+        let manifest =
+            "\u{feff}{\"id\":\"etf\",\"description\":\"one\ntwo\",\"depends\":{\"fabric-api\":\"*\"}}";
+        writer
+            .write_entry_whole(entry, manifest.as_bytes())
+            .await
+            .unwrap();
+        let entry =
+            async_zip::ZipEntryBuilder::new(LEGACY_FORGE.into(), async_zip::Compression::Stored);
+        writer
+            .write_entry_whole(entry, br#"[{"modid":"${mod_id}"}]"#)
+            .await
+            .unwrap();
+        writer.close().await.unwrap();
+
+        let verified = verified_jar_dependencies(&jar).await.unwrap();
+        assert_eq!(verified.provides, ["etf"]);
+        assert_eq!(verified.requires, ["fabric-api"]);
     }
 
     #[test]

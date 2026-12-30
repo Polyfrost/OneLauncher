@@ -6,8 +6,8 @@ use super::app_shell::{
     appshell_overlay, back_button, hides_overlay, navigate_back, shows_what_is_behind,
 };
 use super::workspace_dialog::{
-    RoutedPage, WorkspaceDialog, WorkspaceProgress, WorkspaceSurface, dismiss, page_structure,
-    render_full_page, use_workspace_presentation_motion,
+    RoutedPage, WorkspaceDialog, WorkspaceProgress, WorkspaceSurface, escape_workspace,
+    page_structure, render_full_page, use_workspace_presentation_motion,
 };
 use crate::Route;
 use crate::hooks::{use_fullscreen_workspaces, use_overlay_claims, use_search_targets};
@@ -354,7 +354,7 @@ impl Component for AnimatedAppOutlet {
                     }
                 }
                 EscapeAction::Back => navigate_back(at_home),
-                EscapeAction::CloseWorkspace => dismiss(&workspace_origin),
+                EscapeAction::CloseWorkspace => escape_workspace(&workspace_origin),
             }
         };
 
@@ -509,6 +509,7 @@ impl Component for AnimatedAppOutlet {
                         RoutedPage {
                             route: page.clone(),
                             covered: workspace.is_some(),
+                            unseen,
                         },
                     )),
             );
@@ -568,6 +569,45 @@ mod tests {
             escape_action(&Route::Clusters {}, false),
             EscapeAction::Back
         );
+    }
+
+    #[test]
+    fn escape_on_a_page_added_over_an_instance_goes_back_one_step() {
+        let (test, trail) = freya_testing::TestingRunner::new(
+            rect,
+            (600., 400.).into(),
+            |runner| {
+                runner.provide_root_context(|| {
+                    RouterContext::create_global(
+                        RouterConfig::<Route>::default().with_initial_path(Route::Clusters {}),
+                    )
+                });
+                runner.provide_root_context(|| BackTrail::new(RouterContext::get()))
+            },
+            1.,
+        );
+        test.run_in(|| {
+            let trail = trail.mount(&Route::Clusters {});
+            let router = RouterContext::get();
+            let mods = Route::ClusterMods { cluster_id: 1 };
+            let browse = Route::Browser {
+                cluster_id: 1,
+                package_type: "mod".into(),
+                pick_cluster: false,
+                in_instance: true,
+            };
+            for route in [&mods, &browse] {
+                let _ = router.push(route.clone());
+                trail.observe(route, false);
+            }
+
+            escape_workspace(&Route::Clusters {});
+            assert_eq!(router.current::<Route>(), mods);
+            trail.observe(&mods, false);
+
+            escape_workspace(&Route::Clusters {});
+            assert_eq!(router.current::<Route>(), Route::Clusters {});
+        });
     }
 
     #[test]

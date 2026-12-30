@@ -9,7 +9,6 @@ pub mod browser;
 pub mod cluster;
 pub mod settings;
 
-use crate::components::Button;
 use crate::hooks::{settled_or_loading, use_clusters, use_game_snapshot};
 use crate::i18n::{t, tf};
 use crate::state::{GameState as GameSnapshot, LauncherInit};
@@ -41,10 +40,6 @@ pub fn launch_button_state(
         return (t("oneclient.app.launch.syncing"), false);
     }
     state
-}
-
-pub(crate) fn launch_button_label(button: Button, label: &'static str) -> Button {
-    button.text(label)
 }
 
 #[derive(Debug, Clone, Copy)]

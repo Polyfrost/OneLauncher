@@ -28,7 +28,7 @@ use crate::utils::{
 use crate::view::app::cluster::layout_toggle;
 use crate::view::app::clusters::CreateInstanceModal;
 use crate::view::app::{
-    launch_button_label, launch_button_state, launch_syncing, use_shared_dir_taken,
+    launch_button_state, launch_syncing, use_shared_dir_taken,
 };
 
 /// Same side gutter as Browse and Wardrobe, so the page lines up under the shared "Back to" button
@@ -119,6 +119,12 @@ pub(crate) fn loader_options(clusters: &[Cluster]) -> Vec<String> {
     loaders.sort();
     loaders.dedup();
     loaders
+}
+
+fn picked_loaders(available: &[String], loaders: State<Vec<String>>) -> Vec<String> {
+    let mut picked = loaders.read().clone();
+    picked.retain(|loader| available.contains(loader));
+    picked
 }
 
 pub(crate) fn recent_line_heads(groups: &ClusterGroups) -> Vec<Cluster> {
@@ -299,7 +305,8 @@ impl Component for Clusters {
 
         let active_filter = *filter.read();
         let needle = query.read().trim().to_lowercase();
-        let picked_loaders = loaders.read().clone();
+        let available_loaders = loader_options(&clusters);
+        let picked_loaders = picked_loaders(&available_loaders, loaders);
         let matches = |c: &Cluster| cluster_matches(c, &picked_loaders, &needle);
         let sort_by = *sort.read();
 
@@ -319,7 +326,6 @@ impl Component for Clusters {
             active_filter.shows(Filter::Modpacks) && matches(c)
         });
 
-        let available_loaders = loader_options(&clusters);
         let filters = rect()
             .horizontal()
             .spacing(8.)
@@ -695,7 +701,7 @@ pub(crate) fn filter_menu(
     mut loaders: State<Vec<String>>,
     mut sort: State<Sort>,
 ) -> Element {
-    let picked = loaders.read().clone();
+    let picked = picked_loaders(available, loaders);
     let sort_by = *sort.read();
 
     FilterMenu::new(!picked.is_empty() || sort_by != Sort::RecentFirst)
@@ -1154,7 +1160,7 @@ fn play_button(
     tooltip: Option<String>,
 ) -> impl IntoElement {
     let (label, enabled) = state;
-    let button = Button::new()
+    Button::new()
         .primary()
         .width(Size::flex(1.))
         .height(Size::px(SIDEBAR_ACTION_HEIGHT_PX))
@@ -1165,8 +1171,8 @@ fn play_button(
             if enabled {
                 dispatch.launch_cluster(cluster_id);
             }
-        });
-    launch_button_label(button, label)
+        })
+        .text(label)
 }
 
 fn page_header(mut show_create: State<bool>, show_description: bool) -> impl IntoElement {

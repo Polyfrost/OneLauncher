@@ -648,6 +648,7 @@ impl Component for PlayerModel {
             }
         }
 
+        let unseen = try_consume_context::<crate::layout::UnseenPage>().map(|page| page.0);
         use_hook({
             let player = player.clone();
             let animate = self.draggable;
@@ -658,6 +659,9 @@ impl Component for PlayerModel {
                 spawn(async move {
                     loop {
                         tokio::time::sleep(ANIMATION_FRAME).await;
+                        if unseen.is_some_and(|unseen| *unseen.peek()) {
+                            continue;
+                        }
                         let mut player = player.borrow_mut();
                         let now = player.seconds();
                         if player.replay_emote(now)

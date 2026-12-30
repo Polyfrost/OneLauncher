@@ -155,8 +155,7 @@ impl Component for ClusterLogs {
         let mut confirm = use_state(|| None::<Confirm>);
         let mut category = use_state(|| Category::Logs);
         let mut selected = use_state(PathBuf::new);
-        let mut pane_width = use_state(|| 0.);
-        let compact = pane_width() < COMPACT_FILE_TOOLBAR_WIDTH;
+        let mut compact = use_state(|| true);
         let search_id = use_a11y();
         let open_game_output = use_hook(try_consume_root_context::<OpenGameOutput>);
         let running = use_game_snapshot().is_running(cluster_id);
@@ -238,9 +237,6 @@ impl Component for ClusterLogs {
             ThreadDumpButton::button(
                 cluster_id,
                 EventHandler::new(move |(path, too_long)| {
-                    spawn(async move {
-                        invalidate_logs_queries().await;
-                    });
                     category.set(Category::Logs);
                     selected.set(path);
                     confirm.set(Some(if too_long {
@@ -298,7 +294,7 @@ impl Component for ClusterLogs {
             .height(Size::fill())
             .spacing(12.)
             .on_sized(move |event: Event<SizedEventData>| {
-                pane_width.set_if_modified(event.area.width());
+                compact.set_if_modified(event.area.width() < COMPACT_FILE_TOOLBAR_WIDTH);
             })
             .child(top_bar(
                 files,
@@ -308,7 +304,7 @@ impl Component for ClusterLogs {
                 confirm,
                 category,
                 dump_button,
-                compact,
+                compact(),
             ))
             .child(rect().width(Size::fill()).height(Size::flex(1.0)).child(
                 if !has_log && loaded {
@@ -387,6 +383,9 @@ impl Component for ThreadDumpButton {
                         Ok::<_, oneclient_core::LauncherError>((path, too_long))
                     })
                     .await;
+                    if result.is_ok() {
+                        invalidate_logs_queries().await;
+                    }
                     dumping.set(false);
                     match result {
                         Ok(_) if *current_cluster.peek() != cluster_id => {}

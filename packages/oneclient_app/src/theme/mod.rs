@@ -480,8 +480,7 @@ async fn import_variants(mut variants: Vec<Theme>) -> anyhow::Result<ImportedThe
     let mut only_light = None;
     if let [only] = variants.as_slice() {
         only_light = Some(only.colors.light);
-        let light = !only.colors.light;
-        let base = THEMES.with_borrow(|themes| builtin_colors(themes.iter().map(|t| &**t), light));
+        let base = THEMES.with_borrow(|themes| builtin_colors(themes.iter().map(|t| &**t), only));
         variants.push(derived_variant(only, base, |_| false));
     }
     Ok(ImportedTheme {
@@ -599,7 +598,7 @@ fn fill_missing_variants(themes: &mut Vec<Theme>) {
         // instead of disappearing from the picker
         let paired = counterpart_in(themes.iter(), &theme.id).is_some();
         if !theme.is_builtin() && !paired {
-            let base = builtin_colors(themes.iter(), !theme.colors.light);
+            let base = builtin_colors(themes.iter(), theme);
             let mut derived = derived_variant(theme, base, |id| themes.iter().any(|t| t.id == id));
             let original_id = theme.id.clone();
             let legacy_id = unique(&legacy_variant_base(theme), '-', |id| {
@@ -633,10 +632,12 @@ fn fill_missing_variants(themes: &mut Vec<Theme>) {
     }
 }
 
-/// The first built-in palette for the light or dark side (Polyfrost)
-fn builtin_colors<'a>(mut themes: impl Iterator<Item = &'a Theme>, light: bool) -> Palette {
+/// The built-in palette for the side `theme` lacks, from its own style where there is one
+fn builtin_colors<'a>(themes: impl Iterator<Item = &'a Theme>, theme: &Theme) -> Palette {
+    let style = shared::style_of(theme);
     themes
-        .find(|theme| theme.is_builtin() && theme.colors.light == light)
+        .filter(|other| other.is_builtin() && other.colors.light != theme.colors.light)
+        .min_by_key(|other| shared::style_of(other) != style)
         .expect("built-in themes cover both sides")
         .colors
 }
@@ -816,6 +817,20 @@ mod tests {
         // A complete family gets nothing new
         fill_missing_variants(&mut themes);
         assert_eq!(themes.len(), 6);
+    }
+
+    #[test]
+    fn a_missing_variant_takes_the_colors_of_its_own_style() {
+        let themes = BUILTIN_THEMES.map(builtin);
+        for (id, other) in [
+            ("dark", "light"),
+            ("polyglass-dark", "polyglass-light"),
+            ("polyglass-light", "polyglass-dark"),
+            ("minecraft-dark", "minecraft-light"),
+        ] {
+            let colors = builtin_colors(themes.iter(), &custom("only", "Only", id));
+            assert!(colors == builtin(other).colors, "{id}");
+        }
     }
 
     #[test]

@@ -20,8 +20,8 @@ pub use chat::{
 pub use debounce::use_debounced;
 pub use hold_countdown::use_hold_countdown;
 pub use overlay_claims::{
-    EnclosingOverlays, OverlayClaims, use_enclosing_overlays, use_overlay_claim,
-    use_overlay_claim_when, use_overlay_claims, use_popup_claim_when, use_provide_overlay_claims,
+    EnclosingOverlays, OverlayClaims, use_enclosing_overlays, use_overlay_claim_when,
+    use_overlay_claims, use_popup_claim_when, use_provide_overlay_claims,
 };
 pub use search_targets::{
     SearchTargets, use_provide_search_targets, use_search_target, use_search_targets,

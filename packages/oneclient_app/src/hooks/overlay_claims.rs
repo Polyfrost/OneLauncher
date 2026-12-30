@@ -78,15 +78,6 @@ fn use_overlay_owner() -> ScopeId {
     })
 }
 
-pub fn use_overlay_claim() {
-    let owner = use_overlay_owner();
-    let claims = use_hook(use_overlay_claims);
-    let released = claims.clone();
-
-    use_hook(move || claims.acquire(owner, false));
-    use_drop(move || released.release(owner));
-}
-
 pub fn use_overlay_claim_when(active: bool) {
     use_popup_claim_when(active, false);
 }

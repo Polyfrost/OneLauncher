@@ -30,7 +30,7 @@ impl ClusterMenuTarget {
             mod_tabs: !cluster.lacks_mod_loader(),
             deletable: deletable && cluster.user_created,
             uses_bundles: cluster.uses_bundles(),
-            folder: cluster.dir().ok(),
+            folder: cluster.game_dir().ok(),
         }
     }
 }

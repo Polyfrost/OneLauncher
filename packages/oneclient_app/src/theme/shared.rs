@@ -18,7 +18,7 @@ fn scheme(light: bool) -> Scheme {
     if light { Scheme::Light } else { Scheme::Dark }
 }
 
-fn style_of(theme: &Theme) -> ThemeStyle {
+pub(super) fn style_of(theme: &Theme) -> ThemeStyle {
     if theme.liquid_glass {
         ThemeStyle::Polyglass
     } else if theme.pixel_font_size.is_some_and(|step| step > 0.) {

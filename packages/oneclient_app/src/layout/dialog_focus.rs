@@ -56,6 +56,7 @@ struct WindowFocus {
     revision: Option<u64>,
     origins: HashMap<AccessibilityId, FocusOrigin>,
     observed_focus: Option<AccessibilityId>,
+    left_field_in: Option<AccessibilityId>,
     focus_request: FocusRequest,
 }
 
@@ -150,6 +151,7 @@ impl FreyaPlugin for DialogFocusPlugin {
                         revision: None,
                         origins: HashMap::new(),
                         observed_focus: None,
+                        left_field_in: None,
                         focus_request: FocusRequest::default(),
                     },
                 );
@@ -363,6 +365,11 @@ impl DialogFocusPlugin {
             .focus_request
             .waiting
             .filter(|&id| is_focus_in_scope(tree, id, active));
+        window.left_field_in = if changed {
+            None
+        } else {
+            left_field_in(tree, current, previous, active, window.left_field_in)
+        };
         let mut target = pending.unwrap_or(current);
         if changed {
             window.active.active.set_if_modified(active);
@@ -375,7 +382,9 @@ impl DialogFocusPlugin {
         {
             // Native accessibility can directly focus an older dialog or the
             // retained page. Redirect it as soon as Freya reports the change.
-            target = previous
+            target = window
+                .left_field_in
+                .or(previous)
                 .filter(|&id| is_focus_in_scope(tree, id, active))
                 .or(active)
                 .unwrap_or(ACCESSIBILITY_ROOT_ID);
@@ -403,6 +412,7 @@ impl DialogFocusPlugin {
         }
 
         if *window.controller.peek()
+            && window.left_field_in.is_none()
             && let Some(control) = first_control_inside(tree, target, active)
         {
             target = control;
@@ -466,8 +476,8 @@ fn reconcile_focus(
     // Only restore the opener when focus actually left the new scope.
     if current != ACCESSIBILITY_ROOT_ID && is_focus_in_scope(tree, current, active) {
         current
-    } else if active.is_some_and(|id| !window.dialogs.contains(&id)) {
-        active.unwrap_or(current)
+    } else if let Some(opened) = active.filter(|id| !window.dialogs.contains(id)) {
+        auto_focused_inside(tree, opened).unwrap_or(opened)
     } else if let Some(restore) = restore {
         restore
     } else {
@@ -650,6 +660,46 @@ fn first_control_inside(
     })
 }
 
+fn left_field_in(
+    tree: &Tree,
+    current: AccessibilityId,
+    previous: Option<AccessibilityId>,
+    active: Option<AccessibilityId>,
+    left: Option<AccessibilityId>,
+) -> Option<AccessibilityId> {
+    if current != ACCESSIBILITY_ROOT_ID && Some(current) != active {
+        return None;
+    }
+    let left_field = previous.is_some_and(|id| {
+        is_focus_in_scope(tree, id, active)
+            && node_for(tree, id)
+                .and_then(|node| tree.elements.get(&node))
+                .is_some_and(|element| {
+                    crate::ui::is_text_entry(element.accessibility().builder.role())
+                })
+    });
+    if left_field { active } else { left }
+}
+
+fn auto_focused_inside(tree: &Tree, dialog: AccessibilityId) -> Option<AccessibilityId> {
+    let mut found = None;
+    visible_tree(tree, |node, scope| {
+        if found.is_none()
+            && scope == Some(dialog)
+            && tree
+                .elements
+                .get(&node)
+                .is_some_and(|element| element.accessibility().a11y_auto_focus)
+            && let Some(state) = tree.accessibility_state.get(&node)
+            && state.a11y_id != dialog
+            && is_focus_in_scope(tree, state.a11y_id, scope)
+        {
+            found = Some(state.a11y_id);
+        }
+    });
+    found
+}
+
 fn tab_anchor(tree: &Tree, current: AccessibilityId, order: &[AccessibilityId]) -> AccessibilityId {
     node_for(tree, current)
         .and_then(|node| tree.accessibility_state.get(&node))
@@ -733,6 +783,70 @@ mod tests {
         );
         assert_eq!(first_control_inside(&tree, IN_PAGE, None), None);
         assert_eq!(first_control_inside(&tree, OUTSIDE, None), None);
+    }
+
+    #[test]
+    fn leaving_a_text_field_rests_on_its_dialog() {
+        fn field_app() -> Element {
+            rect()
+                .child(
+                    rect()
+                        .a11y_id(DIALOG)
+                        .a11y_role(AccessibilityRole::Dialog)
+                        .a11y_builder(|node| node.set_modal())
+                        .a11y_focusable(true)
+                        .child(control(IN_DIALOG).a11y_role(AccessibilityRole::TextInput))
+                        .child(control(IN_PAGE)),
+                )
+                .into_element()
+        }
+
+        let mut runner = Runner::new(field_app);
+        let mut tree = Tree::default();
+        runner.provide_root_context(|| tree.accessibility_generator.clone());
+        let mutations = runner.sync_and_update();
+        runner.run_in(|| tree.apply_mutations(mutations, 1.));
+
+        let root = ACCESSIBILITY_ROOT_ID;
+        let next = |current, previous, left| {
+            left_field_in(&tree, current, Some(previous), Some(DIALOG), left)
+        };
+        assert_eq!(next(root, IN_DIALOG, None), Some(DIALOG));
+        assert_eq!(next(root, root, Some(DIALOG)), Some(DIALOG));
+        assert_eq!(next(DIALOG, root, Some(DIALOG)), Some(DIALOG));
+        assert_eq!(next(DIALOG, IN_DIALOG, None), Some(DIALOG));
+        assert_eq!(next(IN_PAGE, DIALOG, Some(DIALOG)), None);
+        assert_eq!(next(root, IN_PAGE, None), None);
+    }
+
+    #[test]
+    fn a_new_dialog_hands_focus_to_its_auto_focused_control() {
+        fn dialog_app() -> Element {
+            let auto_focus = use_consume::<State<bool>>();
+            rect()
+                .child(control(OUTSIDE).a11y_auto_focus(true))
+                .child(
+                    rect()
+                        .a11y_id(DIALOG)
+                        .a11y_role(AccessibilityRole::Dialog)
+                        .a11y_builder(|node| node.set_modal())
+                        .a11y_focusable(true)
+                        .a11y_auto_focus(true)
+                        .child(control(IN_PAGE))
+                        .child(control(IN_DIALOG).a11y_auto_focus(auto_focus())),
+                )
+                .into_element()
+        }
+
+        for (auto_focus, expected) in [(true, Some(IN_DIALOG)), (false, None)] {
+            let mut runner = Runner::new(dialog_app);
+            let mut tree = Tree::default();
+            runner.provide_root_context(|| tree.accessibility_generator.clone());
+            runner.provide_root_context(|| State::create(auto_focus));
+            let mutations = runner.sync_and_update();
+            runner.run_in(|| tree.apply_mutations(mutations, 1.));
+            assert_eq!(auto_focused_inside(&tree, DIALOG), expected);
+        }
     }
 
     #[test]

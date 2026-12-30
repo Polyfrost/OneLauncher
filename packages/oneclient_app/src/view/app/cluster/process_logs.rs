@@ -9,8 +9,8 @@ use oneclient_core::{LogKind, LogLevel};
 
 use crate::components::LogViewer;
 use crate::hooks::{
-    invalidate_logs_queries, try_cluster_logs, use_cluster, use_cluster_logs, use_game_snapshot,
-    use_log_action, use_upload_log,
+    try_cluster_logs, use_cluster, use_cluster_logs, use_game_snapshot, use_log_action,
+    use_upload_log,
 };
 use crate::i18n::t;
 use crate::layout::cluster_content;
@@ -70,9 +70,6 @@ impl Component for ProcessLogs {
                 ThreadDumpButton::button(
                     self.cluster_id,
                     EventHandler::new(move |(path, too_long)| {
-                        spawn(async move {
-                            invalidate_logs_queries().await;
-                        });
                         dump_path.set(Some(path));
                         confirm.set(Some(if too_long {
                             Confirm::UploadTooLong

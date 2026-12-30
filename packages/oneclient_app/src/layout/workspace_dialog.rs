@@ -383,6 +383,7 @@ pub(crate) fn use_app_page() -> Route {
 pub(super) struct RoutedPage {
     pub route: Route,
     pub covered: bool,
+    pub unseen: bool,
 }
 
 impl Component for RoutedPage {
@@ -390,6 +391,9 @@ impl Component for RoutedPage {
         let mut coverage = use_state(|| self.covered);
         coverage.set_if_modified(self.covered);
         use_provide_context(|| CoveredPage(coverage));
+        let mut unseen = use_state(|| self.unseen);
+        unseen.set_if_modified(self.unseen);
+        use_provide_context(|| UnseenPage(unseen));
         self.route.render(use_outlet_context::<Route>().level())
     }
 }
@@ -398,6 +402,9 @@ impl Component for RoutedPage {
 /// field should not receive keyboard shortcuts until the workspace closes.
 #[derive(Clone, Copy)]
 pub(crate) struct CoveredPage(pub State<bool>);
+
+#[derive(Clone, Copy)]
+pub(crate) struct UnseenPage(pub State<bool>);
 
 #[derive(PartialEq)]
 pub(super) struct WorkspaceSurface {
@@ -491,6 +498,21 @@ pub(crate) fn dismiss_all(origin: &Route) {
     }
 }
 
+fn inner_back_page(route: &Route) -> Option<Route> {
+    (instance_depth(route) > 1 && RouterContext::get().can_go_back())
+        .then(|| super::BackTrail::get().previous_workspace_page())
+        .flatten()
+}
+
+pub(super) fn escape_workspace(origin: &Route) {
+    let router = RouterContext::get();
+    if inner_back_page(&router.current::<Route>()).is_some() {
+        router.go_back();
+    } else {
+        dismiss(origin);
+    }
+}
+
 #[derive(PartialEq)]
 pub(super) struct WorkspacePage {
     pub route: Route,
@@ -518,9 +540,7 @@ fn instance_depth(route: &Route) -> i8 {
 
 /// The page Back returns to while it stays inside the instance, with its name
 fn use_inner_back(route: &Route, fullscreen: bool) -> Option<String> {
-    let previous = (fullscreen && instance_depth(route) > 1 && RouterContext::get().can_go_back())
-        .then(|| super::BackTrail::get().previous_workspace_page())
-        .flatten();
+    let previous = fullscreen.then(|| inner_back_page(route)).flatten();
     let cluster = crate::hooks::use_cluster(match &previous {
         Some(page) => route_cluster(page).map_or(0, |(id, _)| id),
         None => 0,
@@ -555,6 +575,7 @@ impl Component for WorkspacePage {
             RoutedPage {
                 route: self.route.clone(),
                 covered: false,
+                unseen: false,
             },
         );
         match &self.route {
@@ -601,6 +622,7 @@ impl Component for WorkspaceSurface {
         let backing = frame.with_navbar();
         let close = self.origin.clone();
         let back = close.clone();
+        let escape = close.clone();
         let inner_back = use_inner_back(&self.route, self.fullscreen);
         // An ordinary popup plays its entrance once. A page returning to popup
         // mode already has a visible surface and must never replay that entrance.
@@ -676,6 +698,7 @@ impl Component for WorkspaceSurface {
             })
             .intro_progress(progress)
             .on_close(move |()| dismiss(&close))
+            .on_escape(move |()| escape_workspace(&escape))
             .child(
                 backing
                     .surface()

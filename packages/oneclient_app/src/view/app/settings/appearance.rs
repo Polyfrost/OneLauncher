@@ -17,7 +17,8 @@ use crate::routes::Route;
 use crate::theme::shared::share_code;
 use crate::theme::{
     ImportedTheme, Theme, colors, copy_family, delete_theme, duplicate_theme, export_theme,
-    family_variants, glass, import_theme, import_theme_code, is_known, system_theme_id, text_size,
+    family_variants, glass, import_theme, import_theme_code, is_known, resolve_theme,
+    system_theme_id, text_size,
 };
 use crate::ui::border_all_color;
 use crate::view::app::settings::appearance_picker::{
@@ -576,7 +577,12 @@ fn theme_file_actions(menu: ContextMenu, id: &str, dispatch: &Actions) -> Contex
             });
             match copied {
                 Ok(()) => dispatch
-                    .notify(t("oneclient.settings.appearance.theme.code_copied"))
+                    .notify(if resolve_theme(&id).colors.light {
+                        t("oneclient.settings.appearance.theme.code_copied.light")
+                    } else {
+                        t("oneclient.settings.appearance.theme.code_copied.dark")
+                    })
+                    .body(t("oneclient.settings.appearance.theme.code_copied.body"))
                     .icon(IconType::ClipboardCheck)
                     .info()
                     .toast_only()

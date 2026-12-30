@@ -15,6 +15,7 @@ const SCRIM_ALPHA: f32 = 90.;
 const SCRIM_MIN_ALPHA: u8 = 1;
 const PANEL_RADIUS_PX: f32 = 14.;
 const POPOVER_SHIFT: f32 = -8.;
+const DRAG_PX: f64 = 5.;
 // Keep a complete dialog below the next peer, including its deepest controls.
 const DIALOG_LAYER_BAND: i16 = 128;
 const OVERLAY_LEVEL_GAP: i16 = i16::MAX / 16;
@@ -306,6 +307,7 @@ fn top_escape_owner(window: u64, mounted: Option<MountedDialog>) -> Option<OpenL
 pub struct OverlayPopup {
     children: Vec<Element>,
     on_close: Option<EventHandler<()>>,
+    on_escape: Option<EventHandler<()>>,
     on_key_down: Option<EventHandler<Event<KeyboardEventData>>>,
     a11y_label: Option<String>,
     position: Position,
@@ -331,6 +333,7 @@ impl OverlayPopup {
         Self {
             children: Vec::new(),
             on_close: None,
+            on_escape: None,
             on_key_down: None,
             a11y_label: None,
             position: Position::new_global().top(0.).left(0.),
@@ -394,6 +397,11 @@ impl OverlayPopup {
         self
     }
 
+    pub(crate) fn on_escape(mut self, on_escape: impl Into<EventHandler<()>>) -> Self {
+        self.on_escape = Some(on_escape.into());
+        self
+    }
+
     pub fn on_key_down(
         mut self,
         handler: impl Into<EventHandler<Event<KeyboardEventData>>>,
@@ -437,7 +445,7 @@ impl Component for OverlayPopup {
         current.set_if_modified(dialog);
         use_provide_context(|| ContainingDialog(current));
         let scrim_close = self.on_close.clone();
-        let key_close = self.on_close.clone();
+        let key_close = self.on_escape.clone().or_else(|| self.on_close.clone());
         let level = OPEN_LEVELS.with_borrow(|open| {
             let parent = parent
                 .and_then(|parent| *parent.0.read())
@@ -496,34 +504,38 @@ impl Component for OverlayPopup {
         // That ends where the panel starts: beside a panel growing over the navbar only a
         // transparent shield keeps the controls modal, without painting over the moving panel.
         let covered = self.navbar_height > 0.;
-        let scrim = |top: f32, height, layer, alpha| {
-            let close = scrim_close.clone();
-            rect()
-                .position(Position::new_global().top(top).left(0.))
-                .width(Size::window_percent(100.))
-                .height(height)
-                .layer(layer)
-                .background(Color::from_argb(alpha, 0, 0, 0))
-                .on_all_press(move |e: Event<PressEventData>| {
-                    e.stop_propagation();
-                    if escape.is_topmost()
-                        && let Some(close) = close.as_ref()
-                    {
-                        close.call(());
-                    }
-                })
+        let close = EventHandler::new(move |()| {
+            if escape.is_topmost()
+                && let Some(close) = scrim_close.as_ref()
+            {
+                close.call(());
+            }
+        });
+        let strip_close = close.clone();
+        let strip = |top: f32, height: f32, alpha: u8| NavbarStrip {
+            top,
+            height,
+            level,
+            alpha,
+            on_close: strip_close.clone(),
         };
         rect()
             .layer(Layer::OverlayLevel(if covered { 1 } else { level }))
             .position(Position::new_global().top(0.).left(0.))
             .width(Size::px(0.))
             .height(Size::px(0.))
-            .child(scrim(
-                self.panel_top,
-                Size::window_percent(100.),
-                Layer::Relative(offset - 1),
-                alpha,
-            ))
+            .child(
+                rect()
+                    .position(Position::new_global().top(self.panel_top).left(0.))
+                    .width(Size::window_percent(100.))
+                    .height(Size::window_percent(100.))
+                    .layer(Layer::Relative(offset - 1))
+                    .background(Color::from_argb(alpha, 0, 0, 0))
+                    .on_all_press(move |e: Event<PressEventData>| {
+                        e.stop_propagation();
+                        close.call(());
+                    }),
+            )
             .child(
                 rect()
                     .position(self.position.clone())
@@ -560,21 +572,97 @@ impl Component for OverlayPopup {
                     })
                     .children(self.children.clone()),
             )
-            .maybe_child(covered.then(|| {
-                scrim(
-                    0.,
-                    Size::px(self.panel_top),
-                    Layer::OverlayLevel(level),
-                    alpha,
-                )
-            }))
-            .maybe_child((self.panel_top < self.navbar_height).then(|| {
-                scrim(
-                    self.panel_top,
-                    Size::px(self.navbar_height - self.panel_top),
-                    Layer::OverlayLevel(level),
-                    0,
-                )
-            }))
+            .maybe_child(covered.then(|| strip(0., self.panel_top, alpha)))
+            .maybe_child(
+                (self.panel_top < self.navbar_height)
+                    .then(|| strip(self.panel_top, self.navbar_height - self.panel_top, 0)),
+            )
+    }
+}
+
+#[derive(PartialEq)]
+struct NavbarStrip {
+    top: f32,
+    height: f32,
+    level: u8,
+    alpha: u8,
+    on_close: EventHandler<()>,
+}
+
+impl Component for NavbarStrip {
+    fn render(&self) -> impl IntoElement {
+        let mut pressed_at = use_state(|| None::<CursorPoint>);
+        let mut dragged = use_state(|| false);
+        let on_close = self.on_close.clone();
+
+        rect()
+            .position(Position::new_global().top(self.top).left(0.))
+            .width(Size::window_percent(100.))
+            .height(Size::px(self.height))
+            .layer(Layer::OverlayLevel(self.level))
+            .window_drag()
+            .child(
+                rect()
+                    .width(Size::fill())
+                    .height(Size::fill())
+                    .background(Color::from_argb(self.alpha, 0, 0, 0))
+                    .on_pointer_down(move |e: Event<PointerEventData>| {
+                        pressed_at.set(Some(e.global_location()));
+                        dragged.set(false);
+                    })
+                    .on_global_pointer_move(move |e: Event<PointerEventData>| {
+                        let moved = pressed_at
+                            .peek()
+                            .is_some_and(|start| start.distance_to(e.global_location()) > DRAG_PX);
+                        if moved {
+                            dragged.set_if_modified(true);
+                        }
+                    })
+                    .on_all_press(move |_| {
+                        pressed_at.set(None);
+                        let was_dragged = *dragged.peek();
+                        dragged.set_if_modified(false);
+                        if !was_dragged {
+                            on_close.call(());
+                        }
+                    }),
+            )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use freya_testing::TestingRunner;
+
+    use super::*;
+
+    #[test]
+    fn dragging_the_covered_title_bar_keeps_the_popup_open() {
+        let (mut test, closed) = TestingRunner::new(
+            || {
+                let mut closed = use_consume::<State<u32>>();
+                rect().expanded().child(NavbarStrip {
+                    top: 0.,
+                    height: 60.,
+                    level: 7,
+                    alpha: 1,
+                    on_close: EventHandler::new(move |()| *closed.write() += 1),
+                })
+            },
+            (600., 400.).into(),
+            |runner| runner.provide_root_context(|| State::create(0u32)),
+            1.,
+        );
+        test.sync_and_update();
+
+        test.press_cursor((100., 30.));
+        test.move_cursor((140., 30.));
+        test.release_cursor((140., 30.));
+        test.sync_and_update();
+        assert_eq!(*closed.peek(), 0);
+
+        test.click_cursor((100., 30.));
+        test.sync_and_update();
+        assert_eq!(*closed.peek(), 1);
     }
 }

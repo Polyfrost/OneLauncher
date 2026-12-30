@@ -371,10 +371,6 @@ pub fn on_art_secondary() -> Color {
     on_art().with_a(if is_light() { 215 } else { 205 })
 }
 
-pub fn art_backdrop() -> Color {
-    if is_light() { Color::BLACK } else { page() }
-}
-
 pub fn shade() -> Color {
     if is_light() { page() } else { Color::BLACK }
 }

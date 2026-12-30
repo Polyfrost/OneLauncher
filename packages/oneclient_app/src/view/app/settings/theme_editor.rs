@@ -20,7 +20,7 @@ use crate::theme::colors::{self, Hex, Palette};
 use crate::theme::shared::hard_to_read;
 use crate::theme::text_size;
 use crate::theme::{
-    Theme, family_name, family_taken, family_variants, font_families, pixel_font_size_of,
+    Theme, family_name, family_taken, family_variants, font_families, is_known, pixel_font_size_of,
     save_theme, variant_name,
 };
 use crate::view::app::settings::appearance_picker::{compose_theme, split_theme};
@@ -166,6 +166,10 @@ pub struct SettingsThemeEditor {
 
 impl Component for SettingsThemeEditor {
     fn render(&self) -> impl IntoElement {
+        if !use_hook(|| is_known(&self.id)) {
+            let _ = RouterContext::get().replace(Route::SettingsAppearance {});
+            return rect().into_element();
+        }
         let dispatch = use_dispatch();
         let variants = use_hook(|| family_variants(&self.id));
         let draft_key = draft_key(&variants);

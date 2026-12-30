@@ -353,14 +353,11 @@ impl Component for ClusterPickerModal {
                                     *content_w.write() = w;
                                 }
                             })
-                            .child(
-                                toolbar(tabs, query, inline_search.then_some(filters.clone()))
-                                    .child(crate::ui::edge_line(
-                                        crate::ui::Edge::Bottom,
-                                        colors::component_border(),
-                                        Gaps::default(),
-                                    )),
-                            )
+                            .child(toolbar(
+                                tabs,
+                                query,
+                                inline_search.then_some(filters.clone()),
+                            ))
                             .maybe_child((!inline_search).then(|| {
                                 rect()
                                     .horizontal()

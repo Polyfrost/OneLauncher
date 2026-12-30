@@ -2096,14 +2096,21 @@ async fn cache_link_hash(
 }
 
 async fn detach_overwritten_link(services: &LauncherServices, path: &Path, old_hash: &str) -> bool {
-    let Ok(target) = polyio::read_link(path).await else {
-        return false;
-    };
     let cached = artifact_dao::get_artifact_by_hash(&services.db, old_hash)
         .await
         .ok()
         .flatten()
         .and_then(|artifact| artifact_absolute_path(&artifact.path).ok());
+    let Ok(target) = polyio::read_link(path).await else {
+        if let Some(cached) = cached
+            && cached.is_file()
+            && !hash_matches(&cached, old_hash).await
+            && let Err(err) = polyio::remove_file(&cached).await
+        {
+            tracing::warn!(file = %path.display(), error = %err, "failed to drop an overwritten mod from the cache");
+        }
+        return false;
+    };
     if cached.as_deref() != Some(target.as_path()) {
         return false;
     }

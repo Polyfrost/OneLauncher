@@ -46,7 +46,8 @@ tracing-subscriber.workspace = true
 uuid.workspace = true
 
 [target.'cfg(windows)'.dependencies]
-# Only turns on the bundled roots for the updater's reqwest, for PCs missing a root certificate
+# Only turns on the bundled roots for the updater's reqwest, for PCs missing a root certificate.
+# Has to stay on the reqwest version cargo-packager-updater uses
 reqwest-updater = { package = "reqwest", version = "=0.12.28", default-features = false, features = [
     "rustls-tls-webpki-roots",
 ] }

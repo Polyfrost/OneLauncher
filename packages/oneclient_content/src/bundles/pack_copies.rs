@@ -471,16 +471,18 @@ pub(crate) async fn restore_pack_copies(cluster_id: i64, ctx: &ContentCtx) -> Co
             tracing::warn!(cluster_id, "ran out of time checking the pack's copies");
             return Ok(());
         };
+        let mut waiting = Vec::new();
         for (project_id, hash) in &returning {
-            if !clashing.contains(project_id) {
-                PackageStore::set_artifact_enabled_to(cluster_id, hash, true, ctx).await?;
-                on.insert(hash);
+            if clashing.contains(project_id) {
+                waiting.push(hash);
+                continue;
             }
+            PackageStore::set_artifact_enabled_to(cluster_id, hash, true, ctx).await?;
+            on.insert(hash);
         }
-        returning.retain(|project_id, _| clashing.contains(project_id));
         done.retain(|project_id| !clashing.contains(*project_id));
-        if !returning.is_empty() {
-            unfit = fingerprint(&on, returning.values());
+        if !waiting.is_empty() {
+            unfit = fingerprint(&on, waiting.into_iter());
         }
     }
     PackSwaps::update(cluster_id, ctx, |record| {

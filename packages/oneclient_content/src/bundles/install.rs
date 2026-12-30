@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use chrono::DateTime;
 use futures_util::StreamExt;
@@ -13,9 +13,11 @@ use oneclient_db::models::OverrideType;
 use crate::bundles::error::BundleError;
 use crate::bundles::manager::BundlesManager;
 use crate::bundles::overrides;
+use crate::bundles::pack_copies::{PackSwaps, forget_swap, is_pack_bundle, settle_pack_copies};
 use crate::bundles::types::{BundleArchive, BundleFile, BundleFileKind, BundleManifest};
 use crate::bundles::updates::{
     FIRST_BUNDLE_INSTALL_BUDGET, follow_version_move, lookup_bundle_versions, prefetch_until,
+    time_left,
 };
 use crate::ctx::ContentCtx;
 use crate::error::ContentError;
@@ -935,16 +937,44 @@ pub(crate) async fn adopt_external_ids(
     Ok(())
 }
 
+/// How long a launch waits to learn which copies are outdated
+pub(crate) const OUTDATED_LOOKUP_BUDGET: Duration = Duration::from_secs(5);
+
+/// [`outdated_user_copies`] of every bundle, with the copies modpacks brought.
+/// With a `deadline` a slow provider leaves them all on until the next check
+pub(crate) async fn outdated_copies(
+    cluster_id: i64,
+    archives: &[BundleArchive],
+    deadline: Option<Instant>,
+    ctx: &ContentCtx,
+) -> ContentResult<std::collections::HashSet<String>> {
+    let packs = PackSwaps::load(cluster_id, ctx).await?;
+    let lookup = outdated_user_copies(cluster_id, archives, archives, false, Some(&packs), ctx);
+    let budget =
+        time_left(deadline).min(deadline.map_or(Duration::MAX, |_| OUTDATED_LOOKUP_BUDGET));
+    tokio::time::timeout(budget, lookup)
+        .await
+        .unwrap_or_else(|_| {
+            tracing::warn!(
+                cluster_id,
+                "comparing older copies took too long, leaving them on"
+            );
+            Ok(std::collections::HashSet::new())
+        })
+}
+
 /// Hashes of the user's own copies that `archives` ship a newer version of.
 /// They stay on until linking the replacement drops them, so a download that
 /// is late or fails never leaves the cluster without the mod
 ///
-/// `taken` treats `archives` as chosen before the choice is saved
-pub(crate) async fn outdated_user_copies(
+/// `taken` treats `archives` as chosen before the choice is saved. With `packs`
+/// the copies a modpack brought count too, and what stays is recorded there
+async fn outdated_user_copies(
     cluster_id: i64,
     archives: &[BundleArchive],
     all_archives: &[BundleArchive],
     taken: bool,
+    packs: Option<&PackSwaps>,
     ctx: &ContentCtx,
 ) -> ContentResult<std::collections::HashSet<String>> {
     let mut outdated = std::collections::HashSet::new();
@@ -952,13 +982,28 @@ pub(crate) async fn outdated_user_copies(
         return Ok(outdated);
     }
 
-    let rows = bundle_dao::list_bundle_tracked(&ctx.db, cluster_id).await?;
+    let linked = PackageStore::list_linked_artifacts(cluster_id, ctx).await?;
+    // An undated copy can never be told to be older
+    let dated: std::collections::HashSet<&str> = linked
+        .iter()
+        .filter(|info| info.enabled && info.published_at.is_some())
+        .map(|info| info.hash.as_str())
+        .collect();
+    let (from_pack, rows): (Vec<_>, Vec<_>) = bundle_dao::list_bundle_tracked(&ctx.db, cluster_id)
+        .await?
+        .into_iter()
+        .partition(|row| {
+            packs.is_some()
+                && is_pack_bundle(row.bundle_name.as_deref())
+                && dated.contains(row.hash.as_str())
+        });
+    let from_pack: std::collections::HashSet<String> =
+        from_pack.into_iter().map(|row| row.hash).collect();
     let tracked_projects: std::collections::HashSet<String> = rows
         .iter()
         .filter_map(|row| row.package_id.clone())
         .collect();
     let tracked: std::collections::HashSet<String> = rows.into_iter().map(|row| row.hash).collect();
-    let linked = PackageStore::list_linked_artifacts(cluster_id, ctx).await?;
     let mine: Vec<&LinkedArtifactInfo> = linked
         .iter()
         .filter(|info| info.enabled && !tracked.contains(&info.hash))
@@ -1002,9 +1047,15 @@ pub(crate) async fn outdated_user_copies(
                 info.provider == Some(*provider) && info.project_id.as_ref() == Some(project_id)
             })
             .collect();
-        if copies
-            .iter()
-            .all(|copy| copy.version_id.as_ref() == Some(version_id))
+        let decided = packs.is_some_and(|packs| {
+            copies
+                .iter()
+                .any(|copy| packs.keeps(&copy.hash, version_id))
+        });
+        if decided
+            || copies
+                .iter()
+                .all(|copy| copy.version_id.as_ref() == Some(version_id))
         {
             kept.extend(copies.iter().map(|copy| copy.hash.clone()));
             continue;
@@ -1014,6 +1065,7 @@ pub(crate) async fn outdated_user_copies(
 
     let to_resolve: Vec<BundleFile> = shipped_by.iter().map(|(file, _)| (*file).clone()).collect();
     let batch = resolve_bundle_versions(&to_resolve, ctx).await;
+    let mut stays = Vec::new();
     for (file, copies) in shipped_by {
         let BundleFileKind::Managed {
             provider,
@@ -1052,12 +1104,20 @@ pub(crate) async fn outdated_user_copies(
                         && info.version_id.as_ref() == Some(&shipped.version_id)))
         });
         for copy in copies {
-            if switched_off || !ships_newer(&shipped, copy) {
+            let newer = ships_newer(&shipped, copy);
+            if !newer && from_pack.contains(&copy.hash) {
+                stays.push((copy.hash.clone(), version_id.clone()));
+            }
+            if switched_off || !newer {
                 kept.insert(copy.hash.clone());
             } else {
                 outdated.insert(copy.hash.clone());
             }
         }
+    }
+
+    if !stays.is_empty() {
+        PackSwaps::update(cluster_id, ctx, |packs| packs.kept.extend(stays)).await?;
     }
 
     // Another of these bundles may ship an older version, and either could be
@@ -1262,7 +1322,8 @@ pub async fn install_enabled_bundle_files(
     }
     let archives = std::slice::from_ref(archive);
     heal_bundle_activity_among(cluster_id, archives, ctx).await?;
-    let outdated = outdated_user_copies(cluster_id, archives, all_archives, taken, ctx).await?;
+    let outdated =
+        outdated_user_copies(cluster_id, archives, all_archives, taken, None, ctx).await?;
 
     let overrides = bundle_dao::list_overrides(&ctx.db, cluster_id).await?;
     let suppressors =
@@ -1936,6 +1997,10 @@ pub async fn on_user_enable_artifact(
         let Some(package_id) = tracked.package_id else {
             continue;
         };
+        if is_pack_bundle(tracked.bundle_name.as_deref()) {
+            forget_swap(id, &package_id, ctx).await?;
+        }
+        settle_pack_copies(id, ctx).await?;
         let overrides = bundle_dao::list_overrides(&ctx.db, id).await?;
         let removed = tracked.bundle_name.is_some_and(|name| {
             find_override(&overrides, &name, &package_id) == Some(OverrideType::Removed)
@@ -2026,7 +2091,7 @@ pub(crate) async fn detach_artifact(
     let link = artifact_dao::get_cluster_artifact(&ctx.db, cluster_id, hash).await?;
     artifact_dao::unlink_cluster_artifact(&ctx.db, cluster_id, hash).await?;
     finish_detach(&cluster, hash, content_type, link, ctx).await;
-    Ok(())
+    settle_pack_copies(cluster_id, ctx).await
 }
 
 /// An Undo owns exactly the manual link its install created.

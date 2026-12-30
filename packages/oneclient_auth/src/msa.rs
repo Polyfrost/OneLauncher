@@ -6,7 +6,6 @@ use base64::prelude::BASE64_URL_SAFE_NO_PAD;
 use chrono::Utc;
 use reqwest::Client;
 use serde::Deserialize;
-use serde::de::Error as DeError;
 use serde_json::json;
 use sha2::{Digest, Sha256};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -423,14 +422,12 @@ async fn poll_device_token(
             })?;
 
         if status.is_success() {
-            let raw: MsaTokenResponse = serde_json::from_str(&text).map_err(|source| {
-                MinecraftAuthError::DeserializeError {
+            let raw: MsaTokenResponse =
+                serde_json::from_str(&text).map_err(|_| MinecraftAuthError::DeserializeError {
                     step: MinecraftAuthStep::DeviceCodePoll,
-                    raw: text,
-                    source,
+                    reason: "invalid JSON response",
                     status_code: status,
-                }
-            })?;
+                })?;
             return Ok(MsaToken::from_response(raw));
         }
 
@@ -456,8 +453,7 @@ async fn poll_device_token(
 
         return Err(MinecraftAuthError::DeserializeError {
             step: MinecraftAuthStep::DeviceCodePoll,
-            raw: text,
-            source: DeError::custom("unexpected device code poll response"),
+            reason: "unexpected device code poll response",
             status_code: status,
         });
     }
@@ -604,8 +600,7 @@ async fn xbl_authenticate(
     Ok(XblUserToken {
         token: token.token.ok_or(MinecraftAuthError::DeserializeError {
             step: MinecraftAuthStep::XblAuthenticate,
-            raw: String::new(),
-            source: DeError::custom("missing Token"),
+            reason: "missing Token",
             status_code: reqwest::StatusCode::OK,
         })?,
     })
@@ -814,10 +809,10 @@ fn parse_json_text<T: for<'de> Deserialize<'de>>(
     step: MinecraftAuthStep,
 ) -> Result<T, MinecraftAuthError> {
     if !status.is_success() {
-        tracing::error!(sentry = false, ?step, %status, body = %text, "MSA endpoint returned a non-success status");
+        tracing::error!(sentry = false, ?step, %status, "MSA endpoint returned a non-success status");
     }
 
-    serde_json::from_str(&text).map_err(|source| {
+    serde_json::from_str(&text).map_err(|_| {
         if !status.is_success() {
             MinecraftAuthError::ServiceError {
                 step,
@@ -826,8 +821,7 @@ fn parse_json_text<T: for<'de> Deserialize<'de>>(
         } else {
             MinecraftAuthError::DeserializeError {
                 step,
-                raw: text,
-                source,
+                reason: "invalid JSON response",
                 status_code: status,
             }
         }
@@ -854,4 +848,25 @@ where
     }
 
     resp
+}
+
+#[cfg(test)]
+mod response_tests {
+    use super::*;
+
+    #[test]
+    fn decoding_errors_do_not_include_token_response_values() {
+        let secret = "test-token-value-must-stay-out-of-logs";
+        let body = format!(r#"{{"access_token":{secret:?},"expires_in":{secret:?}}}"#);
+        for status in [reqwest::StatusCode::OK, reqwest::StatusCode::BAD_GATEWAY] {
+            let result = parse_json_text::<MsaTokenResponse>(
+                status,
+                body.clone(),
+                MinecraftAuthStep::RefreshToken,
+            );
+            let err = result.err().expect("invalid token response");
+            assert!(!err.to_string().contains(secret));
+            assert!(!format!("{err:?}").contains(secret));
+        }
+    }
 }

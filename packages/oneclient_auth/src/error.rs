@@ -23,14 +23,10 @@ pub enum MinecraftAuthError {
         #[source]
         source: serde_json::Error,
     },
-    #[error(
-        "failed to deserialize JSON during MSA step {step:?}: {source}! status {status_code} - body: {raw}"
-    )]
+    #[error("failed to decode response during MSA step {step:?} (HTTP {status_code}): {reason}")]
     DeserializeError {
         step: MinecraftAuthStep,
-        raw: String,
-        #[source]
-        source: serde_json::Error,
+        reason: &'static str,
         status_code: reqwest::StatusCode,
     },
     // Rendered via `error_chain` reqwest's `Display` names only the URL and the
@@ -122,6 +118,10 @@ pub enum AuthError {
 
     #[error(transparent)]
     Request(#[from] RequestError),
+
+    #[cfg(windows)]
+    #[error("could not protect or read the Windows account store: {0}")]
+    AccountStorage(#[from] std::io::Error),
 
     /// An outcome rather than a failure nothing was written by the time this is
     /// produced

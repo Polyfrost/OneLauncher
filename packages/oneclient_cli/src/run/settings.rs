@@ -342,7 +342,11 @@ pub(super) fn parse_graphics_backend(
 }
 
 fn normalize(key: &str) -> String {
-    key.trim().replace('-', "_")
+    let key = key.trim().replace('-', "_");
+    if key == "crash_reporting" {
+        return "crash_reporting_opt_in".to_owned();
+    }
+    key
 }
 
 fn masked(key: &str, value: &Value) -> Value {

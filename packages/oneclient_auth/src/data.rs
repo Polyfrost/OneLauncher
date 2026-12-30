@@ -9,7 +9,7 @@ pub enum AccountKind {
     Offline,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MinecraftAccount {
     pub id: Uuid,
     pub username: String,

@@ -10,7 +10,7 @@ fn fake_microsoft_account(username: &str) -> oneclient_auth::MinecraftAccount {
 }
 
 #[tokio::test]
-async fn default_user_switched_by_the_game_is_picked_up() {
+async fn default_user_switched_by_another_writer_is_picked_up() {
     let dir = std::env::temp_dir().join(format!("oneclient-auth-reload-test-{}", Uuid::new_v4()));
     oneclient_common::paths::set_launcher_dir(dir.clone());
 
@@ -28,11 +28,8 @@ async fn default_user_switched_by_the_game_is_picked_up() {
 
     let path = oneclient_common::paths::auth_file().unwrap();
     let saved_at = std::fs::metadata(&path).unwrap().modified().unwrap();
-    let mut json: serde_json::Value =
-        serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
-    json["users"][third_id.to_string()] = serde_json::to_value(&third).unwrap();
-    json["default_user"] = serde_json::json!(third_id);
-    std::fs::write(&path, serde_json::to_vec(&json).unwrap()).unwrap();
+    store.users.insert(third_id, third);
+    store.set_default_user(Some(third_id)).await.unwrap();
     std::fs::File::options()
         .write(true)
         .open(&path)

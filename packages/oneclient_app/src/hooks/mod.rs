@@ -117,9 +117,9 @@ pub(crate) use queries::{
 };
 pub use queries::{
     add_world_datapacks, delete_world, delete_world_datapack, invalidate_after_cli,
-    invalidate_world_contents, spawn_world_task, try_cluster_worlds, try_world_datapacks,
-    try_world_size, use_cluster_worlds, use_saves_folder_watch, use_world_datapacks,
-    use_world_size,
+    invalidate_world_contents, spawn_world_imports, spawn_world_task, try_cluster_worlds,
+    try_world_datapacks, try_world_size, use_cluster_worlds, use_saves_folder_watch,
+    use_world_datapacks, use_world_size,
 };
 pub use queries::{external_launchers, use_external_launchers};
 pub use queries::{

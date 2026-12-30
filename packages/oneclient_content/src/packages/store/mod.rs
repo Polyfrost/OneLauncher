@@ -5,7 +5,7 @@ pub mod manifest;
 pub mod undo;
 mod paths;
 
-pub(crate) use download::{CachedCopy, cached_copy, store_release_dependencies};
+pub(crate) use download::{CachedCopy, cached_copy, refile_pack, store_release_dependencies};
 pub use download::{
     DownloadMeta, DownloadReason, download_external, download_version_file, ensure_artifact_file,
 };
@@ -62,6 +62,7 @@ pub struct PackageStore;
 pub struct LocalImportReport {
     pub imported: Vec<ArtifactRow>,
     pub failed: Vec<(PathBuf, ContentError)>,
+    pub filed_as_packs: usize,
 }
 
 impl PackageStore {
@@ -114,7 +115,15 @@ impl PackageStore {
             }
             let sha1 = normalize_hash(&file.sha1);
             if let CachedCopy::Intact(row) =
-                download::cached_version_file(provider_id, &project.id, version, &sha1, ctx).await?
+                download::cached_version_file(
+                    provider_id,
+                    &project.id,
+                    version,
+                    project.content_type,
+                    &sha1,
+                    ctx,
+                )
+                .await?
             {
                 return Ok(row);
             }
@@ -624,7 +633,7 @@ impl PackageStore {
         let cluster = Self::get_cluster(cluster_id, ctx).await?;
         let row = store_local_file(path, hash, content_type, &cluster, ctx).await?;
 
-        describe_imports(&[(row.clone(), content_type)], ctx).await;
+        describe_imports(&[(row.clone(), stored_type(&row, content_type))], ctx).await;
         Ok(row)
     }
 
@@ -647,7 +656,13 @@ impl PackageStore {
         for (path, content_type) in files {
             match store_local_file(path, None, *content_type, &cluster, ctx).await {
                 Ok(row) => {
-                    stored.push((row.clone(), *content_type));
+                    let stored_type = stored_type(&row, *content_type);
+                    if *content_type == ContentType::Mod
+                        && matches!(stored_type, ContentType::ResourcePack | ContentType::Shader)
+                    {
+                        report.filed_as_packs += 1;
+                    }
+                    stored.push((row.clone(), stored_type));
                     report.imported.push(row);
                 }
                 Err(err) => {
@@ -733,6 +748,10 @@ pub(crate) async fn ensure_mods_unlocked(
     Ok(())
 }
 
+fn stored_type(row: &ArtifactRow, requested: ContentType) -> ContentType {
+    ContentType::from_repr(row.content_type as u8).unwrap_or(requested)
+}
+
 /// Copies the file into the cache unless an identical one is already there and
 /// links it to the cluster working out what it is comes after
 async fn store_local_file(
@@ -742,6 +761,7 @@ async fn store_local_file(
     cluster: &ClusterRow,
     ctx: &ContentCtx,
 ) -> ContentResult<ArtifactRow> {
+    let content_type = local_manifest::settle_content_type(path, content_type).await;
     ensure_takes_mods(content_type, cluster)?;
 
     let row = match hash {
@@ -775,7 +795,7 @@ async fn cache_hashed_file(
 
     let cached = cached_copy(hash, ctx).await?;
     if let CachedCopy::Intact(row) = cached {
-        return Ok(row);
+        return download::refile_pack(row, content_type, ctx).await;
     }
 
     let dest = cache_file_path(

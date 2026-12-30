@@ -2763,6 +2763,10 @@ fn notify_import(events: &oneclient_events::EventBus, report: &LocalImportReport
         );
     }
 
+    if report.filed_as_packs > 0 {
+        body = tf("oneclient.actions.local_import.filed_as_packs", &[&body]);
+    }
+
     if deferred {
         body = tf("oneclient.actions.local_import.deferred", &[&body]);
     }

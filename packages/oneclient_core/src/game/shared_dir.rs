@@ -1937,8 +1937,10 @@ async fn sync_mods_folder(
             continue;
         }
         let path = root.join(&entry.path);
-        let kept = if entry.path.ends_with(".disabled") {
-            still_parked(&path, &entry.hash).await
+        let kept = if !has_content_extension(ContentType::Mod, &entry.path) {
+            let name = entry.path.rsplit('/').next().unwrap_or(&entry.path);
+            let linked_hash = cache_link_hash(services, &path, name, &linked).await;
+            linked_hash.as_ref() == Some(&entry.hash) || still_parked(&path, &entry.hash).await
         } else {
             polyio::symlink_metadata(&path).await.is_ok()
                 && !polyio::try_exists(&path).await.unwrap_or(true)

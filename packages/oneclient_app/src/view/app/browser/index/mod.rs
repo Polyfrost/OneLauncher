@@ -218,6 +218,12 @@ struct SearchKey {
     page: usize,
 }
 
+impl SearchKey {
+    fn keeps(&self, shown: &Self) -> bool {
+        shown.filters == self.filters && (shown.text != self.text || shown.page == self.page)
+    }
+}
+
 #[derive(PartialEq)]
 struct BrowserBody {
     cluster_id: i64,
@@ -384,16 +390,13 @@ impl Component for BrowserBody {
         let mut loading = pending;
         if pending {
             if let Some((key, items)) = &*settled.peek()
-                && key.filters == search_key.filters
-                && (key.text != search_key.text || key.page == search_key.page)
+                && search_key.keeps(key)
             {
                 packages = items.clone();
                 loading = false;
             }
-        } else if packages.is_empty() {
-            settled.set_if_modified(None);
-        } else if settled.peek().as_ref().map(|(key, _)| key) != Some(&search_key) {
-            settled.set(Some((search_key, packages.clone())));
+        } else {
+            settled.set((!packages.is_empty()).then(|| (search_key, packages.clone())));
         }
 
         // A page switch reports no total until it settles holding the last count keeps the pager in place
@@ -987,5 +990,31 @@ impl Component for ClusterPicker {
                 })
                 .into(),
             })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::SearchKey;
+
+    fn key(filters: &str, text: &str, page: usize) -> SearchKey {
+        SearchKey {
+            filters: filters.into(),
+            text: text.into(),
+            page,
+        }
+    }
+
+    #[test]
+    fn only_a_text_edit_keeps_the_last_results() {
+        let shown = key("modrinth", "sod", 2);
+
+        assert!(key("modrinth", "sodium", 0).keeps(&shown));
+        assert!(key("modrinth", "sodium", 2).keeps(&shown));
+        assert!(key("modrinth", "sod", 2).keeps(&shown));
+
+        assert!(!key("modrinth", "sod", 3).keeps(&shown));
+        assert!(!key("curseforge", "sod", 2).keeps(&shown));
+        assert!(!key("curseforge", "sodium", 0).keeps(&shown));
     }
 }

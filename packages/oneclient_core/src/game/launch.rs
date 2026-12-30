@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::path::Path;
 use std::process::Stdio;
@@ -25,7 +26,7 @@ use crate::state::{LauncherServices, LauncherState};
 use oneclient_auth::MinecraftAccount;
 use oneclient_common::domain::GameLoader;
 use oneclient_common::paths;
-use oneclient_content::bundles::{BUNDLE_APPLY_BUDGET, MissingBundleMods};
+use oneclient_content::bundles::{BUNDLE_APPLY_BUDGET, MissingBundleMods, ReadJars};
 use oneclient_discord::Presence;
 use oneclient_events::{CrashModIssue, CrashRemedy, EventBus, GroupedProgressSession, LaunchStage};
 use oneclient_mc::{
@@ -205,23 +206,24 @@ fn report_missing_bundle_mods(
     events: &EventBus,
     missing: &MissingBundleMods,
 ) -> Result<(), GameError> {
-    if missing.names.is_empty() {
+    if missing.names.is_empty() && !missing.blocks_launch {
         return Ok(());
     }
     tracing::warn!(
         cluster_id,
         names = ?missing.names,
+        lost = ?missing.lost,
         required = ?missing.required,
         blocks_launch = missing.blocks_launch,
         "bundle mods are not downloaded yet"
     );
     if missing.blocks_launch {
         let needed = if missing.required.is_empty() {
-            &missing.names
+            [missing.names.as_slice(), &missing.lost].concat()
         } else {
-            &missing.required
+            missing.required.clone()
         };
-        return Err(GameError::BundleContentMissing(removal_summary(needed)));
+        return Err(GameError::BundleContentMissing(removal_summary(&needed)));
     }
     let them = if missing.names.len() == 1 {
         "it"
@@ -365,38 +367,20 @@ async fn start(
             }
         }
     };
+    let mut read_jars = ReadJars::default();
     if cluster.uses_bundles() {
-        let content = state.services.content();
-        let missing = match oneclient_content::bundles::install_cluster_bundles(
+        match oneclient_content::bundles::install_cluster_bundles(
             cluster_id,
             state.bundles.as_ref(),
             Some(&progress),
-            &content,
+            &state.services.content(),
             Some(Instant::now() + bundle_budget.unwrap_or(BUNDLE_APPLY_BUDGET)),
         )
         .await
         {
-            Ok(missing) => Ok(missing),
+            Ok(jars) => read_jars = jars,
             Err(err) => {
                 tracing::warn!(cluster_id, error = %err, "failed to install bundle content");
-                oneclient_content::bundles::bundle_content_missing(
-                    cluster_id,
-                    state.bundles.as_ref(),
-                    &content,
-                )
-                .await
-            }
-        };
-        match missing {
-            Ok(missing) => {
-                if let Err(err) = report_missing_bundle_mods(cluster_id, &events, &missing) {
-                    progress.finish();
-                    stage(LaunchStage::Exited);
-                    return Err(err.into());
-                }
-            }
-            Err(err) => {
-                tracing::warn!(cluster_id, error = %err, "could not check for missing bundle content");
             }
         }
     }
@@ -571,7 +555,7 @@ async fn start(
     let mods_in_cluster =
         crate::game::uses_cluster_mods_folder(cluster.mc_loader, loader_version_id, &custom_args);
 
-    match crate::game::materialize_content(
+    let uncached_mods = match crate::game::materialize_content(
         &state.services,
         &state.bundles,
         &cluster,
@@ -581,7 +565,7 @@ async fn start(
     )
     .await
     {
-        Ok(()) => {}
+        Ok(uncached) => uncached,
         Err(
             err @ crate::LauncherError::GameError(
                 GameError::ModCopyFailed(_) | GameError::ModLinkFailed(_),
@@ -591,6 +575,22 @@ async fn start(
         }
         Err(err) => {
             tracing::warn!(cluster_id, error = %err, "failed to materialize cluster content");
+            HashMap::new()
+        }
+    };
+
+    match oneclient_content::bundles::bundle_content_missing_after_sync(
+        cluster_id,
+        state.bundles.as_ref(),
+        read_jars,
+        &uncached_mods,
+        &state.services.content(),
+    )
+    .await
+    {
+        Ok(missing) => report_missing_bundle_mods(cluster_id, &events, &missing)?,
+        Err(err) => {
+            tracing::warn!(cluster_id, error = %err, "could not check for missing bundle content");
         }
     }
 
@@ -1588,6 +1588,7 @@ mod tests {
             names: names.iter().map(ToString::to_string).collect(),
             required: required.iter().map(ToString::to_string).collect(),
             blocks_launch,
+            ..MissingBundleMods::default()
         }
     }
 

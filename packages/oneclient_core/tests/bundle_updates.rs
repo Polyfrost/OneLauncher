@@ -8,15 +8,15 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use oneclient_common::domain::{ContentType, GameLoader, PackageUpdateMode, ProviderId};
 use oneclient_content::ContentCtx;
 use oneclient_content::bundles::{
-    BundleFile, BundleFileKind, BundleFileType, BundleManifest, bundle_content_missing,
-    check_bundle_updates, get_bundles_with_update_status, install_cluster_bundles,
-    on_user_disable_artifact, on_user_enable_artifact, on_user_remove_artifact,
-    remove_artifact_from_cluster, set_bundle_package_enabled, set_bundle_package_removed,
-    wanted_bundle_files,
+    BundleFile, BundleFileKind, BundleFileType, BundleManifest, MissingBundleMods, ReadJars,
+    bundle_content_missing, bundle_content_missing_after_sync, check_bundle_updates,
+    get_bundles_with_update_status, install_cluster_bundles, on_user_disable_artifact,
+    on_user_enable_artifact, on_user_remove_artifact, remove_artifact_from_cluster,
+    set_bundle_package_enabled, set_bundle_package_removed, wanted_bundle_files,
 };
 use oneclient_core::LauncherState;
 use oneclient_core::clusters::{
-    ClusterUpdate, CreateClusterOptions, set_loader_update_policy, set_loader_version,
+    ClusterKind, ClusterUpdate, CreateClusterOptions, set_loader_update_policy, set_loader_version,
 };
 use oneclient_db::dao::cluster::ClusterMigration;
 use oneclient_db::dao::{
@@ -3656,12 +3656,16 @@ async fn launch_install_waits_when_only_switched_off_bundle_content_is_tracked()
 }
 
 async fn untouched_cluster(state: &LauncherState) -> i64 {
+    named_cluster(state, "Untouched", ClusterKind::OneClient).await
+}
+
+async fn named_cluster(state: &LauncherState, name: &str, kind: ClusterKind) -> i64 {
     let global = state.settings.read().global_game_settings.clone();
     state
         .clusters
         .create(
             &global,
-            CreateClusterOptions::new("Untouched", MC_VERSION, GameLoader::Fabric),
+            CreateClusterOptions::new(name, MC_VERSION, GameLoader::Fabric).kind(kind),
         )
         .await
         .unwrap()
@@ -3966,7 +3970,7 @@ async fn content_missing(state: &LauncherState, cluster_id: i64) -> bool {
 
 async fn launch_blocked(state: &LauncherState, cluster_id: i64, budget_ms: u64) -> bool {
     let deadline = std::time::Instant::now() + std::time::Duration::from_millis(budget_ms);
-    let blocked = install_cluster_bundles(
+    install_cluster_bundles(
         cluster_id,
         state.bundles.as_ref(),
         None,
@@ -3974,10 +3978,105 @@ async fn launch_blocked(state: &LauncherState, cluster_id: i64, budget_ms: u64) 
         Some(deadline),
     )
     .await
+    .unwrap();
+    content_missing(state, cluster_id).await
+}
+
+async fn sync_mods(
+    state: &LauncherState,
+    cluster_id: i64,
+    copy_mod_files: bool,
+) -> MissingBundleMods {
+    let cluster = state.clusters.get(cluster_id).await.unwrap();
+    let uncached = oneclient_core::game::materialize_content(
+        &state.services,
+        &state.bundles,
+        &cluster,
+        &cluster.game_dir().unwrap(),
+        true,
+        copy_mod_files,
+    )
+    .await
+    .unwrap();
+    bundle_content_missing_after_sync(
+        cluster_id,
+        state.bundles.as_ref(),
+        ReadJars::default(),
+        &uncached,
+        &state.services.content(),
+    )
+    .await
     .unwrap()
-    .blocks_launch;
-    assert_eq!(blocked, content_missing(state, cluster_id).await);
-    blocked
+}
+
+async fn delete_cached_file(state: &LauncherState, hash: &str) {
+    let row = artifact_dao::get_artifact_by_hash(&state.services.db, hash)
+        .await
+        .unwrap()
+        .unwrap();
+    let path = oneclient_content::packages::store::artifact_absolute_path(&row.path).unwrap();
+    tokio::fs::remove_file(path).await.unwrap();
+}
+
+#[tokio::test]
+async fn a_failed_library_the_player_put_in_the_mods_folder_does_not_block_the_launch() {
+    let state = oneclient_core::dev::ephemeral_state().await.unwrap();
+    let (autotext, _) = served_mod("handtext", &["handlib"], None).await;
+    let (lib, _) = served_mod("handlib", &[], None).await;
+    seed_bundle_with_pack(&state, manifest(vec![autotext, failing(library(lib))])).await;
+    let cluster_id = named_cluster(&state, "Hand added library", ClusterKind::OneClient).await;
+    assert!(launch_blocked(&state, cluster_id, 30_000).await);
+    assert!(sync_mods(&state, cluster_id, false).await.blocks_launch);
+
+    let cluster = state.clusters.get(cluster_id).await.unwrap();
+    let mods = cluster.dir().unwrap().join("mods");
+    std::fs::write(mods.join("my-lib.jar"), fabric_jar("handlib", &[]).await).unwrap();
+
+    assert!(!sync_mods(&state, cluster_id, false).await.blocks_launch);
+}
+
+#[tokio::test]
+async fn an_installed_library_whose_cached_file_is_gone_blocks_the_launch() {
+    let state = oneclient_core::dev::ephemeral_state().await.unwrap();
+    let (autotext, _) = served_mod("losttext", &["lostlib"], None).await;
+    let (lib, lib_sha1) = served_mod("lostlib", &[], None).await;
+    seed_bundle_with_pack(&state, manifest(vec![autotext, library(lib)])).await;
+    let cluster_id = named_cluster(&state, "Lost library", ClusterKind::OneClient).await;
+    assert!(!launch_blocked(&state, cluster_id, 30_000).await);
+    assert!(!sync_mods(&state, cluster_id, false).await.blocks_launch);
+
+    delete_cached_file(&state, &lib_sha1).await;
+
+    let missing = sync_mods(&state, cluster_id, false).await;
+    assert!(missing.blocks_launch);
+    assert_eq!(missing.required, ["lostlib"]);
+    assert_eq!(missing.lost, ["lostlib.jar"]);
+    assert!(missing.names.is_empty());
+}
+
+#[tokio::test]
+async fn a_copy_still_in_the_mods_folder_stands_in_for_a_lost_cached_file() {
+    let state = oneclient_core::dev::ephemeral_state().await.unwrap();
+    let (autotext, _) = served_mod("kepttext", &["keptlib"], None).await;
+    let (lib, lib_sha1) = served_mod("keptlib", &[], None).await;
+    let (extra, _) = served_mod("keptextra", &[], None).await;
+    seed_bundle_with_pack(
+        &state,
+        manifest(vec![autotext, library(lib), failing(library(extra))]),
+    )
+    .await;
+    let cluster_id = named_cluster(&state, "Kept library", ClusterKind::Modded).await;
+    cluster_dao::set_takes_bundles(&state.services.db, cluster_id)
+        .await
+        .unwrap();
+    assert!(!launch_blocked(&state, cluster_id, 30_000).await);
+    assert!(!sync_mods(&state, cluster_id, true).await.blocks_launch);
+
+    delete_cached_file(&state, &lib_sha1).await;
+
+    let missing = sync_mods(&state, cluster_id, true).await;
+    assert!(!missing.blocks_launch);
+    assert!(missing.lost.is_empty());
 }
 
 #[tokio::test]
@@ -4215,17 +4314,15 @@ async fn a_launch_without_a_failed_mod_reports_its_name() {
     seed_bundle_with_pack(&state, manifest(vec![iris, failing(extra)])).await;
     let cluster_id = untouched_cluster(&state).await;
 
-    let missing = install_cluster_bundles(
+    assert!(!launch_blocked(&state, cluster_id, 30_000).await);
+    let missing = bundle_content_missing(
         cluster_id,
         state.bundles.as_ref(),
-        None,
         &state.services.content(),
-        Some(std::time::Instant::now() + std::time::Duration::from_secs(30)),
     )
     .await
     .unwrap();
 
-    assert!(!missing.blocks_launch);
     assert_eq!(missing.names, ["extra.jar"]);
 }
 

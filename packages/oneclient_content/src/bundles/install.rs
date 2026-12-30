@@ -1478,8 +1478,28 @@ impl PresentContent {
         outdated: &std::collections::HashSet<String>,
         ctx: &ContentCtx,
     ) -> ContentResult<Self> {
-        let linked = PackageStore::list_linked_artifacts(cluster_id, ctx).await?;
-        let tracked = bundle_dao::list_bundle_tracked(&ctx.db, cluster_id).await?;
+        Self::load_with(cluster_id, outdated, &std::collections::HashSet::new(), ctx).await
+    }
+
+    /// Leaves the `gone` hashes out, as if they were never installed
+    async fn load_except(
+        cluster_id: i64,
+        gone: &std::collections::HashSet<&str>,
+        ctx: &ContentCtx,
+    ) -> ContentResult<Self> {
+        Self::load_with(cluster_id, &std::collections::HashSet::new(), gone, ctx).await
+    }
+
+    async fn load_with(
+        cluster_id: i64,
+        outdated: &std::collections::HashSet<String>,
+        gone: &std::collections::HashSet<&str>,
+        ctx: &ContentCtx,
+    ) -> ContentResult<Self> {
+        let mut linked = PackageStore::list_linked_artifacts(cluster_id, ctx).await?;
+        linked.retain(|info| !gone.contains(info.hash.as_str()));
+        let mut tracked = bundle_dao::list_bundle_tracked(&ctx.db, cluster_id).await?;
+        tracked.retain(|row| !gone.contains(row.hash.as_str()));
         let tracked_hashes: std::collections::HashSet<&str> =
             tracked.iter().map(|row| row.hash.as_str()).collect();
 
@@ -1819,12 +1839,17 @@ pub(crate) async fn bundle_cluster(
 #[derive(Debug, Default)]
 pub struct MissingBundleMods {
     pub names: Vec<String>,
+    /// Installed mods whose cached file is gone and could not be downloaded again
+    pub lost: Vec<String>,
     /// Mod ids the installed mods need and none of them provides
     pub required: Vec<String>,
     pub blocks_launch: bool,
 }
 
-/// Reports what is still missing only with a `deadline`, which only a launch has
+/// Jars a launch already read, so its later check does not open them again
+#[derive(Debug, Default)]
+pub struct ReadJars(std::collections::HashMap<String, JarDependencies>);
+
 #[tracing::instrument(skip(bundles, progress, ctx))]
 pub async fn install_cluster_bundles(
     cluster_id: i64,
@@ -1832,12 +1857,12 @@ pub async fn install_cluster_bundles(
     progress: Option<&GroupedProgressSession>,
     ctx: &ContentCtx,
     deadline: Option<Instant>,
-) -> ContentResult<MissingBundleMods> {
+) -> ContentResult<ReadJars> {
     let _mutation = crate::packages::package_mutation_guard().await;
     let cluster = PackageStore::get_cluster(cluster_id, ctx).await?;
     if !cluster.uses_bundles() {
         tracing::debug!(cluster_id, "instance does not take bundle content");
-        return Ok(MissingBundleMods::default());
+        return Ok(ReadJars::default());
     }
 
     let loader = GameLoader::from_repr(cluster.mc_loader as u8).ok_or_else(|| {
@@ -1853,10 +1878,17 @@ pub async fn install_cluster_bundles(
         bundles = archives.len(),
         "installing enabled bundle content"
     );
-    let mut jars = std::collections::HashMap::new();
+    let mut jars = ReadJars::default();
     let deadline = match deadline {
         Some(given) => {
-            let missing = missing_bundle_mods(cluster_id, &archives, &mut jars, ctx).await?;
+            let missing = missing_bundle_mods(
+                cluster_id,
+                &archives,
+                &mut jars,
+                &std::collections::HashMap::new(),
+                ctx,
+            )
+            .await?;
             if missing.blocks_launch || !bundle_dao::has_bundle_tracked(&ctx.db, cluster_id).await?
             {
                 tracing::info!(
@@ -1894,10 +1926,7 @@ pub async fn install_cluster_bundles(
         );
     }
     restore_needed_hidden_libraries(cluster_id, &archives, ctx).await?;
-    if deadline.is_none() {
-        return Ok(MissingBundleMods::default());
-    }
-    missing_bundle_mods(cluster_id, &archives, &mut jars, ctx).await
+    Ok(jars)
 }
 
 async fn launch_archives(
@@ -1919,6 +1948,26 @@ pub async fn bundle_content_missing(
     bundles: &BundlesManager,
     ctx: &ContentCtx,
 ) -> ContentResult<MissingBundleMods> {
+    bundle_content_missing_after_sync(
+        cluster_id,
+        bundles,
+        ReadJars::default(),
+        &std::collections::HashMap::new(),
+        ctx,
+    )
+    .await
+}
+
+/// `uncached` holds the enabled mods whose cached file could not be restored,
+/// each with the copy still in the mods folder if there is one
+#[tracing::instrument(level = "debug", skip_all, fields(cluster_id))]
+pub async fn bundle_content_missing_after_sync(
+    cluster_id: i64,
+    bundles: &BundlesManager,
+    mut jars: ReadJars,
+    uncached: &std::collections::HashMap<String, Option<std::path::PathBuf>>,
+    ctx: &ContentCtx,
+) -> ContentResult<MissingBundleMods> {
     let Some(cluster) = bundle_cluster(cluster_id, ctx).await? else {
         return Ok(MissingBundleMods::default());
     };
@@ -1928,33 +1977,36 @@ pub async fn bundle_content_missing(
         }
     })?;
     let archives = launch_archives(&cluster.mc_version, loader, bundles, ctx).await?;
-    missing_bundle_mods(
-        cluster_id,
-        &archives,
-        &mut std::collections::HashMap::new(),
-        ctx,
-    )
-    .await
+    missing_bundle_mods(cluster_id, &archives, &mut jars, uncached, ctx).await
 }
 
 async fn missing_bundle_mods(
     cluster_id: i64,
     archives: &[BundleArchive],
-    jars: &mut std::collections::HashMap<String, JarDependencies>,
+    ReadJars(jars): &mut ReadJars,
+    uncached: &std::collections::HashMap<String, Option<std::path::PathBuf>>,
     ctx: &ContentCtx,
 ) -> ContentResult<MissingBundleMods> {
     let mut missing = MissingBundleMods::default();
     if bisect_dao::is_active(&ctx.db, cluster_id).await? {
         return Ok(missing);
     }
-    let absent = absent_bundle_mods(cluster_id, archives, ctx).await?;
-    if absent.wanted.is_empty() {
+    let lost: std::collections::HashSet<&str> = uncached
+        .iter()
+        .filter(|(_, kept)| kept.is_none())
+        .map(|(hash, _)| hash.as_str())
+        .collect();
+    let absent = absent_bundle_mods(cluster_id, archives, &lost, ctx).await?;
+    if absent.wanted.is_empty() && absent.lost.is_empty() {
         return Ok(missing);
     }
     missing.names = absent.wanted;
+    missing.lost = absent.lost;
 
     let mut mods = PackageStore::list_linked_artifacts(cluster_id, ctx).await?;
-    mods.retain(|link| link.content_type == ContentType::Mod);
+    mods.retain(|link| {
+        link.content_type == ContentType::Mod && !lost.contains(link.hash.as_str())
+    });
     if !mods.iter().any(|link| link.enabled) {
         missing.blocks_launch = !absent.switched_off;
         return Ok(missing);
@@ -1963,13 +2015,14 @@ async fn missing_bundle_mods(
     let mut required = std::collections::BTreeSet::new();
     let mut provided = std::collections::HashSet::new();
     for link in &mods {
-        let Some(jar) = artifact_path(&link.hash, ctx)
-            .await
-            .filter(|jar| jar.is_file())
-        else {
-            return Ok(missing);
-        };
         if !jars.contains_key(&link.hash) {
+            let jar = match uncached.get(&link.hash) {
+                Some(kept) => kept.clone(),
+                None => artifact_path(&link.hash, ctx).await,
+            };
+            let Some(jar) = jar.filter(|jar| jar.is_file()) else {
+                continue;
+            };
             jars.insert(link.hash.clone(), read_jar_dependencies(&jar).await);
         }
         let deps = &jars[&link.hash];
@@ -1990,6 +2043,7 @@ async fn missing_bundle_mods(
 #[derive(Default)]
 struct AbsentBundleMods {
     wanted: Vec<String>,
+    lost: Vec<String>,
     hidden_wanted: bool,
     turned_down: bool,
     switched_off: bool,
@@ -1998,13 +2052,15 @@ struct AbsentBundleMods {
 async fn absent_bundle_mods(
     cluster_id: i64,
     archives: &[BundleArchive],
+    lost: &std::collections::HashSet<&str>,
     ctx: &ContentCtx,
 ) -> ContentResult<AbsentBundleMods> {
     let accepted = accepted_bundles(cluster_id, ctx).await?;
     let overrides = bundle_dao::list_overrides(&ctx.db, cluster_id).await?;
     let suppressors =
         overrides_outside_declined(cluster_id, archives, overrides.clone(), ctx).await?;
-    let present = PresentContent::load(cluster_id, ctx).await?;
+    let linked = PresentContent::load(cluster_id, ctx).await?;
+    let present = PresentContent::load_except(cluster_id, lost, ctx).await?;
     let shown = shown_packages(archives);
     let mut absent = AbsentBundleMods::default();
     for archive in archives {
@@ -2028,8 +2084,13 @@ async fn absent_bundle_mods(
             if wanted {
                 absent.hidden_wanted |= !shown.contains(&package_id);
                 let name = file.display_name();
-                if !absent.wanted.contains(&name) {
-                    absent.wanted.push(name);
+                let names = if linked.contains(file) {
+                    &mut absent.lost
+                } else {
+                    &mut absent.wanted
+                };
+                if !names.contains(&name) {
+                    names.push(name);
                 }
             }
         }

@@ -17,7 +17,7 @@ use crate::game::mod_problems::{
     InstalledJar, attach_bundled, attach_jar, has_unmatched, has_unmatched_missing,
 };
 use crate::game::session::SessionRecorder;
-use crate::game::shared_dir::{cluster_mods, jar_bundled_mod_ids, jar_mod_id};
+use crate::game::shared_dir::{cluster_mods, jar_bundled_mod_ids, jar_mod_id, removal_summary};
 use crate::game::tail::spawn_log_tail;
 use crate::game::{DirBusy, GameError};
 use crate::settings::GameSettingsProfile;
@@ -25,9 +25,9 @@ use crate::state::{LauncherServices, LauncherState};
 use oneclient_auth::MinecraftAccount;
 use oneclient_common::domain::GameLoader;
 use oneclient_common::paths;
-use oneclient_content::bundles::BUNDLE_APPLY_BUDGET;
+use oneclient_content::bundles::{BUNDLE_APPLY_BUDGET, MissingBundleMods};
 use oneclient_discord::Presence;
-use oneclient_events::{CrashModIssue, CrashRemedy, GroupedProgressSession, LaunchStage};
+use oneclient_events::{CrashModIssue, CrashRemedy, EventBus, GroupedProgressSession, LaunchStage};
 use oneclient_mc::{
     self as arguments, copy_legacy_resources, download_minecraft, download_version_info,
     game_files_missing, get_loader_version, resolve_minecraft_version,
@@ -200,6 +200,44 @@ fn jvm_args_with(profile_args: Option<&str>, extra: Option<&str>) -> String {
     }
 }
 
+fn report_missing_bundle_mods(
+    cluster_id: i64,
+    events: &EventBus,
+    missing: &MissingBundleMods,
+) -> Result<(), GameError> {
+    if missing.names.is_empty() {
+        return Ok(());
+    }
+    tracing::warn!(
+        cluster_id,
+        names = ?missing.names,
+        required = ?missing.required,
+        blocks_launch = missing.blocks_launch,
+        "bundle mods are not downloaded yet"
+    );
+    if missing.blocks_launch {
+        let needed = if missing.required.is_empty() {
+            &missing.names
+        } else {
+            &missing.required
+        };
+        return Err(GameError::BundleContentMissing(removal_summary(needed)));
+    }
+    let them = if missing.names.len() == 1 {
+        "it"
+    } else {
+        "them"
+    };
+    events
+        .notify("Mods not downloaded yet")
+        .body(format!(
+            "{} could not be downloaded, so the game starts without {them}. OneClient tries again the next time you launch.",
+            removal_summary(&missing.names)
+        ))
+        .send();
+    Ok(())
+}
+
 async fn start(
     state: &Arc<LauncherState>,
     cluster_id: i64,
@@ -327,35 +365,35 @@ async fn start(
             }
         }
     };
-    if cluster.uses_bundles()
-        && let Err(err) = oneclient_content::bundles::install_cluster_bundles(
+    if cluster.uses_bundles() {
+        let content = state.services.content();
+        let missing = match oneclient_content::bundles::install_cluster_bundles(
             cluster_id,
             state.bundles.as_ref(),
             Some(&progress),
-            &state.services.content(),
+            &content,
             Some(Instant::now() + bundle_budget.unwrap_or(BUNDLE_APPLY_BUDGET)),
         )
         .await
-    {
-        tracing::warn!(cluster_id, error = %err, "failed to install bundle content");
-    }
-    if cluster.uses_bundles() {
-        match oneclient_content::bundles::bundle_content_missing(
-            cluster_id,
-            state.bundles.as_ref(),
-            &state.services.content(),
-        )
-        .await
         {
-            Ok(false) => {}
-            Ok(true) => {
-                tracing::warn!(
+            Ok(missing) => Ok(missing),
+            Err(err) => {
+                tracing::warn!(cluster_id, error = %err, "failed to install bundle content");
+                oneclient_content::bundles::bundle_content_missing(
                     cluster_id,
-                    "none of the bundle content is installed yet; not launching without it"
-                );
-                progress.finish();
-                stage(LaunchStage::Exited);
-                return Err(GameError::BundleContentMissing.into());
+                    state.bundles.as_ref(),
+                    &content,
+                )
+                .await
+            }
+        };
+        match missing {
+            Ok(missing) => {
+                if let Err(err) = report_missing_bundle_mods(cluster_id, &events, &missing) {
+                    progress.finish();
+                    stage(LaunchStage::Exited);
+                    return Err(err.into());
+                }
             }
             Err(err) => {
                 tracing::warn!(cluster_id, error = %err, "could not check for missing bundle content");
@@ -1543,6 +1581,57 @@ fn stderr_detail(bytes: &[u8]) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use oneclient_events::{Event, Notification};
+
+    fn missing(names: &[&str], required: &[&str], blocks_launch: bool) -> MissingBundleMods {
+        MissingBundleMods {
+            names: names.iter().map(ToString::to_string).collect(),
+            required: required.iter().map(ToString::to_string).collect(),
+            blocks_launch,
+        }
+    }
+
+    #[test]
+    fn a_blocked_launch_names_the_missing_mod_ids() {
+        let (events, mut sent) = EventBus::channel();
+        let err = report_missing_bundle_mods(
+            1,
+            &events,
+            &missing(&["OneConfig.jar"], &["oneconfigv1"], true),
+        )
+        .unwrap_err();
+
+        assert!(matches!(&err, GameError::BundleContentMissing(ids) if ids == "oneconfigv1"));
+        assert!(err.to_string().contains("oneconfigv1"));
+        assert!(sent.try_recv().is_err());
+    }
+
+    #[test]
+    fn a_launch_without_any_mods_names_the_files_instead() {
+        let (events, _sent) = EventBus::channel();
+        let err = report_missing_bundle_mods(1, &events, &missing(&["Sodium"], &[], true));
+
+        assert!(matches!(err, Err(GameError::BundleContentMissing(ids)) if ids == "Sodium"));
+    }
+
+    #[test]
+    fn launching_without_a_wanted_bundle_mod_tells_the_player() {
+        let (events, mut sent) = EventBus::channel();
+        report_missing_bundle_mods(1, &events, &missing(&["Sodium"], &[], false)).unwrap();
+
+        let Ok(Event::Notification(Notification::Message(message))) = sent.try_recv() else {
+            panic!("no notification was sent");
+        };
+        assert!(message.body.contains("Sodium"));
+    }
+
+    #[test]
+    fn a_complete_instance_launches_quietly() {
+        let (events, mut sent) = EventBus::channel();
+        report_missing_bundle_mods(1, &events, &MissingBundleMods::default()).unwrap();
+
+        assert!(sent.try_recv().is_err());
+    }
 
     fn clean() -> Exit {
         Exit::Observed {

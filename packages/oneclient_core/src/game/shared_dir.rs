@@ -1830,7 +1830,7 @@ async fn disable_globally(
 }
 
 // at most three names
-fn removal_summary(disabled: &[String]) -> String {
+pub(super) fn removal_summary(disabled: &[String]) -> String {
     const SHOWN: usize = 3;
 
     let names = disabled

@@ -10,7 +10,7 @@ mod updates;
 
 pub use error::BundleError;
 pub use install::{
-    bundle_content_missing, can_undo_artifact, clusters_sharing_artifact,
+    MissingBundleMods, bundle_content_missing, can_undo_artifact, clusters_sharing_artifact,
     clusters_sharing_global_folders, delete_artifact, detach_undo_artifacts, effective_enabled,
     enabled_bundle_bytes, enabled_bundle_projects, extract_bundle_overrides_for_cluster,
     heal_bundle_activity, hidden_bundle_hashes, inherit_bundle_choices, install_bundle,

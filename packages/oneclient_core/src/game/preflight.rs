@@ -191,7 +191,7 @@ pub struct BundleLaunchApply {
     pub changed: bool,
     pub settled: bool,
     pub incomplete: bool,
-    /// Nothing was applied because downloads were still running at the deadline
+    /// Nothing was applied because downloads were still running at the deadline, and the game can start without them
     pub timed_out: bool,
     pub gave_up: bool,
     pub failures: Vec<String>,
@@ -226,6 +226,19 @@ pub async fn prefetch_bundle_updates_for_last_played(state: &LauncherState) {
     }
 }
 
+async fn missing_mods_block_launch(state: &LauncherState, cluster_id: i64) -> bool {
+    oneclient_content::bundles::bundle_content_missing(
+        cluster_id,
+        state.bundles.as_ref(),
+        &state.services.content(),
+    )
+    .await
+    .inspect_err(|err| {
+        tracing::warn!(cluster_id, error = %err, "could not check for missing bundle content");
+    })
+    .is_ok_and(|missing| missing.blocks_launch)
+}
+
 pub async fn apply_bundle_updates_for_launch(
     state: &LauncherState,
     cluster_id: i64,
@@ -252,7 +265,8 @@ pub async fn apply_bundle_updates_for_launch(
                     result.failures().cloned().collect()
                 } else if attempt == 1 {
                     outcome.incomplete = true;
-                    outcome.timed_out = result.timed_out;
+                    outcome.timed_out =
+                        result.timed_out && !missing_mods_block_launch(state, cluster_id).await;
                     tracing::warn!(
                         cluster_id,
                         failed = result.downloads_failed.len(),

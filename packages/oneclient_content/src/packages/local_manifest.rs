@@ -579,6 +579,24 @@ pub struct JarDependencies {
 
 const NESTED_JAR_DIRS: [&str; 2] = ["META-INF/jars/", "META-INF/jarjar/"];
 
+const IMPLICIT: [&str; 10] = [
+    "java",
+    "minecraft",
+    "fabricloader",
+    "fabric-loader",
+    "quilt_loader",
+    "neoforge",
+    "forge",
+    "fml",
+    "javafml",
+    "mixinextras",
+];
+
+#[must_use]
+pub fn is_implicit_mod_id(id: &str) -> bool {
+    IMPLICIT.contains(&id)
+}
+
 fn is_nested_jar(name: &str) -> bool {
     name.ends_with(".jar") && NESTED_JAR_DIRS.iter().any(|dir| name.starts_with(dir))
 }

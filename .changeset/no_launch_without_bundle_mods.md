@@ -2,4 +2,4 @@
 default: patch
 ---
 
-# Fixed the game starting with no mods when the first download of an instance's mods failed
+# Fixed the game starting with no mods, or crashing on a missing one, when an instance's mods were not all downloaded

@@ -334,6 +334,7 @@ impl Component for BrowserBody {
             }
         }
 
+        let filters = format!("{filters}|{game_versions:?}|{loaders:?}");
         let search = use_package_search(
             provider_id,
             content_type,
@@ -379,7 +380,6 @@ impl Component for BrowserBody {
             }
         }
 
-        // Editing the text keeps the last results up until the new ones arrive
         let mut settled = use_state(|| None::<(SearchKey, Rc<Vec<ProjectSummary>>)>);
         let mut loading = pending;
         if pending {

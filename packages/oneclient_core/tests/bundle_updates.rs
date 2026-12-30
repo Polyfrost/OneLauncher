@@ -5958,6 +5958,54 @@ async fn a_pack_copy_the_user_picked_stays_through_bundle_updates() {
 }
 
 #[tokio::test]
+async fn deleting_the_replaced_pack_copy_leaves_the_bundles_mod_updating() {
+    let mut pack = PackInstance::new(&[OLD_SODIUM], &[&[NEW_SODIUM]]).await;
+    pack.update().await;
+    pack.remove("sodium 0.9.3").await;
+    pack.update().await;
+    assert_eq!(pack.on().await, ["sodium 0.9.4"]);
+
+    let hash = pack.cache("sodium", "0.9.5", None, BUNDLE_DATE).await;
+    let name = pack.bundles[0].0.clone();
+    pack.ship(&name, vec![shipped("sodium", "0.9.5", &hash)])
+        .await;
+    assert_eq!(pack.on().await, ["sodium 0.9.5"]);
+}
+
+#[tokio::test]
+async fn a_pack_copy_that_does_not_fit_is_not_forgotten() {
+    let pack = PackInstance::new(&[OLD_SODIUM, OLD_EXTRA], &[&[NEW_SODIUM, NEW_EXTRA]]).await;
+    pack.update().await;
+    let (name, files) = &pack.bundles[0];
+    pack.ship(name, files[..1].to_vec()).await;
+    pack.update().await;
+    assert_eq!(pack.on().await, ["sodium 0.9.4"]);
+    pack.ship(name, files.clone()).await;
+    assert_eq!(pack.on().await, ["extra 0.9.7", "sodium 0.9.4"]);
+
+    pack.ship(name, files[..1].to_vec()).await;
+    assert_eq!(pack.on().await, ["sodium 0.9.4"]);
+    pack.ship(name, Vec::new()).await;
+    assert_eq!(pack.on().await, ["extra 0.9.4", "sodium 0.9.3"]);
+}
+
+#[tokio::test]
+async fn a_pack_copy_picked_after_deleting_the_bundles_stays_on() {
+    let mut pack = PackInstance::new(&[OLD_SODIUM], &[&[NEW_SODIUM]]).await;
+    pack.update().await;
+    pack.remove("sodium 0.9.4").await;
+    pack.switch("sodium 0.9.3", true).await;
+    pack.update().await;
+    assert_eq!(pack.on().await, ["sodium 0.9.3"]);
+
+    let hash = pack.cache("sodium", "0.9.5", None, BUNDLE_DATE).await;
+    let name = pack.bundles[0].0.clone();
+    pack.ship(&name, vec![shipped("sodium", "0.9.5", &hash)])
+        .await;
+    assert_eq!(pack.on().await, ["sodium 0.9.3"]);
+}
+
+#[tokio::test]
 async fn updating_the_pack_decides_again() {
     for (published, expected) in [
         (PACK_DATE, "sodium 0.9.4"),

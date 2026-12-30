@@ -24,7 +24,7 @@ use oneclient_common::domain::ContentType;
 
 static RECORD: Mutex<()> = Mutex::const_new(());
 
-const PIN_CHECK_BUDGET: Duration = Duration::from_secs(5);
+const PIN_CHECK_BUDGET: Duration = Duration::from_secs(15);
 
 #[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -32,6 +32,7 @@ pub(crate) struct PackSwaps {
     pub(crate) swapped: BTreeSet<String>,
     pub(crate) kept: BTreeSet<(String, String)>,
     clashes: Clashes,
+    unfit: u64,
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
@@ -83,6 +84,54 @@ impl PackSwaps {
         let copy = (hash.to_string(), version_id.to_string());
         self.kept.contains(&copy) || self.clashes.copies.contains(&copy)
     }
+}
+
+pub(crate) async fn replaceable_again(
+    cluster_id: i64,
+    record: &PackSwaps,
+    ctx: &ContentCtx,
+) -> ContentResult<Vec<String>> {
+    if record.swapped.is_empty() {
+        return Ok(Vec::new());
+    }
+    let (pack, bundled): (Vec<_>, Vec<_>) = bundle_dao::list_bundle_tracked(&ctx.db, cluster_id)
+        .await?
+        .into_iter()
+        .partition(|row| is_pack_bundle(row.bundle_name.as_deref()));
+    Ok(pack
+        .into_iter()
+        .filter(|row| {
+            row.enabled == 0
+                && row
+                    .package_id
+                    .as_ref()
+                    .is_some_and(|id| record.swapped.contains(id))
+                && !bundled
+                    .iter()
+                    .any(|other| other.package_id == row.package_id)
+                && !record
+                    .clashes
+                    .copies
+                    .iter()
+                    .any(|(hash, _)| *hash == row.hash)
+        })
+        .map(|row| row.hash)
+        .collect())
+}
+
+pub(crate) async fn is_replaced(
+    cluster_id: i64,
+    package_id: &str,
+    ctx: &ContentCtx,
+) -> ContentResult<bool> {
+    let record = PackSwaps::load(cluster_id, ctx).await?;
+    if !record.swapped.contains(package_id) {
+        return Ok(false);
+    }
+    let tracked = bundle_dao::list_bundle_tracked(&ctx.db, cluster_id).await?;
+    Ok(tracked.iter().any(|row| {
+        row.package_id.as_deref() == Some(package_id) && !is_pack_bundle(row.bundle_name.as_deref())
+    }))
 }
 
 async fn seen(cluster_id: i64, archives: &[BundleArchive], ctx: &ContentCtx) -> ContentResult<u64> {
@@ -162,7 +211,8 @@ pub(crate) async fn drop_clashing_swaps(
         None
     } else {
         let reading = clashing_swaps(check, &linked, outdated, &replaced, ctx);
-        tokio::time::timeout(time_left(deadline), reading)
+        let budget = deadline.map_or(Duration::MAX, |_| PIN_CHECK_BUDGET);
+        tokio::time::timeout(time_left(deadline).min(budget), reading)
             .await
             .ok()
     };
@@ -229,7 +279,9 @@ async fn clashing_swaps(
         for copy in linked {
             if outdated.contains(&copy.hash) && copy.project_id.as_ref() == Some(&project_id) {
                 leaving.insert(&copy.hash);
-                old.extend(read_hash(&copy.hash, ctx).await);
+                if copy.enabled {
+                    old.extend(read_hash(&copy.hash, ctx).await);
+                }
             }
         }
         let new = read_file(&addition.new_file, ctx).await;
@@ -309,6 +361,7 @@ pub(crate) async fn keep_one_copy(
     cluster_id: i64,
     package_id: &str,
     from_pack: bool,
+    turned_down: Vec<String>,
     ctx: &ContentCtx,
 ) -> ContentResult<()> {
     if bisect_dao::is_active(&ctx.db, cluster_id).await? {
@@ -323,16 +376,17 @@ pub(crate) async fn keep_one_copy(
                     && is_pack_bundle(row.bundle_name.as_deref()) != from_pack
             })
             .collect();
-    if others.is_empty() {
+    if others.is_empty() && !from_pack {
         return Ok(());
     }
-    for other in &others {
-        if other.enabled != 0 {
-            PackageStore::set_artifact_enabled_to(cluster_id, &other.hash, false, ctx).await?;
-        }
-        if from_pack && let Some(name) = &other.bundle_name {
+    for other in others.iter().filter(|other| other.enabled != 0) {
+        PackageStore::set_artifact_enabled_to(cluster_id, &other.hash, false, ctx).await?;
+    }
+    if from_pack {
+        let installed = others.into_iter().filter_map(|other| other.bundle_name);
+        for name in installed.chain(turned_down) {
             let off = OverrideType::Disabled;
-            bundle_dao::save_override(&ctx.db, cluster_id, name, package_id, off).await?;
+            bundle_dao::save_override(&ctx.db, cluster_id, &name, package_id, off).await?;
         }
     }
     PackSwaps::update(cluster_id, ctx, |record| {
@@ -386,7 +440,16 @@ pub(crate) async fn restore_pack_copies(cluster_id: i64, ctx: &ContentCtx) -> Co
         }
     }
 
+    let mut on: BTreeSet<&String> = linked
+        .iter()
+        .filter(|info| info.enabled)
+        .map(|info| &info.hash)
+        .collect();
+    let mut unfit = 0;
     if !returning.is_empty() {
+        if fingerprint(&on, returning.values()) == record.unfit {
+            return Ok(());
+        }
         let reading = async {
             let mut staying = Vec::new();
             for info in &linked {
@@ -411,15 +474,28 @@ pub(crate) async fn restore_pack_copies(cluster_id: i64, ctx: &ContentCtx) -> Co
         for (project_id, hash) in &returning {
             if !clashing.contains(project_id) {
                 PackageStore::set_artifact_enabled_to(cluster_id, hash, true, ctx).await?;
+                on.insert(hash);
             }
+        }
+        returning.retain(|project_id, _| clashing.contains(project_id));
+        done.retain(|project_id| !clashing.contains(*project_id));
+        if !returning.is_empty() {
+            unfit = fingerprint(&on, returning.values());
         }
     }
     PackSwaps::update(cluster_id, ctx, |record| {
+        record.unfit = unfit;
         for project_id in done {
             record.swapped.remove(project_id);
         }
     })
     .await
+}
+
+fn fingerprint<'a>(on: &BTreeSet<&String>, returning: impl Iterator<Item = &'a String>) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    (on, returning.collect::<BTreeSet<_>>()).hash(&mut hasher);
+    hasher.finish()
 }
 
 pub(crate) async fn undo_swaps(cluster_id: i64, ctx: &ContentCtx) -> ContentResult<()> {

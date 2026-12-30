@@ -7,13 +7,15 @@ use oneclient_db::dao::applied_migration as migration_dao;
 use oneclient_db::dao::artifact as artifact_dao;
 use oneclient_db::dao::cluster_bisect as bisect_dao;
 use oneclient_db::dao::cluster_bundle as bundle_dao;
-use oneclient_db::models::{ClusterArtifactRow, ClusterRow};
 use oneclient_db::models::OverrideType;
+use oneclient_db::models::{ClusterArtifactRow, ClusterRow};
 
 use crate::bundles::error::BundleError;
 use crate::bundles::manager::BundlesManager;
 use crate::bundles::overrides;
-use crate::bundles::pack_copies::{PackSwaps, is_pack_bundle, keep_one_copy, restore_pack_copies};
+use crate::bundles::pack_copies::{
+    PackSwaps, is_pack_bundle, is_replaced, keep_one_copy, replaceable_again, restore_pack_copies,
+};
 use crate::bundles::types::{BundleArchive, BundleFile, BundleFileKind, BundleManifest};
 use crate::bundles::updates::{
     FIRST_BUNDLE_INSTALL_BUDGET, follow_version_move, lookup_bundle_versions, prefetch_until,
@@ -949,7 +951,7 @@ pub(crate) async fn outdated_copies(
     let lookup = outdated_user_copies(cluster_id, archives, archives, false, Some(&packs), ctx);
     let budget =
         time_left(deadline).min(deadline.map_or(Duration::MAX, |_| OUTDATED_LOOKUP_BUDGET));
-    tokio::time::timeout(budget, lookup)
+    let mut outdated = tokio::time::timeout(budget, lookup)
         .await
         .unwrap_or_else(|_| {
             tracing::warn!(
@@ -957,7 +959,9 @@ pub(crate) async fn outdated_copies(
                 "comparing older copies took too long, leaving them on"
             );
             Ok(std::collections::HashSet::new())
-        })
+        })?;
+    outdated.extend(replaceable_again(cluster_id, &packs, ctx).await?);
+    Ok(outdated)
 }
 
 /// Hashes of the user's own copies that `archives` ship a newer version of.
@@ -1930,6 +1934,11 @@ pub async fn on_user_remove_artifact(
     if let Some(tracked) = bundle_dao::get_bundle_tracked(&ctx.db, cluster_id, hash).await?
         && let Some(package_id) = tracked.package_id
     {
+        if is_pack_bundle(tracked.bundle_name.as_deref())
+            && is_replaced(cluster_id, &package_id, ctx).await?
+        {
+            return detach_artifact(cluster_id, hash, ctx).await;
+        }
         let opted_in = opted_in_bundles(cluster_id, &package_id, ctx).await?;
         clear_suppressing_overrides(cluster_id, &package_id, ctx).await?;
         withdraw_opt_ins(cluster_id, &package_id, opted_in, ctx).await?;
@@ -1994,6 +2003,18 @@ pub async fn on_user_enable_artifact(
         };
         let from_pack = is_pack_bundle(tracked.bundle_name.as_deref());
         let overrides = bundle_dao::list_overrides(&ctx.db, id).await?;
+        let turned_down = overrides
+            .iter()
+            .filter(|row| {
+                row.package_id == package_id
+                    && !is_pack_bundle(Some(&row.bundle_name))
+                    && matches!(
+                        OverrideType::parse(&row.override_type),
+                        Some(OverrideType::Disabled | OverrideType::Removed)
+                    )
+            })
+            .map(|row| row.bundle_name.clone())
+            .collect();
         let removed = tracked.bundle_name.is_some_and(|name| {
             find_override(&overrides, &name, &package_id) == Some(OverrideType::Removed)
         });
@@ -2002,7 +2023,7 @@ pub async fn on_user_enable_artifact(
         } else {
             clear_suppressing_overrides(id, &package_id, ctx).await?;
         }
-        keep_one_copy(id, &package_id, from_pack, ctx).await?;
+        keep_one_copy(id, &package_id, from_pack, turned_down, ctx).await?;
     }
 
     Ok(())
@@ -2094,10 +2115,12 @@ pub async fn can_undo_artifact(
     added_at: &str,
     ctx: &ContentCtx,
 ) -> ContentResult<bool> {
-    Ok(artifact_dao::matches_manual_artifact_link(&ctx.db, cluster_id, hash, added_at).await?
-        && clusters_sharing_artifact(cluster_id, hash, ctx)
-            .await?
-            .is_none_or(|count| count <= 1))
+    Ok(
+        artifact_dao::matches_manual_artifact_link(&ctx.db, cluster_id, hash, added_at).await?
+            && clusters_sharing_artifact(cluster_id, hash, ctx)
+                .await?
+                .is_none_or(|count| count <= 1),
+    )
 }
 
 /// The caller holds the exclusive package mutation guard through planning and
@@ -2121,7 +2144,8 @@ pub async fn detach_undo_artifacts(
                 staged.stage(&cluster, &link, content_type, ctx).await?;
             }
             ContentResult::Ok(())
-        }.await;
+        }
+        .await;
         if let Err(err) = prepared {
             staged.rollback().await;
             return Err(err);

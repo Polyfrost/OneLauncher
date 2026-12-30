@@ -16,6 +16,7 @@ ExclusiveArch:  x86_64
 BuildRequires:  bsdtar
 Requires:       libxdo
 Requires:       dbus-libs
+Requires:       systemd-libs
 Provides:       oneclient = %{version}-%{release}
 
 %description

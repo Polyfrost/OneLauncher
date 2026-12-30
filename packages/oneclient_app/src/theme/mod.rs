@@ -6,6 +6,8 @@ use std::rc::Rc;
 
 use bytes::Bytes;
 use freya::prelude::*;
+use polyfrost_design::freya::FocusRing;
+use polyfrost_design::{Color as RingColor, Prefs, focus_ring as design_focus_ring};
 use serde::{Deserialize, Serialize};
 
 use crate::AppAssets;
@@ -504,6 +506,15 @@ pub fn rounded_px(radius: f32) -> f32 {
 
 pub fn rounded(radius: f32) -> CornerRadius {
     CornerRadius::new_all(rounded_px(radius))
+}
+
+pub fn focus_ring() -> FocusRing {
+    let ring_color = |color: Color| RingColor::rgba(color.r(), color.g(), color.b(), color.a());
+    FocusRing {
+        spec: design_focus_ring(&Prefs::DEFAULT, false),
+        color: ring_color(colors::brand()),
+        gap_color: ring_color(colors::page()),
+    }
 }
 
 pub fn load_fonts() -> Vec<(Cow<'static, str>, Bytes)> {

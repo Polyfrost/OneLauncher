@@ -17,6 +17,7 @@ depends=(
   'libxkbcommon'
   'wayland'
   'dbus'
+  'systemd-libs'
 )
 provides=('oneclient')
 conflicts=('oneclient')

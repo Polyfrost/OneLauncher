@@ -17,6 +17,7 @@ use oneclient_app::{
 };
 use oneclient_cli::Reply;
 use oneclient_cli::ipc::{self, Claim, Request};
+use polyfrost_design::freya::controller::{ControllerDriver, ControllerPlugin, FallbackRing};
 use std::cell::Cell;
 use tokio::runtime::Builder;
 
@@ -177,6 +178,8 @@ impl App for OneClientApp {
             .child(DisableDependentsOverlay)
             .child(EssentialConfirmOverlay)
             .child(router())
+            .child(ControllerDriver::new())
+            .child(FallbackRing::new(theme::focus_ring()))
     }
 }
 
@@ -335,6 +338,7 @@ fn main() {
         )
         .with_plugin(freya::borderless::BorderlessPlugin::new())
         .with_plugin(freya::metrics::MetricsPlugin::default())
+        .with_plugin(ControllerPlugin)
         .with_default_font(theme::DEFAULT_FONT);
 
     if let Ok(dir) = oneclient_common::paths::shader_cache_dir() {

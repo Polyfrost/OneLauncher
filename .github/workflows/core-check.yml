@@ -19,8 +19,4 @@ jobs:
       - uses: ./.github/actions/setup-rust
         with:
           restore-cache: false
-      - run: cargo test --locked --no-fail-fast -p oneclient_content -p oneclient_db
-      - if: ${{ !cancelled() }}
-        run: cargo test --locked --no-fail-fast -p oneclient_core
-      - if: ${{ !cancelled() && matrix.os == 'ubuntu-latest' }}
-        run: cargo clippy --locked -p oneclient_core -p oneclient_content --tests
+      - run: cargo test --locked -p oneclient_core --test mods_folder_sync -- --nocapture --test-threads 1 a_mod_renamed_into

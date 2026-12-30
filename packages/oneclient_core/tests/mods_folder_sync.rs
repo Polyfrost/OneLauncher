@@ -2081,9 +2081,42 @@ async fn a_mod_renamed_into_the_name_of_another_renamed_mod_keeps_both_on() {
         std::fs::write(mods.join("beta.jar"), &delta).unwrap();
         std::fs::remove_file(mods.join("delta.jar")).unwrap();
 
+        {
+            println!("DUMP before sync {}", cluster.name);
+            for l in oneclient_content::packages::PackageStore::list_linked_artifacts(cluster.id, &state.services.content()).await.unwrap() {
+                println!("  row {} {} on={}", l.file_name, &l.hash[..8], l.enabled);
+            }
+            for e in std::fs::read_dir(mods).unwrap() {
+                let e = e.unwrap();
+                let b = std::fs::read(e.path()).unwrap_or_default();
+                println!("  file {:?} len={} link={}", e.file_name(), b.len(), std::fs::symlink_metadata(e.path()).unwrap().file_type().is_symlink());
+            }
+        }
         assert!(sync_cluster_mods(&state, cluster.id).await);
+        {
+            println!("DUMP after sync {}", cluster.name);
+            for l in oneclient_content::packages::PackageStore::list_linked_artifacts(cluster.id, &state.services.content()).await.unwrap() {
+                println!("  row {} {} on={}", l.file_name, &l.hash[..8], l.enabled);
+            }
+            for e in std::fs::read_dir(mods).unwrap() {
+                let e = e.unwrap();
+                let b = std::fs::read(e.path()).unwrap_or_default();
+                println!("  file {:?} len={} link={}", e.file_name(), b.len(), std::fs::symlink_metadata(e.path()).unwrap().file_type().is_symlink());
+            }
+        }
         for _ in 0..2 {
             start(cluster.clone()).await;
+            {
+            println!("DUMP after launch {}", cluster.name);
+            for l in oneclient_content::packages::PackageStore::list_linked_artifacts(cluster.id, &state.services.content()).await.unwrap() {
+                println!("  row {} {} on={}", l.file_name, &l.hash[..8], l.enabled);
+            }
+            for e in std::fs::read_dir(mods).unwrap() {
+                let e = e.unwrap();
+                let b = std::fs::read(e.path()).unwrap_or_default();
+                println!("  file {:?} len={} link={}", e.file_name(), b.len(), std::fs::symlink_metadata(e.path()).unwrap().file_type().is_symlink());
+            }
+        }
             for (name, bytes) in [
                 ("gamma.jar", &alpha),
                 ("backup.jar", &gamma),

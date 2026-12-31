@@ -49,6 +49,9 @@ pub enum JavaError {
     #[error("selected java is version {found}, but version {expected} is required")]
     VersionMismatch { expected: u32, found: u32 },
 
+    #[error("selected java is 32-bit, but this computer needs a 64-bit one: {path}")]
+    ThirtyTwoBit { path: String },
+
     #[error("failed to parse java version '{version}'")]
     ParseVersion { version: String },
 

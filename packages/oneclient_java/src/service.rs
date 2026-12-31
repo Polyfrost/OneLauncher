@@ -745,6 +745,11 @@ impl JavaService {
                 found: major,
             });
         }
+        if expected_major.is_some() && platform::too_narrow_for_host(&info.os_arch) {
+            return Err(JavaError::ThirtyTwoBit {
+                path: executable.display().to_string(),
+            });
+        }
 
         self.persist(executable, &info).await
     }
@@ -1069,6 +1074,44 @@ mod tests {
             prompts[1].1
         );
         assert!(store.list().await.unwrap().is_empty());
+    }
+
+    #[cfg(target_pointer_width = "64")]
+    #[tokio::test]
+    async fn a_recorded_32_bit_java_is_passed_over() {
+        let dir = async_tempfile::TempDir::new().await.unwrap();
+        let store = crate::store::MemoryJavaStore::new();
+        let mut paths = Vec::new();
+        for os_arch in ["x86", HostTarget::fallback_arch().os_arch()] {
+            let path = dir.dir_path().join(os_arch);
+            std::fs::write(&path, b"").unwrap();
+            let absolute_path = path.to_string_lossy().into_owned();
+            paths.push(absolute_path.clone());
+            store
+                .upsert(&JavaRuntime {
+                    absolute_path,
+                    major: 8,
+                    version: "1.8.0_451".into(),
+                    vendor: JavaVendor::Zulu,
+                    os_arch: os_arch.into(),
+                    is_jdk: false,
+                    probe_version: PROBE_VERSION,
+                })
+                .await
+                .unwrap();
+        }
+
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let events = EventBus::new(tx);
+        let net = RequestClient::new(oneclient_net::NetConfig::default()).unwrap();
+        let service = JavaService::new(store.clone(), net, events);
+
+        let picked = service.best_recorded_for_major(8, true).await.unwrap();
+        assert_eq!(picked.unwrap().absolute_path, paths[1]);
+
+        store.delete_by_path(&paths[1]).await.unwrap();
+        let picked = service.best_recorded_for_major(8, true).await.unwrap();
+        assert!(picked.is_none());
     }
 
     #[test]

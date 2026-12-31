@@ -20,14 +20,14 @@ pub use chat::{
 pub use debounce::use_debounced;
 pub use hold_countdown::use_hold_countdown;
 pub use overlay_claims::{
-    EnclosingOverlays, OverlayClaims, use_enclosing_overlays, use_overlay_claim,
-    use_overlay_claim_when, use_overlay_claims, use_provide_overlay_claims,
+    EnclosingOverlays, OverlayClaims, use_enclosing_overlays, use_overlay_claim_when,
+    use_overlay_claims, use_popup_claim_when, use_provide_overlay_claims,
 };
 pub use search_targets::{
     SearchTargets, use_provide_search_targets, use_search_target, use_search_targets,
 };
 pub use selection::{Selection, use_selection};
-pub use view_state::{PersistedView, use_view_state};
+pub use view_state::{PersistedView, use_view_state, use_view_state_with_default};
 
 pub use active_cluster::{
     ActiveClusterState, BROWSER_COMPAT_DEFAULT, BrowserCompatState, BrowserStateStore,
@@ -64,27 +64,25 @@ pub use queries::{
     ClusterBundles, ClusterLogsQuery, ClusterMutation, DisableWarningsQuery, DiscardLeftoversKeys,
     DiscardLeftoversMutation, FinishMicrosoftLoginMutation, GameVersion, JavaMajorsQuery,
     LeftoversQuery, LogAction, LogContentQuery, MigrationQuery, OnboardingBundlesQuery,
-    RefreshAccountKeys, RemoveAccountKeys, ScreenshotAction, SetDefaultAccountKeys, StorageAction,
+    RefreshAccountKeys, RemoveAccountKeys, SetDefaultAccountKeys, StorageAction,
     StorageActionMutation, StorageReportQuery, TermsQuery, UploadLogKeys, UploadLogMutation,
-    UseDiscardLeftovers, UseLogAction, UseRefreshAccount, UseRemoveAccount, UseScreenshotAction,
-    UseSetDefaultAccount, UseStorageAction, UseUploadLog, VERSIONS_PAGE_SIZE,
-    accounts_have_microsoft, available_bundles, bundle_overrides_map, bundles_with_status_items,
-    category_list, changelog_entries, changelog_error, changelog_is_loading, cluster_art_url,
-    cluster_content_items, content_type_for_slug, disable_warnings, game_versions,
-    has_migration_data, imported_modpacks_list, invalidate_auth_queries,
-    invalidate_cluster_content_queries, invalidate_cluster_queries, invalidate_java_queries,
-    invalidate_leftovers_queries, invalidate_logs_queries, invalidate_profile_queries,
-    invalidate_screenshots_queries, invalidate_storage_queries, invalidate_version_queries,
-    java_majors, java_runtimes,
+    UseDiscardLeftovers, UseLogAction, UseRefreshAccount, UseRemoveAccount, UseSetDefaultAccount,
+    UseStorageAction, UseUploadLog, VERSIONS_PAGE_SIZE, accounts_have_microsoft, available_bundles,
+    bundle_overrides_map, bundles_with_status_items, category_list, changelog_entries,
+    changelog_error, changelog_is_loading, cluster_art_url, cluster_content_items,
+    content_type_for_slug, delete_screenshots, disable_warnings, game_versions, has_migration_data,
+    imported_modpacks_list, invalidate_auth_queries, invalidate_cluster_content_queries,
+    invalidate_cluster_queries, invalidate_java_queries, invalidate_leftovers_queries,
+    invalidate_logs_queries, invalidate_profile_queries, invalidate_screenshots_queries,
+    invalidate_storage_queries, invalidate_version_queries, java_majors, java_runtimes,
     latest_changelog_version, loaded_image, loader_versions, login_code_already_handled,
     migration_detection, modpack_sources_map, mutation_error, mutation_is_pending,
-    mutation_is_running, mutation_ok, onboarding_bundles_items, package_meta_batch,
-    package_updates, pick_version_metadata, project_detail, project_web_urls, provider_versions,
-    query_error, query_is_busy, query_is_loading, refresh_version_art_gallery,
-    reset_login_code_dedup, resolve_art_url, search_items, search_pending, search_total,
-    settled_or_loading, stale_hashes, terms_document, terms_error, terms_is_loading, try_account,
-    try_accounts, try_cluster_analytics, try_cluster_logs, try_cluster_schematics,
-    try_cluster_screenshots, use_cluster_schematics, use_schematic_folder_watch,
+    mutation_is_running, onboarding_bundles_items, package_meta_batch, package_updates,
+    pick_version_metadata, project_detail, project_web_urls, provider_versions, query_error,
+    query_is_busy, query_is_loading, refresh_version_art_gallery, reset_login_code_dedup,
+    resolve_art_url, search_items, search_pending, search_total, settled_or_loading, stale_hashes,
+    terms_document, terms_error, terms_is_loading, try_account, try_accounts,
+    try_cluster_analytics, try_cluster_logs, try_cluster_schematics, try_cluster_screenshots,
     try_default_account, try_game_profile, try_global_analytics, try_leftovers, try_log_content,
     try_storage_report, use_account, use_accounts, use_add_microsoft_account,
     use_add_offline_account, use_available_bundles, use_begin_microsoft_login,
@@ -94,32 +92,33 @@ pub use queries::{
     use_cluster_screenshots, use_cluster_settings, use_clusters, use_current_account,
     use_default_account, use_disable_warnings, use_discard_leftovers, use_finish_microsoft_login,
     use_folder_packs, use_game_profile, use_game_versions, use_global_analytics,
-    use_imported_modpacks, use_is_migration_source,
-    use_java_majors, use_java_runtimes, use_leftovers, use_loader_versions, use_local_image,
-    use_log_action, use_log_content, use_migratable_routes, use_migration, use_modpack_sources,
-    use_mods_folder_sync, use_named_profiles, use_onboarding_bundles, use_package_categories,
-    use_package_meta_batch, use_package_project, use_package_search, use_package_updates,
-    use_package_versions_when, use_packs_folder_watch, use_player_profile, use_player_skin,
-    use_project_web_urls,
+    use_imported_modpacks, use_is_migration_source, use_java_majors, use_java_runtimes,
+    use_leftovers, use_loader_versions, use_local_image, use_log_action, use_log_content,
+    use_migratable_routes, use_migration, use_modpack_sources, use_mods_folder_sync,
+    use_named_profiles, use_onboarding_bundles, use_package_categories, use_package_meta_batch,
+    use_package_project, use_package_search, use_package_updates, use_package_versions_when,
+    use_packs_folder_watch, use_player_profile, use_player_skin, use_project_web_urls,
     use_provider_versions, use_refresh_account, use_refresh_all_accounts, use_remove_account,
-    use_screenshot_action, use_screenshot_folder_watch, use_set_default_account, use_shadowed_mods,
-    use_shared_groups, use_storage_action, use_storage_report, use_terms, use_upload_log,
-    use_version_art, use_version_art_gallery, use_version_loaders, use_version_metadata,
-    use_versions, version_list, versions_metadata, versions_total,
+    use_cluster_schematics, use_schematic_folder_watch, use_screenshot_folder_watch, use_set_default_account,
+    use_shadowed_mods, use_shared_groups, use_storage_action, use_storage_report, use_terms,
+    use_upload_log, use_version_art, use_version_art_gallery, use_version_loaders,
+    use_version_metadata, use_versions, version_list, versions_metadata, versions_total,
 };
 pub use queries::{
     BisectAction, BisectMutation, bisect_report, use_bisect, use_bisect_mutation,
 };
 pub use queries::{GraphicsBackendQuery, use_graphics_backend, use_has_game_options};
-pub use queries::ClusterSchematicsQuery;
+pub use queries::{
+    BundleOverridesQuery, BundlesWithStatusQuery, ClusterContentQuery, ClusterSchematicsQuery,
+};
 pub(crate) use queries::{
     UNCREATED_CLUSTER, bundle_plan, bundle_taken, pkg_key, shared_mod_keys, toggle_keys,
 };
 pub use queries::{
     add_world_datapacks, delete_world, delete_world_datapack, invalidate_after_cli,
-    invalidate_world_contents, spawn_world_task, try_cluster_worlds, try_world_datapacks,
-    try_world_size, use_cluster_worlds, use_saves_folder_watch, use_world_datapacks,
-    use_world_size,
+    invalidate_world_contents, spawn_world_imports, spawn_world_task, try_cluster_worlds,
+    try_world_datapacks, try_world_size, use_cluster_worlds, use_saves_folder_watch,
+    use_world_datapacks, use_world_size,
 };
 pub use queries::{external_launchers, use_external_launchers};
 pub use queries::{
@@ -184,6 +183,14 @@ pub fn use_relocation() -> RelocationState {
 
 pub fn use_settings_snapshot() -> SettingsState {
     use_radio(AppChannel::Settings).read().settings.clone()
+}
+
+pub(crate) fn use_fullscreen_workspaces() -> bool {
+    use_radio(AppChannel::Settings)
+        .read()
+        .settings
+        .settings
+        .fullscreen_workspaces
 }
 
 /// Built on read not published on write cloning the inbox on every one of a
@@ -358,4 +365,20 @@ pub fn use_microsoft_login_status() -> Option<LoginProgress> {
         .read()
         .microsoft_login
         .clone()
+}
+
+/// Runs `work` to its end even when this component goes away, and `done` only while it's still there
+pub(crate) fn run_to_end<T: 'static>(
+    work: impl Future<Output = T> + 'static,
+    done: impl FnOnce(T) + 'static,
+) {
+    let (sender, result) = tokio::sync::oneshot::channel();
+    freya::prelude::spawn_in_window(async move {
+        let _ = sender.send(work.await);
+    });
+    freya::prelude::spawn(async move {
+        if let Ok(result) = result.await {
+            done(result);
+        }
+    });
 }

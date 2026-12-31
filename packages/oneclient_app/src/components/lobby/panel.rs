@@ -9,11 +9,11 @@ use super::{
     LobbyState, act, can_invite, is_full, is_leader, online_count, refresh, sorted_members,
     successor, use_lobby, use_my_uuid, use_player_name,
 };
+use crate::chat::ChatRoster;
 use crate::components::cluster_menu::open_menu_at;
 use crate::components::{
-    Avatar, Button, ContextMenu, Icon, IconType, OVERLAY_MAX_LEVEL, ScrollArea,
+    Avatar, Button, ContextMenu, Icon, IconType, OVERLAY_MAX_LEVEL, Pressable, ScrollArea,
 };
-use crate::chat::ChatRoster;
 use crate::hooks::{use_chat_roster, use_dispatch};
 use crate::i18n::{t, tf};
 use crate::theme::{colors, rounded, text_size};
@@ -504,32 +504,34 @@ impl Component for InviteSlot {
             colors::fg_secondary()
         };
 
-        rect()
-            .horizontal()
-            .width(Size::fill())
-            .height(Size::px(48.))
-            .center()
-            .spacing(8.)
-            .corner_radius(rounded(10.))
-            .background(if *hovered.read() {
-                colors::ghost_overlay_hover()
-            } else {
-                colors::ghost_overlay()
-            })
-            .border(border_all_color(1., colors::component_border()))
-            .cursor(CursorIcon::Pointer)
-            .a11y_role(AccessibilityRole::Button)
-            .on_pointer_enter(move |_| hovered.set(true))
-            .on_pointer_leave(move |_| hovered.set(false))
-            .on_press(move |_| on_press.call(()))
-            .child(Icon::new(IconType::Plus).size(16.).color(color))
-            .child(
-                label()
-                    .text(t("oneclient.components.lobby.invite_slot"))
-                    .font_size(text_size(13.))
-                    .font_weight(FontWeight::MEDIUM)
-                    .color(color),
-            )
+        Pressable::new(
+            rect()
+                .horizontal()
+                .width(Size::fill())
+                .height(Size::px(48.))
+                .center()
+                .spacing(8.)
+                .corner_radius(rounded(10.))
+                .background(if *hovered.read() {
+                    colors::ghost_overlay_hover()
+                } else {
+                    colors::ghost_overlay()
+                })
+                .border(border_all_color(1., colors::component_border()))
+                .cursor(CursorIcon::Pointer)
+                .a11y_role(AccessibilityRole::Button)
+                .on_pointer_enter(move |_| hovered.set(true))
+                .on_pointer_leave(move |_| hovered.set(false))
+                .on_press(move |_| on_press.call(()))
+                .child(Icon::new(IconType::Plus).size(16.).color(color))
+                .child(
+                    label()
+                        .text(t("oneclient.components.lobby.invite_slot"))
+                        .font_size(text_size(13.))
+                        .font_weight(FontWeight::MEDIUM)
+                        .color(color),
+                ),
+        )
     }
 }
 

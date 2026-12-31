@@ -142,6 +142,7 @@ fn use_resolved_art(art: &DynamicArt) -> Option<(String, Bytes)> {
     let cover_query = use_local_image(
         cover.clone().unwrap_or_default(),
         max_edge,
+        0,
         cover_picked,
         false,
     );

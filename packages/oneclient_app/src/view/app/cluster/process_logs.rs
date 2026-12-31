@@ -9,12 +9,11 @@ use oneclient_core::{LogKind, LogLevel};
 
 use crate::components::LogViewer;
 use crate::hooks::{
-    invalidate_logs_queries, try_cluster_logs, use_cluster, use_cluster_logs, use_game_snapshot,
-    use_log_action, use_upload_log,
+    try_cluster_logs, use_cluster, use_cluster_logs, use_game_snapshot, use_log_action,
+    use_upload_log,
 };
 use crate::i18n::t;
 use crate::layout::cluster_content;
-use crate::theme::{colors, text_size};
 use crate::view::app::cluster::logs::{
     Confirm, LevelFilter, ThreadDumpButton, confirm_overlay, viewer_controls,
 };
@@ -71,9 +70,6 @@ impl Component for ProcessLogs {
                 ThreadDumpButton::button(
                     self.cluster_id,
                     EventHandler::new(move |(path, too_long)| {
-                        spawn(async move {
-                            invalidate_logs_queries().await;
-                        });
                         dump_path.set(Some(path));
                         confirm.set(Some(if too_long {
                             Confirm::UploadTooLong
@@ -318,15 +314,10 @@ mod tests {
 }
 
 fn not_running() -> Element {
-    rect()
-        .width(Size::fill())
-        .height(Size::fill())
-        .center()
-        .child(
-            label()
-                .text(t("oneclient.cluster.process_logs.not_running"))
-                .font_size(text_size(14.))
-                .color(colors::fg_secondary()),
-        )
-        .into_element()
+    super::folder_list::content_empty(
+        crate::components::IconType::Terminal,
+        t("oneclient.cluster.process_logs.not_running"),
+        None,
+        Vec::new(),
+    )
 }

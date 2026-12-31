@@ -5,6 +5,8 @@ use serde::{Deserialize, Serialize};
 
 use oneclient_cluster::GameSettingsProfile;
 
+pub const INSTANCE_CONTENT_VIEW_KEY: &str = "cluster.content";
+
 #[derive(Debug, Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum ViewLayout {
@@ -89,10 +91,14 @@ pub struct LauncherSettings {
     pub show_tray_icon: bool,
     pub dynamic_background_enabled: bool,
     pub start_maximized: bool,
+    pub hide_title_bar_buttons: bool,
     /// Windows only: `None` detects whether the GPU needs the frame-style workaround,
     /// `Some(true)`/`Some(false)` forces it on or off
     pub window_frame_fix: Option<bool>,
     pub animations_enabled: bool,
+    pub high_contrast: bool,
+    pub controller_navigation: bool,
+    pub fullscreen_workspaces: bool,
     pub theme: String,
     pub accent_color: Option<String>,
     pub language: Option<String>,
@@ -142,7 +148,50 @@ impl LauncherSettings {
                 oneclient_common::total_ram_mb(),
             ));
         }
+        self.migrate_instance_content_views();
         self.settings_version = CURRENT_SETTINGS_VERSION;
+    }
+
+    fn migrate_instance_content_views(&mut self) {
+        // Prefer the old package view when settings for different pages disagree.
+        let old_keys = [
+            "cluster.packages",
+            "cluster.worlds",
+            "cluster.datapacks",
+            "cluster.screenshots",
+        ];
+        if !self.view_states.contains_key(INSTANCE_CONTENT_VIEW_KEY)
+            && let Some(layout) = old_keys
+                .into_iter()
+                .find_map(|key| self.view_states.get(key).map(|view| view.layout))
+        {
+            self.set_view_state(
+                INSTANCE_CONTENT_VIEW_KEY,
+                ViewState {
+                    layout,
+                    ..ViewState::default()
+                },
+            );
+        }
+
+        // New Mods edits must never count as a legacy shared preference.
+        let Some(packages) = self.view_states.get("cluster.packages").cloned() else {
+            return;
+        };
+        let sort = packages.sort.clone();
+        self.view_states
+            .entry("cluster.mods".into())
+            .or_insert(packages);
+        if let Some(sort) = sort {
+            for key in ["cluster.shaders", "cluster.textures"] {
+                self.view_states
+                    .entry(key.to_string())
+                    .or_insert_with(|| ViewState {
+                        sort: Some(sort.clone()),
+                        ..ViewState::default()
+                    });
+            }
+        }
     }
 
     fn forget_stored_default_memory(&mut self, default_mb: u32) {
@@ -176,8 +225,12 @@ impl Default for LauncherSettings {
             show_tray_icon: true,
             dynamic_background_enabled: true,
             start_maximized: false,
+            hide_title_bar_buttons: false,
             window_frame_fix: None,
             animations_enabled: true,
+            high_contrast: false,
+            controller_navigation: true,
+            fullscreen_workspaces: true,
             theme: "dark".to_string(),
             accent_color: None,
             language: None,

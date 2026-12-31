@@ -10,10 +10,12 @@ use freya::{
 use oneclient_events::Level;
 
 use crate::{
-    components::{Button, ButtonSize, Icon, IconType, TooltipPlacement, progress_track},
+    components::{
+        Button, ButtonSize, Icon, IconType, OVERLAY_MAX_LEVEL, TooltipPlacement, progress_track,
+    },
     hooks::{
-        use_chat_allowed, use_dispatch, use_link_confirm, use_notifications_snapshot,
-        use_social_open,
+        LinkConfirmState, use_chat_allowed, use_dispatch, use_link_confirm,
+        use_notifications_snapshot, use_social_open,
     },
     i18n::t,
     motion::use_animations_enabled,
@@ -26,11 +28,8 @@ const TOAST_W: f32 = 300.;
 const TRAVEL: f32 = 320.;
 const TTL_MS: f32 = crate::notifications::MESSAGE_TOAST_TTL.as_millis() as f32;
 const TTL_STEP: std::time::Duration = std::time::Duration::from_millis(100);
-/// Below the navbar a smaller offset let the startup progress toast cover the nav links
-const TOP_PX: f32 = crate::theme::NAVBAR_HEIGHT_PX + 12.;
 const RIGHT_PX: f32 = 24.;
 const DOCKED_GAP_PX: f32 = 12.;
-const LAYER_LEVEL: u8 = 2;
 
 #[derive(Clone, Copy, PartialEq)]
 enum Variant {
@@ -72,11 +71,17 @@ impl Component for Toasts {
         let hovering = use_state(|| 0usize);
         let social_open = use_social_open();
         let chat_allowed = use_chat_allowed();
+        let bottom = crate::layout::use_toast_bottom();
+        let account_open = crate::hooks::use_control_center_open();
 
         let entries: Vec<InboxEntry> = snapshot
             .active_toast_entry_ids
             .iter()
             .filter_map(|id| snapshot.inbox.iter().find(|e| e.id == *id).cloned())
+            // Progress stays up until it finishes and would sit on Switch account
+            .filter(|entry| !account_open || Variant::of(entry) != Variant::Progress)
+            // The open notification list already shows it, and the toast would cover that row
+            .filter(|entry| !snapshot.center_open || entry.toast_only)
             .collect();
 
         if entries.is_empty() {
@@ -88,11 +93,7 @@ impl Component for Toasts {
         } else {
             RIGHT_PX
         };
-        let mut stack = rect()
-            .vertical()
-            .spacing(12.)
-            .position(Position::new_global().top(TOP_PX).right(right))
-            .layer(Layer::OverlayLevel(LAYER_LEVEL));
+        let mut stack = toast_stack(bottom, right);
 
         for entry in entries {
             let id = entry.id;
@@ -108,6 +109,15 @@ impl Component for Toasts {
 
         stack.into_element()
     }
+}
+
+fn toast_stack(bottom: f32, right: f32) -> Rect {
+    rect()
+        .vertical()
+        .spacing(12.)
+        .position(Position::new_global().bottom(bottom).right(right))
+        // Toasts must stay readable and clickable over dialog scrims.
+        .layer(Layer::OverlayLevel(OVERLAY_MAX_LEVEL))
 }
 
 #[derive(PartialEq)]
@@ -144,8 +154,9 @@ impl Component for ToastCard {
         });
 
         let animations = use_animations_enabled();
-        let paused = *self.hovering.read() > 0;
-        let mut was_paused = use_state(|| false);
+        // Progress reuses its card for the result. Start the expiry bar only then.
+        let paused = variant == Variant::Progress || *self.hovering.read() > 0;
+        let mut was_paused = use_state(move || paused);
         let mut from_pct = use_state(|| 100.);
         let mut run_start = use_state(Instant::now);
         let mut wall_pct = use_state(|| 100.);
@@ -170,8 +181,12 @@ impl Component for ToastCard {
             let handle = spawn(async move {
                 let window = Platform::get().current_window();
                 loop {
-                    wall_pct.set(remaining_pct(*from_pct.peek(), *run_start.peek()));
+                    let remaining = remaining_pct(*from_pct.peek(), *run_start.peek());
+                    wall_pct.set(remaining);
                     window.request_redraw();
+                    if remaining == 0. {
+                        break;
+                    }
                     tokio::time::sleep(TTL_STEP).await;
                 }
             });
@@ -221,7 +236,7 @@ impl Component for ToastCard {
         });
 
         let card = match variant {
-            Variant::Progress => progress_card(&entry),
+            Variant::Progress => progress_card(&entry, dispatch, id),
             Variant::Action => action_card(&entry, dispatch.clone(), confirm_link, id, ttl_pct),
             Variant::Message => message_card(&entry, dispatch, id, ttl_pct),
         };
@@ -374,7 +389,7 @@ fn message_card(entry: &InboxEntry, dispatch: crate::Actions, id: u64, ttl_pct: 
 fn action_card(
     entry: &InboxEntry,
     dispatch: crate::Actions,
-    confirm_link: State<Option<String>>,
+    confirm_link: LinkConfirmState,
     id: u64,
     ttl_pct: f32,
 ) -> Rect {
@@ -406,7 +421,7 @@ fn action_card(
 fn action_row(
     action: Option<crate::notifications::NotificationAction>,
     dispatch: crate::Actions,
-    confirm_link: State<Option<String>>,
+    confirm_link: LinkConfirmState,
     id: u64,
 ) -> impl IntoElement {
     let dismiss = dispatch.clone();
@@ -418,9 +433,9 @@ fn action_row(
     let review_icon = match review_kind {
         Some(NotificationActionKind::OpenUrl(_)) => IconType::LinkExternal01,
         Some(NotificationActionKind::OpenChat(_)) => IconType::MessageTextSquare01,
+        Some(NotificationActionKind::UndoInstall(..)) => IconType::RefreshCcw02,
         _ => IconType::Eye,
     };
-
     rect()
         .horizontal()
         .width(Size::fill())
@@ -442,7 +457,9 @@ fn action_row(
                 .primary()
                 .width(Size::flex(1.0))
                 .on_press(move |_| match &review_kind {
-                    Some(kind) => super::notifications::run_action(&dispatch, confirm_link, kind),
+                    Some(kind) => {
+                        super::notifications::run_action(&dispatch, confirm_link, kind, true)
+                    }
                     None => dispatch.mark_notification_read(id),
                 })
                 .child(Icon::new(review_icon).size(16.))
@@ -450,49 +467,51 @@ fn action_row(
         )
 }
 
-fn progress_card(entry: &InboxEntry) -> Rect {
+fn progress_card(entry: &InboxEntry, dispatch: crate::Actions, id: u64) -> Rect {
     let frac = entry
         .progress
         .map(|(cur, total)| cur as f32 / total.max(1) as f32)
         .unwrap_or(0.0)
         .clamp(0.0, 1.0);
 
-    toast_shell(entry).child(
-        rect()
-            .horizontal()
-            .width(Size::fill())
-            .content(Content::Flex)
-            .padding(Gaps::new(12., 14., 12., 14.))
-            .spacing(13.)
-            .cross_align(Alignment::Start)
-            .child(icon_badge(entry))
-            .child(
-                rect()
-                    .vertical()
-                    .width(Size::flex(1.0))
-                    .spacing(2.)
-                    .child(
-                        label()
-                            .text(entry.title.clone())
-                            .font_size(text_size(14.))
-                            .font_weight(FontWeight::SEMI_BOLD)
-                            .color(colors::fg_primary()),
-                    )
-                    .child(
-                        label()
-                            .text(entry.body.clone())
-                            .font_size(text_size(12.))
-                            .color(colors::fg_secondary()),
-                    )
-                    .child(
-                        progress_track(
-                            frac * 100.0,
-                            6.,
-                            colors::brand(),
-                            colors::brand().with_a(128),
+    toast_shell(entry)
+        .child(
+            rect()
+                .horizontal()
+                .width(Size::fill())
+                .content(Content::Flex)
+                .padding(Gaps::new(12., 40., 12., 14.))
+                .spacing(13.)
+                .cross_align(Alignment::Start)
+                .child(icon_badge(entry))
+                .child(
+                    rect()
+                        .vertical()
+                        .width(Size::flex(1.0))
+                        .spacing(2.)
+                        .child(
+                            label()
+                                .text(entry.title.clone())
+                                .font_size(text_size(14.))
+                                .font_weight(FontWeight::SEMI_BOLD)
+                                .color(colors::fg_primary()),
                         )
-                        .margin(Gaps::new(8., 0., 0., 0.)),
-                    ),
-            ),
-    )
+                        .child(
+                            label()
+                                .text(entry.body.clone())
+                                .font_size(text_size(12.))
+                                .color(colors::fg_secondary()),
+                        )
+                        .child(
+                            progress_track(
+                                frac * 100.0,
+                                6.,
+                                colors::brand(),
+                                colors::brand().with_a(128),
+                            )
+                            .margin(Gaps::new(8., 0., 0., 0.)),
+                        ),
+                ),
+        )
+        .child(close_button(dispatch, id))
 }

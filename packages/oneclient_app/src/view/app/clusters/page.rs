@@ -1,44 +1,50 @@
-use std::path::PathBuf;
-
+use crate::components::{ClusterContextMenu, InstanceOverviewButton, InstanceOverviewSurface};
 use freya::prelude::*;
-use freya::router::RouterContext;
 use oneclient_common::domain::GameLoader;
 use oneclient_common::{VersionKey, parse_mc_version};
 use oneclient_core::clusters::Cluster;
 use oneclient_core::settings::ViewLayout;
 
-use crate::components::ClusterMenuTarget;
 use crate::components::{
     ART_PREVIEW_EDGE, Button, Dropdown, DynamicArt, FilterMenu, FilterOption, Icon, IconType,
-    InstanceRow, ScrollArea, Segment, SegmentedControl, TabBar, TabItem, TextInput, VersionCard,
-    open_folder_button,
+    InstanceRow, ScrollArea, TabBar, TabItem, TextInput, VersionCard,
 };
+use crate::components::{ClusterMenuTarget, reset_key_for};
 use crate::hooks::{
     settled_or_loading, use_active_cluster_id, use_clusters, use_dispatch, use_game_snapshot,
     use_launcher, use_version_metadata, use_view_state,
 };
 use crate::i18n::{t, tf};
-use crate::routes::Route;
 use crate::theme::{colors, rounded, text_size};
 use crate::ui::{
-    border_all_color, fixed_grid, grid_columns_for_width, last_played_label, window_logical_size,
+    Edge, border_all_color, columns_for, edge_line, fixed_grid, grid_columns_for_width,
+    last_played_label, window_logical_size,
 };
 use crate::utils::{
-    ClusterGroups, GridSelection, ReleaseLine, default_line, default_loader, default_version_key,
-    format_duration, line_title, resolve_cluster, sort_clusters_for_home, split_clusters,
-    version_sort_key,
+    ClusterGroups, GridSelection, ReleaseLine, builtin_oneclient_title, default_line,
+    default_loader, default_version_key, format_duration, line_title, resolve_cluster,
+    sort_clusters_for_home, split_clusters, version_sort_key,
 };
+use crate::view::app::cluster::layout_toggle;
 use crate::view::app::clusters::CreateInstanceModal;
-use crate::view::app::{launch_button_state, launch_syncing, use_shared_dir_taken};
+use crate::view::app::{
+    launch_button_state, launch_syncing, use_shared_dir_taken,
+};
 
-const PAGE_PADDING: Gaps = Gaps::new(12., 28., 28., 28.);
+/// Same side gutter as Browse and Wardrobe, so the page lines up under the shared "Back to" button
+fn use_page_padding() -> Gaps {
+    let gutter = crate::layout::use_page_gutter();
+    Gaps::new(crate::layout::PAGE_TOP_GAP, gutter, 28., gutter)
+}
+
 const COLUMN_GAP_PX: f32 = 24.;
-const CARD_GAP_PX: f32 = 10.;
+const CARD_GAP_PX: f32 = 16.;
 const ROW_GAP_PX: f32 = 8.;
-const CARD_HEIGHT_PX: f32 = 150.;
 const ROW_HEIGHT_PX: f32 = 56.;
-const MAX_CARD_WIDTH_PX: f32 = 300.;
-const MAX_ROW_WIDTH_PX: f32 = 480.;
+const MAX_CARD_WIDTH_PX: f32 = 340.;
+const SCROLLBAR_GUTTER_PX: f32 = 14.;
+const MIN_ROW_WIDTH_PX: f32 = 344.;
+const MAX_ROW_COLUMNS: usize = 4;
 const SIDEBAR_WIDTH_PX: f32 = 360.;
 const COMPACT_SIDEBAR_WIDTH_PX: f32 = 300.;
 const COMPACT_BELOW_PX: f32 = 1000.;
@@ -46,7 +52,13 @@ const INLINE_SEARCH_MIN_PX: f32 = 700.;
 const SEARCH_WIDTH_PX: f32 = 220.;
 const TOOLBAR_HEIGHT_PX: f32 = 44.;
 const ART_MAX_HEIGHT_PX: f32 = 200.;
-const ART_MIN_SIDEBAR_PX: f32 = 420.;
+/// The bottom of the art melts into the panel instead of ending on a hard edge
+const ART_FADE_PX: f32 = 56.;
+const ART_MIN_SIDEBAR_PX: f32 = 480.;
+const SIDEBAR_PADDING_PX: f32 = 22.;
+const META_ROW_HEIGHT_PX: f32 = 37.;
+const SIDEBAR_ACTION_GAP_PX: f32 = 18.;
+const SIDEBAR_ACTION_HEIGHT_PX: f32 = 48.;
 
 #[derive(Clone, Copy, PartialEq)]
 pub(crate) enum Filter {
@@ -92,8 +104,11 @@ pub(crate) fn cluster_matches(cluster: &Cluster, loaders: &[String], needle: &st
     (loaders.is_empty() || loaders.contains(&cluster.mc_loader.to_string()))
         && (needle.is_empty()
             || format!(
-                "{} {} {}",
-                cluster.name, cluster.mc_version, cluster.mc_loader
+                "{} {} {} {}",
+                cluster.name,
+                cluster.display_name(),
+                cluster.mc_version,
+                cluster.mc_loader
             )
             .to_lowercase()
             .contains(needle))
@@ -104,6 +119,12 @@ pub(crate) fn loader_options(clusters: &[Cluster]) -> Vec<String> {
     loaders.sort();
     loaders.dedup();
     loaders
+}
+
+fn picked_loaders(available: &[String], loaders: State<Vec<String>>) -> Vec<String> {
+    let mut picked = loaders.read().clone();
+    picked.retain(|loader| available.contains(loader));
+    picked
 }
 
 pub(crate) fn recent_line_heads(groups: &ClusterGroups) -> Vec<Cluster> {
@@ -158,13 +179,15 @@ impl Component for Clusters {
         let show_create = use_state(|| false);
         let mut selected = use_state(|| None::<GridSelection>);
         let mut selected_cluster = use_state(|| None::<i64>);
+        let last_press = use_state(|| None::<(GridSelection, std::time::Instant)>);
+        let dispatch = use_dispatch();
         let mut filter = use_state(|| Filter::All);
         let query = use_state(String::new);
         let loaders = use_state(Vec::<String>::new);
         let sort = use_state(|| Sort::RecentFirst);
         let layout = use_view_state("clusters").layout;
-        let mut body_width =
-            use_state(|| window_logical_size().width - PAGE_PADDING.left() - PAGE_PADDING.right());
+        let page_padding = use_page_padding();
+        let mut body_width = use_state(|| window_logical_size().width - page_padding.horizontal());
 
         let clusters = settled_or_loading(&clusters_query).unwrap_or_default();
 
@@ -178,9 +201,12 @@ impl Component for Clusters {
                 .width(Size::fill())
                 .height(Size::fill())
                 .overflow(Overflow::Clip)
-                .padding(PAGE_PADDING)
+                .padding(page_padding)
                 .spacing(24.)
-                .child(page_header(show_create))
+                .child(page_header(
+                    show_create,
+                    *body_width.read() >= COMPACT_BELOW_PX,
+                ))
                 .child(
                     rect()
                         .vertical()
@@ -265,23 +291,22 @@ impl Component for Clusters {
         let main_w = body_w - sidebar_w - COLUMN_GAP_PX;
         let grid = *layout.read() == ViewLayout::Grid;
         let (columns, item_height, gap) = if grid {
+            let grid_w = main_w - SCROLLBAR_GUTTER_PX;
+            let columns = grid_columns_for_width(grid_w, MAX_CARD_WIDTH_PX, CARD_GAP_PX);
             (
-                grid_columns_for_width(main_w, MAX_CARD_WIDTH_PX, CARD_GAP_PX),
-                CARD_HEIGHT_PX,
+                columns,
+                VersionCard::height_for_width(card_width_for(grid_w, columns, CARD_GAP_PX)),
                 CARD_GAP_PX,
             )
         } else {
-            (
-                grid_columns_for_width(main_w, MAX_ROW_WIDTH_PX, ROW_GAP_PX),
-                ROW_HEIGHT_PX,
-                ROW_GAP_PX,
-            )
+            (version_list_columns(main_w), ROW_HEIGHT_PX, ROW_GAP_PX)
         };
         let inline_search = main_w >= INLINE_SEARCH_MIN_PX;
 
         let active_filter = *filter.read();
         let needle = query.read().trim().to_lowercase();
-        let picked_loaders = loaders.read().clone();
+        let available_loaders = loader_options(&clusters);
+        let picked_loaders = picked_loaders(&available_loaders, loaders);
         let matches = |c: &Cluster| cluster_matches(c, &picked_loaders, &needle);
         let sort_by = *sort.read();
 
@@ -301,7 +326,6 @@ impl Component for Clusters {
             active_filter.shows(Filter::Modpacks) && matches(c)
         });
 
-        let available_loaders = loader_options(&clusters);
         let filters = rect()
             .horizontal()
             .spacing(8.)
@@ -321,38 +345,41 @@ impl Component for Clusters {
             .cloned();
         let line_cards: Vec<Element> = shown_lines
             .iter()
-            .map(|&line| {
+            .filter_map(|&line| {
                 let list = &groups[&line];
                 let item = GridSelection::Line(line);
                 let is_selected = current == Some(item);
                 let picked = cluster
                     .as_ref()
                     .filter(|c| is_selected && list.iter().any(|listed| listed.id == c.id));
-                let line_menu = match list.as_slice() {
-                    [only] => Some(ClusterMenuTarget::for_cluster(only, true)),
-                    _ => picked
-                        .map(|c| c.id)
-                        .or_else(|| default_line_cluster(list, active_cluster.as_ref()))
-                        .and_then(|id| list.iter().find(|c| c.id == id))
-                        .map(|c| ClusterMenuTarget::for_cluster(c, false)),
+                let target = line_action_target(list, picked, active_cluster.as_ref(), matches)?;
+                let line_menu = Some(ClusterMenuTarget::for_cluster(target, list.len() == 1));
+                let target_id = target.id;
+                // a line with several instances needs its picker, so only a lone one launches
+                let lone = match list.as_slice() {
+                    [only] => Some(only.id),
+                    _ => None,
                 };
-                let caption = match (is_selected, &cluster, list.as_slice()) {
-                    (true, Some(c), _) | (_, _, [c]) => cluster_caption(c),
-                    _ => tf("oneclient.clusters.page.instance_count", &[&list.len()]),
-                };
+                let dispatch = dispatch.clone();
                 let on_press = move |_| {
+                    if is_double_press(last_press, item)
+                        && let Some(id) = lone
+                    {
+                        dispatch.launch_cluster(id);
+                    }
                     selected.set(Some(item));
-                    selected_cluster.set(None);
+                    selected_cluster.set(Some(target_id));
                 };
-                if grid {
-                    VersionCard::new(line, list, caption, is_selected, on_press)
+                Some(if grid {
+                    VersionCard::new(line, list, target, is_selected, on_press)
+                        .height(item_height)
                         .menu(line_menu)
                         .into_element()
                 } else {
-                    InstanceRow::for_line(line, list, caption, is_selected, on_press)
+                    InstanceRow::for_line(line, list, target, is_selected, on_press)
                         .menu(line_menu)
                         .into_element()
-                }
+                })
             })
             .collect();
 
@@ -361,10 +388,17 @@ impl Component for Clusters {
                 .map(|c| {
                     let item = GridSelection::Instance(c.id);
                     let is_selected = current == Some(item);
-                    let on_press = move |_| selected.set(Some(item));
+                    let (id, dispatch) = (c.id, dispatch.clone());
+                    let on_press = move |_| {
+                        if is_double_press(last_press, item) {
+                            dispatch.launch_cluster(id);
+                        }
+                        selected.set(Some(item));
+                    };
                     let menu = Some(ClusterMenuTarget::for_cluster(c, true));
                     if grid {
                         VersionCard::for_instance(c, is_selected, on_press)
+                            .height(item_height)
                             .menu(menu)
                             .into_element()
                     } else {
@@ -376,19 +410,32 @@ impl Component for Clusters {
                 .collect()
         };
 
-        let sidebar = match (instance, line, cluster) {
+        let sidebar = match (instance, line, cluster.as_ref()) {
             (Some(instance), _, _) => Sidebar::for_instance(&instance, sidebar_w).into_element(),
             (None, Some(line), Some(cluster)) => {
+                let matched = line_action_target(
+                    &clusters_for_line,
+                    Some(cluster),
+                    active_cluster.as_ref(),
+                    matches,
+                );
+                let cluster = matched.unwrap_or(cluster);
                 let parsed = parse_mc_version(&cluster.mc_version);
                 LineSidebar {
                     major: line.major,
                     key: parsed.and_then(|p| p.key()),
                     loader: cluster.mc_loader,
-                    has_own_name: cluster.has_own_name(),
+                    branded: builtin_oneclient_title(cluster),
                     base: Sidebar {
-                        picker: line_picker(line, &cluster, &clusters_for_line, selected_cluster),
+                        picker: line_picker(
+                            line,
+                            cluster,
+                            &clusters_for_line,
+                            selected_cluster,
+                            |sibling| matched.is_none() || matches(sibling),
+                        ),
                         description: cluster.description.clone(),
-                        ..Sidebar::base(&cluster, sidebar_w)
+                        ..Sidebar::base(cluster, sidebar_w)
                     },
                 }
                 .into_element()
@@ -401,7 +448,7 @@ impl Component for Clusters {
             .width(Size::fill())
             .height(Size::fill())
             .overflow(Overflow::Clip)
-            .padding(PAGE_PADDING)
+            .padding(page_padding)
             .child(
                 rect()
                     .horizontal()
@@ -422,8 +469,7 @@ impl Component for Clusters {
                             .height(Size::fill())
                             .content(Content::Flex)
                             .spacing(18.)
-                            .child(page_header(show_create))
-                            .child(toolbar(tabs, query, inline_search.then(|| filters.clone())))
+                            .child(page_header(show_create, body_w >= COMPACT_BELOW_PX))
                             .maybe_child((!inline_search).then(|| {
                                 rect()
                                     .horizontal()
@@ -431,13 +477,16 @@ impl Component for Clusters {
                                     .content(Content::Flex)
                                     .spacing(8.)
                                     .child(search_input(query, Size::flex(1.)))
-                                    .child(filters)
+                                    .child(filters.clone())
                                     .into_element()
                             }))
+                            .child(toolbar(tabs, query, inline_search.then_some(filters)))
                             .child(
                                 ScrollArea::new()
                                     .width(Size::fill())
                                     .height(Size::flex(1.0))
+                                    .keyboard_paging()
+                                    .reset_key(reset_key_for((&needle, active_filter as u8)))
                                     .scrollbar_gutter(true)
                                     .spacing(22.)
                                     .append_children((!shown_lines.is_empty()).then(|| {
@@ -536,12 +585,35 @@ fn cluster_caption(cluster: &Cluster) -> String {
     format!("{} \u{b7} {}", cluster.mc_version, cluster.mc_loader)
 }
 
+/// Width of one grid cell once the gaps between `columns` cells are taken out
+pub(super) fn card_width_for(width: f32, columns: usize, gap: f32) -> f32 {
+    let columns = columns.max(1) as f32;
+    ((width - gap * (columns - 1.)) / columns).max(0.)
+}
+
 fn picker_caption(cluster: &Cluster) -> String {
     if cluster.has_own_name() {
         format!("{} \u{b7} {}", cluster.name, cluster_caption(cluster))
     } else {
-        cluster_caption(cluster)
+        crate::utils::builtin_oneclient_title(cluster)
+            .map(|title| format!("{title} \u{b7} {}", cluster.mc_loader))
+            .unwrap_or_else(|| cluster_caption(cluster))
     }
+}
+
+fn line_action_target<'a>(
+    clusters: &'a [Cluster],
+    picked: Option<&Cluster>,
+    active: Option<&Cluster>,
+    matches: impl Fn(&Cluster) -> bool,
+) -> Option<&'a Cluster> {
+    let preferred = picked
+        .map(|cluster| cluster.id)
+        .or_else(|| default_line_cluster(clusters, active));
+    clusters
+        .iter()
+        .find(|cluster| Some(cluster.id) == preferred && matches(cluster))
+        .or_else(|| clusters.iter().find(|cluster| matches(cluster)))
 }
 
 fn default_line_cluster(clusters: &[Cluster], active: Option<&Cluster>) -> Option<i64> {
@@ -557,17 +629,6 @@ fn default_line_cluster(clusters: &[Cluster], active: Option<&Cluster>) -> Optio
         default_loader(clusters, active.map(|c| c.mc_loader)),
     )
     .map(|c| c.id)
-}
-
-fn bottom_border() -> Border {
-    Border::new()
-        .fill(colors::component_border())
-        .width(BorderWidth {
-            top: 0.,
-            right: 0.,
-            bottom: 1.,
-            left: 0.,
-        })
 }
 
 fn section(title: &str, caption: &str, grid: Element) -> Element {
@@ -605,14 +666,19 @@ pub(crate) fn toolbar(
     tabs: impl IntoIterator<Item = TabItem>,
     query: State<String>,
     inline_filters: Option<Element>,
-) -> impl IntoElement {
+) -> Rect {
     rect()
         .horizontal()
         .width(Size::fill())
         .height(Size::px(TOOLBAR_HEIGHT_PX))
         .cross_align(Alignment::Center)
         .content(Content::Flex)
-        .border(bottom_border())
+        .spacing(8.)
+        .child(edge_line(
+            Edge::Bottom,
+            colors::component_border(),
+            Gaps::default(),
+        ))
         .child(
             TabBar::new()
                 .width(Size::auto())
@@ -622,14 +688,12 @@ pub(crate) fn toolbar(
                 .tabs(tabs),
         )
         .child(rect().width(Size::flex(1.0)))
-        .maybe_child(inline_filters.map(|filters| {
-            rect()
-                .horizontal()
-                .spacing(8.)
-                .child(search_input(query, Size::px(SEARCH_WIDTH_PX)))
-                .child(filters)
-                .into_element()
-        }))
+        .maybe_child(
+            inline_filters
+                .as_ref()
+                .map(|_| search_input(query, Size::px(SEARCH_WIDTH_PX))),
+        )
+        .maybe_child(inline_filters)
 }
 
 pub(crate) fn filter_menu(
@@ -637,7 +701,7 @@ pub(crate) fn filter_menu(
     mut loaders: State<Vec<String>>,
     mut sort: State<Sort>,
 ) -> Element {
-    let picked = loaders.read().clone();
+    let picked = picked_loaders(available, loaders);
     let sort_by = *sort.read();
 
     FilterMenu::new(!picked.is_empty() || sort_by != Sort::RecentFirst)
@@ -667,14 +731,9 @@ pub(crate) fn filter_menu(
         .into_element()
 }
 
-fn layout_toggle(layout: State<ViewLayout>) -> Element {
-    SegmentedControl::new(layout)
-        .height(34.)
-        .icon_size(15.)
-        .equal_width(34.)
-        .segment(Segment::new(ViewLayout::List).icon(IconType::ParagraphWrap))
-        .segment(Segment::new(ViewLayout::Grid).icon(IconType::DotsGrid))
-        .into_element()
+fn version_list_columns(width: f32) -> usize {
+    let available = (width - SCROLLBAR_GUTTER_PX).max(1.);
+    columns_for(available, MIN_ROW_WIDTH_PX, MAX_ROW_COLUMNS, ROW_GAP_PX)
 }
 
 pub(crate) fn search_input(query: State<String>, width: Size) -> Element {
@@ -686,7 +745,11 @@ pub(crate) fn search_input(query: State<String>, width: Size) -> Element {
         .placeholder(t("oneclient.clusters.page.search"))
         .leading(
             Icon::new(IconType::SearchMd)
-                .size(14.)
+                .size(if colors::active_theme().pixel_icons {
+                    24.
+                } else {
+                    14.
+                })
                 .color(colors::fg_secondary())
                 .into_element(),
         )
@@ -698,16 +761,15 @@ fn line_picker(
     cluster: &Cluster,
     siblings: &[Cluster],
     mut selected_cluster: State<Option<i64>>,
+    matches: impl Fn(&Cluster) -> bool,
 ) -> Option<Element> {
-    if siblings.len() <= 1 {
+    let others: Vec<&Cluster> = siblings
+        .iter()
+        .filter(|c| c.id != cluster.id && matches(c))
+        .collect();
+    if others.is_empty() {
         return None;
     }
-
-    let current = siblings
-        .iter()
-        .find(|c| c.id == cluster.id)
-        .unwrap_or(&siblings[0]);
-    let others: Vec<&Cluster> = siblings.iter().filter(|c| c.id != current.id).collect();
     let options: Vec<String> = others.iter().map(|c| picker_caption(c)).collect();
     let ids: Vec<i64> = others.iter().map(|c| c.id).collect();
 
@@ -720,15 +782,14 @@ fn line_picker(
                 label()
                     .text(tf(
                         "oneclient.clusters.page.instances_on",
-                        &[&siblings.len(), &line_title(line, siblings)],
+                        &[&(others.len() + 1), &line_title(line, siblings)],
                     ))
                     .font_size(text_size(12.))
                     .font_weight(FontWeight::MEDIUM)
                     .color(colors::fg_secondary()),
             )
             .child(
-                Dropdown::new(picker_caption(current), options)
-                    .outlined()
+                Dropdown::new(picker_caption(cluster), options)
                     .width(Size::fill())
                     .height(Size::px(40.))
                     .on_select(move |idx: usize| {
@@ -746,13 +807,13 @@ struct Sidebar {
     width: f32,
     cluster_id: i64,
     uses_bundles: bool,
+    menu: ClusterMenuTarget,
     art: DynamicArt,
     type_label: &'static str,
     title: String,
     subtitle: String,
     description: Option<String>,
     meta: Vec<(&'static str, String)>,
-    folder: Option<PathBuf>,
     picker: Option<Element>,
 }
 
@@ -762,10 +823,15 @@ impl Sidebar {
             width,
             cluster_id: cluster.id,
             uses_bundles: cluster.uses_bundles(),
+            menu: ClusterMenuTarget::for_cluster(cluster, true),
             art: DynamicArt::for_cluster(cluster).max_edge(ART_PREVIEW_EDGE),
             type_label: "OneClient",
-            title: cluster.name.clone(),
-            subtitle: cluster_caption(cluster),
+            title: cluster.display_name(),
+            subtitle: if !cluster.is_isolated() && !cluster.user_created {
+                format!("OneClient {}", cluster.mc_loader)
+            } else {
+                cluster_caption(cluster)
+            },
             description: None,
             meta: vec![
                 ("Minecraft", cluster.mc_version.clone()),
@@ -778,7 +844,6 @@ impl Sidebar {
                     last_played_label(cluster.last_played),
                 ),
             ],
-            folder: cluster.dir().ok(),
             picker: None,
         }
     }
@@ -804,7 +869,8 @@ struct LineSidebar {
     major: u32,
     key: Option<VersionKey>,
     loader: GameLoader,
-    has_own_name: bool,
+    /// "1.21.11 OneClient", as on Home. An instance the player renamed keeps its own name
+    branded: Option<String>,
     base: Sidebar,
 }
 
@@ -813,9 +879,12 @@ impl Component for LineSidebar {
         let metadata = use_version_metadata(Some(self.major), self.key, Some(self.loader));
 
         let mut sidebar = self.base.clone();
+        if let Some(title) = &self.branded {
+            sidebar.title = title.clone();
+        }
         if let Some(metadata) = metadata {
-            if !self.has_own_name {
-                sidebar.title = metadata.name;
+            if self.branded.is_some() {
+                sidebar.subtitle = metadata.name;
             }
             sidebar.description = sidebar.description.or(metadata.long_description);
         }
@@ -826,7 +895,7 @@ impl Component for LineSidebar {
 impl Component for Sidebar {
     fn render(&self) -> impl IntoElement {
         let mut sidebar_height = use_state(|| 0f32);
-        let mut active_id = use_active_cluster_id();
+        let mut menu = use_state(|| None);
         let dispatch = use_dispatch();
         let game = use_game_snapshot();
         let launcher = use_launcher();
@@ -835,40 +904,79 @@ impl Component for Sidebar {
         let syncing = launch_syncing(&launcher, self.uses_bundles);
         let (shared_dir_taken, launch_tooltip) = use_shared_dir_taken(cluster_id);
         let art_height = art_height_for(*sidebar_height.read());
-        let top_padding = if art_height.is_some() { 4. } else { 22. };
+        let top_padding = if art_height.is_some() {
+            16.
+        } else {
+            SIDEBAR_PADDING_PX
+        };
 
-        rect()
+        let overview_button = |surface| InstanceOverviewButton {
+            cluster_id,
+            surface,
+            name: self.title.clone(),
+        };
+        let theme = colors::active_theme();
+        let panel = rect()
             .width(Size::px(self.width))
             .min_width(Size::px(self.width))
             .height(Size::fill())
             .vertical()
             .content(Content::Flex)
-            .corner_radius(rounded(20.))
-            .background(colors::page_elevated())
-            .border(border_all_color(1., colors::component_border()))
+            .corner_radius(rounded(20.));
+        let panel = if theme.liquid_glass {
+            crate::theme::glass::panel(
+                panel,
+                &theme,
+                crate::theme::rounded_px(16.),
+                colors::page_elevated().with_a(154),
+            )
+        } else {
+            panel
+                .background(colors::page_elevated())
+                .border(border_all_color(1., colors::component_border()))
+        };
+        let panel = panel
             .overflow(Overflow::Clip)
-            .on_sized(move |event: Event<SizedEventData>| {
-                let height = event.data().area.height();
-                if (*sidebar_height.peek() - height).abs() > 0.5 {
-                    *sidebar_height.write() = height;
+            .on_secondary_down(move |event: Event<PressEventData>| {
+                if let PressEventData::Mouse(mouse) = event.data() {
+                    menu.set(Some((
+                        mouse.global_location.x as f32,
+                        mouse.global_location.y as f32,
+                    )));
                 }
             })
             .maybe_child(
                 art_height.map(|height| sidebar_art(self.art.clone(), self.type_label, height)),
             )
+            .maybe_child(art_height.is_some().then(|| {
+                rect()
+                    .position(Position::new_absolute().top(14.).right(14.))
+                    .layer(Layer::Relative(7))
+                    .child(overview_button(InstanceOverviewSurface::Artwork {
+                        reveal: true,
+                    }))
+            }))
             .child(
                 rect()
                     .vertical()
                     .width(Size::fill())
                     .height(Size::flex(1.0))
                     .content(Content::Flex)
-                    .padding(Gaps::new(top_padding, 22., 22., 22.))
-                    .spacing(18.)
+                    .padding(Gaps::new(
+                        top_padding,
+                        SIDEBAR_PADDING_PX,
+                        SIDEBAR_PADDING_PX,
+                        SIDEBAR_PADDING_PX,
+                    ))
+                    .spacing(SIDEBAR_ACTION_GAP_PX)
                     .child(
                         ScrollArea::new()
                             .width(Size::fill())
                             .height(Size::flex(1.0))
+                            .keyboard_paging()
                             .scrollbar_gutter(true)
+                            .bottom_fade(colors::page_elevated())
+                            .bottom_fade_height(18.)
                             .spacing(18.)
                             .child(
                                 rect()
@@ -904,6 +1012,8 @@ impl Component for Sidebar {
                             .horizontal()
                             .width(Size::fill())
                             .content(Content::Flex)
+                            .height(Size::px(SIDEBAR_ACTION_HEIGHT_PX))
+                            .cross_align(Alignment::Center)
                             .spacing(8.)
                             .child(play_button(
                                 cluster_id,
@@ -911,21 +1021,27 @@ impl Component for Sidebar {
                                 launch_button_state(&game, cluster_id, syncing, shared_dir_taken),
                                 launch_tooltip,
                             ))
-                            .child(
-                                Button::new()
-                                    .secondary()
-                                    .icon()
-                                    .tooltip(t("oneclient.clusters.page.instance_settings"))
-                                    .on_press(move |_| {
-                                        *active_id.write() = Some(cluster_id);
-                                        let _ = RouterContext::get()
-                                            .push(Route::ClusterSettings { cluster_id });
-                                    })
-                                    .child(Icon::new(IconType::Settings01).size(16.)),
-                            )
-                            .maybe_child(self.folder.clone().map(open_folder_button)),
+                            .maybe_child(
+                                art_height
+                                    .is_none()
+                                    .then(|| overview_button(InstanceOverviewSurface::List)),
+                            ),
                     ),
-            )
+            );
+
+        rect()
+            .width(Size::px(self.width))
+            .min_width(Size::px(self.width))
+            .height(Size::fill())
+            .on_sized(move |event: Event<SizedEventData>| {
+                sidebar_height.set_if_modified(event.area.height());
+            })
+            .child(panel)
+            .child(ClusterContextMenu {
+                target: self.menu.clone(),
+                position: menu,
+                upwards: false,
+            })
     }
 }
 
@@ -940,19 +1056,26 @@ fn sidebar_art(art: DynamicArt, type_label: &str, height: f32) -> Element {
                 .position(Position::new_absolute())
                 .child(art),
         )
-        .child(
+        .child(if colors::active_theme().liquid_glass {
+            // Glass has no solid surface to fade into, so a hairline finishes the art's edge
             rect()
+                .position(Position::new_absolute().left(0.).bottom(0.))
                 .width(Size::fill())
-                .height(Size::fill())
-                .position(Position::new_absolute())
-                .layer(Layer::Relative(3))
+                .height(Size::px(1.))
+                .layer(Layer::Relative(4))
+                .background(colors::component_border_hover())
+        } else {
+            rect()
+                .position(Position::new_absolute().left(0.).bottom(0.))
+                .width(Size::fill())
+                .height(Size::px(ART_FADE_PX))
+                .layer(Layer::Relative(4))
                 .background(
                     LinearGradient::new()
-                        .angle(0.)
-                        .stop((colors::page_elevated().with_a(0), 40.))
-                        .stop((colors::page_elevated().with_a(242), 100.)),
-                ),
-        )
+                        .stop((colors::page_elevated().with_a(0), 0.))
+                        .stop((colors::page_elevated(), 100.)),
+                )
+        })
         .child(
             rect()
                 .position(Position::new_absolute().top(14.).left(14.))
@@ -975,16 +1098,17 @@ fn meta_list(meta: &[(&'static str, String)]) -> Element {
     rect()
         .vertical()
         .width(Size::fill())
-        .children(meta.iter().map(|(key, value)| {
+        .children(meta.iter().enumerate().map(|(index, (key, value))| {
             rect()
                 .horizontal()
                 .width(Size::fill())
-                .main_align(Alignment::SpaceBetween)
-                .padding(Gaps::new_symmetric(9., 0.))
-                .border(bottom_border())
+                .content(Content::Flex)
+                .height(Size::px(META_ROW_HEIGHT_PX))
+                .cross_align(Alignment::Center)
                 .child(
                     label()
                         .text(key.to_string())
+                        .width(Size::flex(1.))
                         .font_size(text_size(13.))
                         .color(colors::fg_secondary()),
                 )
@@ -995,9 +1119,28 @@ fn meta_list(meta: &[(&'static str, String)]) -> Element {
                         .font_weight(FontWeight::MEDIUM)
                         .color(colors::fg_primary()),
                 )
+                .maybe(index + 1 < meta.len(), |row| {
+                    row.child(edge_line(
+                        Edge::Bottom,
+                        colors::component_border(),
+                        Gaps::default(),
+                    ))
+                })
                 .into_element()
         }))
         .into_element()
+}
+
+/// Two presses on the same card this close together count as a double click
+fn is_double_press(
+    mut last: State<Option<(GridSelection, std::time::Instant)>>,
+    item: GridSelection,
+) -> bool {
+    let now = std::time::Instant::now();
+    let double = matches!(*last.read(), Some((prev, at)) if prev == item
+        && now.duration_since(at) < std::time::Duration::from_millis(400));
+    last.set(if double { None } else { Some((item, now)) });
+    double
 }
 
 fn art_height_for(sidebar_height: f32) -> Option<f32> {
@@ -1020,6 +1163,8 @@ fn play_button(
     Button::new()
         .primary()
         .width(Size::flex(1.))
+        .height(Size::px(SIDEBAR_ACTION_HEIGHT_PX))
+        .font_size(text_size(15.))
         .enabled(enabled)
         .map(tooltip.filter(|_| !enabled), Button::tooltip)
         .on_press(move |_| {
@@ -1030,7 +1175,7 @@ fn play_button(
         .text(label)
 }
 
-fn page_header(mut show_create: State<bool>) -> impl IntoElement {
+fn page_header(mut show_create: State<bool>, show_description: bool) -> impl IntoElement {
     rect()
         .horizontal()
         .width(Size::fill())
@@ -1046,15 +1191,16 @@ fn page_header(mut show_create: State<bool>) -> impl IntoElement {
                     label()
                         .text(t("oneclient.clusters.page.title"))
                         .font_size(text_size(32.))
-                        .font_weight(FontWeight::SEMI_BOLD)
-                        .color(colors::fg_strong()),
+                        .font_weight(FontWeight::BOLD)
+                        .color(colors::fg_primary()),
                 )
-                .child(
+                .maybe_child(show_description.then(|| {
                     label()
                         .text(t("oneclient.clusters.page.description"))
                         .font_size(text_size(13.))
-                        .color(colors::fg_secondary()),
-                ),
+                        .color(colors::fg_secondary())
+                        .into_element()
+                })),
         )
         .child(
             Button::new()

@@ -2252,8 +2252,7 @@ dependencies = [
 [[package]]
 name = "freya"
 version = "0.5.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "537b3de6c50962fa5a4aab047dadb41ba95e24730e4765cd0223bc5a31692ca4"
+source = "git+https://github.com/Polyfrost/freya?rev=f3226e81115d31a3775293dda8b81b84ed0c3c9a#f3226e81115d31a3775293dda8b81b84ed0c3c9a"
 dependencies = [
  "cfg-if",
  "freya-android",
@@ -2277,8 +2276,7 @@ dependencies = [
 [[package]]
 name = "freya-android"
 version = "0.5.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2b89dff718510c959520bbda62ba9dd85128e7d4c72233128053cd1b8d176cce"
+source = "git+https://github.com/Polyfrost/freya?rev=f3226e81115d31a3775293dda8b81b84ed0c3c9a#f3226e81115d31a3775293dda8b81b84ed0c3c9a"
 dependencies = [
  "freya-components",
  "freya-core",
@@ -2291,8 +2289,7 @@ dependencies = [
 [[package]]
 name = "freya-animation"
 version = "0.5.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b43a5c91ac40d26cd11c76b3c1ff6f7dfdbef8d5ad8fdebc70c34432d5d93f75"
+source = "git+https://github.com/Polyfrost/freya?rev=f3226e81115d31a3775293dda8b81b84ed0c3c9a#f3226e81115d31a3775293dda8b81b84ed0c3c9a"
 dependencies = [
  "easer",
  "freya-core",
@@ -2301,8 +2298,7 @@ dependencies = [
 [[package]]
 name = "freya-borderless-plugin"
 version = "0.5.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e74dcf677c858e477392f53a12ab1521f798540528fa99fd5ec39a634b2d4ff9"
+source = "git+https://github.com/Polyfrost/freya?rev=f3226e81115d31a3775293dda8b81b84ed0c3c9a#f3226e81115d31a3775293dda8b81b84ed0c3c9a"
 dependencies = [
  "freya-core",
  "freya-engine",
@@ -2313,8 +2309,7 @@ dependencies = [
 [[package]]
 name = "freya-clipboard"
 version = "0.5.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "260e7180ee24548f1c6ee16e89b3b0e44190095aea3af7eead4f20604f6f5946"
+source = "git+https://github.com/Polyfrost/freya?rev=f3226e81115d31a3775293dda8b81b84ed0c3c9a#f3226e81115d31a3775293dda8b81b84ed0c3c9a"
 dependencies = [
  "copypasta",
  "freya-core",
@@ -2325,8 +2320,7 @@ dependencies = [
 [[package]]
 name = "freya-components"
 version = "0.5.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a3eb426641bd9f65eddd0eb5aaab2cc446f57e8778461d401be6e188b5bbff60"
+source = "git+https://github.com/Polyfrost/freya?rev=f3226e81115d31a3775293dda8b81b84ed0c3c9a#f3226e81115d31a3775293dda8b81b84ed0c3c9a"
 dependencies = [
  "accesskit",
  "anyhow",
@@ -2351,8 +2345,7 @@ dependencies = [
 [[package]]
 name = "freya-core"
 version = "0.5.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a0c03b5b8fed573099890f4a172db67e2164d6b601f279c739f36a28dec05e6c"
+source = "git+https://github.com/Polyfrost/freya?rev=f3226e81115d31a3775293dda8b81b84ed0c3c9a#f3226e81115d31a3775293dda8b81b84ed0c3c9a"
 dependencies = [
  "accesskit",
  "async-io",
@@ -2384,8 +2377,7 @@ dependencies = [
 [[package]]
 name = "freya-edit"
 version = "0.5.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c7c0fdb0ba4169ce3063ca86d1ab1499367104bbdea8acb24e538450761b5060"
+source = "git+https://github.com/Polyfrost/freya?rev=f3226e81115d31a3775293dda8b81b84ed0c3c9a#f3226e81115d31a3775293dda8b81b84ed0c3c9a"
 dependencies = [
  "bitflags 2.13.2",
  "freya-clipboard",
@@ -2399,8 +2391,7 @@ dependencies = [
 [[package]]
 name = "freya-engine"
 version = "0.5.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f26322747de63199e99dd380506127cb502fb2af221a8323195db29690cef98d"
+source = "git+https://github.com/Polyfrost/freya?rev=f3226e81115d31a3775293dda8b81b84ed0c3c9a#f3226e81115d31a3775293dda8b81b84ed0c3c9a"
 dependencies = [
  "freya-skia-safe",
 ]
@@ -2408,8 +2399,7 @@ dependencies = [
 [[package]]
 name = "freya-markdown"
 version = "0.5.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d1c21d0a59d3d6701b227403bb07c270080571030c39827d2105020cebc7e6ee"
+source = "git+https://github.com/Polyfrost/freya?rev=f3226e81115d31a3775293dda8b81b84ed0c3c9a#f3226e81115d31a3775293dda8b81b84ed0c3c9a"
 dependencies = [
  "freya-components",
  "freya-core",
@@ -2420,8 +2410,7 @@ dependencies = [
 [[package]]
 name = "freya-metrics-plugin"
 version = "0.5.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "19877f8ffe6f27ab48452f55fd2b9e0ca4ad6e149ea466007c331d7c67c4d363"
+source = "git+https://github.com/Polyfrost/freya?rev=f3226e81115d31a3775293dda8b81b84ed0c3c9a#f3226e81115d31a3775293dda8b81b84ed0c3c9a"
 dependencies = [
  "freya-core",
  "freya-engine",
@@ -2432,8 +2421,7 @@ dependencies = [
 [[package]]
 name = "freya-query"
 version = "0.5.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "58b3da0612e71bfba997df6338a197758afc27ffd8c1d7c928c625da70fe901d"
+source = "git+https://github.com/Polyfrost/freya?rev=f3226e81115d31a3775293dda8b81b84ed0c3c9a#f3226e81115d31a3775293dda8b81b84ed0c3c9a"
 dependencies = [
  "freya-core",
  "futures-util",
@@ -2442,8 +2430,7 @@ dependencies = [
 [[package]]
 name = "freya-radio"
 version = "0.5.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0e1388b0d26a5cdeddd071712433ef77b149d1339941006807f630390968ac06"
+source = "git+https://github.com/Polyfrost/freya?rev=f3226e81115d31a3775293dda8b81b84ed0c3c9a#f3226e81115d31a3775293dda8b81b84ed0c3c9a"
 dependencies = [
  "freya-core",
 ]
@@ -2451,8 +2438,7 @@ dependencies = [
 [[package]]
 name = "freya-router"
 version = "0.5.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e37aa66e177a04d89b4758a05eeace765358a5cfc61eec2c502dcaef2f31f870"
+source = "git+https://github.com/Polyfrost/freya?rev=f3226e81115d31a3775293dda8b81b84ed0c3c9a#f3226e81115d31a3775293dda8b81b84ed0c3c9a"
 dependencies = [
  "freya-core",
  "freya-router-macro",
@@ -2464,8 +2450,7 @@ dependencies = [
 [[package]]
 name = "freya-router-macro"
 version = "0.5.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0d5d6242a5cc75c8e8463557331b49808b751083de497fb16bf902734719cf93"
+source = "git+https://github.com/Polyfrost/freya?rev=f3226e81115d31a3775293dda8b81b84ed0c3c9a#f3226e81115d31a3775293dda8b81b84ed0c3c9a"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -2476,8 +2461,7 @@ dependencies = [
 [[package]]
 name = "freya-sdk"
 version = "0.5.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "adb95bb0825b9a28d68cb5120c7a4505e4999073585942948b771785a57bb934"
+source = "git+https://github.com/Polyfrost/freya?rev=f3226e81115d31a3775293dda8b81b84ed0c3c9a#f3226e81115d31a3775293dda8b81b84ed0c3c9a"
 dependencies = [
  "freya-core",
  "tokio",
@@ -2527,8 +2511,7 @@ dependencies = [
 [[package]]
 name = "freya-testing"
 version = "0.5.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5796c4a3b2e2eaf966b4b7e32da04cbaae91133580f53bcf9006914861719605"
+source = "git+https://github.com/Polyfrost/freya?rev=f3226e81115d31a3775293dda8b81b84ed0c3c9a#f3226e81115d31a3775293dda8b81b84ed0c3c9a"
 dependencies = [
  "accesskit",
  "freya-clipboard",
@@ -2543,8 +2526,7 @@ dependencies = [
 [[package]]
 name = "freya-winit"
 version = "0.5.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "95694afeb922111045e6ac3d59728369647e16ebc20da36b41b4146d29a293fa"
+source = "git+https://github.com/Polyfrost/freya?rev=f3226e81115d31a3775293dda8b81b84ed0c3c9a#f3226e81115d31a3775293dda8b81b84ed0c3c9a"
 dependencies = [
  "accesskit",
  "accesskit_winit",
@@ -2555,6 +2537,7 @@ dependencies = [
  "freya-components",
  "freya-core",
  "freya-engine",
+ "freya-skia-bindings",
  "futures-channel",
  "futures-util",
  "gl",
@@ -2786,6 +2769,40 @@ dependencies = [
 ]
 
 [[package]]
+name = "gilrs"
+version = "0.11.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "902fb00d3f6398e635be22e5c837b303c501835cca7ac11a47bba138f7aafdd8"
+dependencies = [
+ "fnv",
+ "gilrs-core",
+ "log",
+ "uuid 1.26.1",
+ "vec_map",
+]
+
+[[package]]
+name = "gilrs-core"
+version = "0.6.8"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "dc7f0ce6237abcc0523f2a5502b1e3fe5802daaae47ac14e166fe49551301ea9"
+dependencies = [
+ "inotify",
+ "js-sys",
+ "libc",
+ "libudev-sys",
+ "log",
+ "nix",
+ "objc2-core-foundation",
+ "objc2-io-kit",
+ "uuid 1.26.1",
+ "vec_map",
+ "wasm-bindgen",
+ "web-sys",
+ "windows",
+]
+
+[[package]]
 name = "gimli"
 version = "0.32.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2981,6 +2998,19 @@ name = "hex"
 version = "0.4.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7f24254aa9a54b5c858eaee2f5bccdb46aaf0e486a595ed5fd8f86ba55232a70"
+
+[[package]]
+name = "hidapi"
+version = "2.6.7"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "818c0e1d27887aaf76fe737042e27a66b796a7b099e6d2e1a72d106c2dff3fa6"
+dependencies = [
+ "cc",
+ "cfg-if",
+ "libc",
+ "pkg-config",
+ "windows-sys 0.61.2",
+]
 
 [[package]]
 name = "hkdf"
@@ -3766,6 +3796,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "libudev-sys"
+version = "0.1.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3c8469b4a23b962c1396b9b451dda50ef5b283e8dd309d69033475fa9b334324"
+dependencies = [
+ "libc",
+ "pkg-config",
+]
+
+[[package]]
 name = "linux-raw-sys"
 version = "0.4.15"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4516,6 +4556,7 @@ version = "0.3.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "33fafba39597d6dc1fb709123dfa8289d39406734be322956a69f0931c73bb15"
 dependencies = [
+ "bitflags 2.13.2",
  "libc",
  "objc2-core-foundation",
 ]
@@ -4719,11 +4760,12 @@ checksum = "384b8ab6d37215f3c5301a95a4accb5d64aa607f1fcb26a11b5303878451b4fe"
 
 [[package]]
 name = "oneclient_app"
-version = "2.16.0"
+version = "2.16.1"
 dependencies = [
  "accesskit",
  "anyhow",
  "arboard",
+ "async_zip",
  "base64 0.23.1",
  "bytes 1.12.1",
  "cargo-packager-updater",
@@ -4755,6 +4797,7 @@ dependencies = [
  "oneclient_polyplus",
  "oneclient_protocol",
  "plusrenderer",
+ "polyfrost-design",
  "polyio",
  "pulldown-cmark",
  "regex",
@@ -4776,7 +4819,7 @@ dependencies = [
 
 [[package]]
 name = "oneclient_auth"
-version = "2.16.0"
+version = "2.16.1"
 dependencies = [
  "base64 0.23.1",
  "chrono",
@@ -4800,7 +4843,7 @@ dependencies = [
 
 [[package]]
 name = "oneclient_cli"
-version = "2.16.0"
+version = "2.16.1"
 dependencies = [
  "anyhow",
  "cargo-packager-updater",
@@ -4835,8 +4878,9 @@ dependencies = [
 
 [[package]]
 name = "oneclient_cluster"
-version = "2.16.0"
+version = "2.16.1"
 dependencies = [
+ "async_zip",
  "bytes 1.12.1",
  "chrono",
  "image",
@@ -4855,11 +4899,12 @@ dependencies = [
  "tokio",
  "tracing",
  "trash",
+ "uuid 1.26.1",
 ]
 
 [[package]]
 name = "oneclient_common"
-version = "2.16.0"
+version = "2.16.1"
 dependencies = [
  "directories",
  "interfrost",
@@ -4872,7 +4917,7 @@ dependencies = [
 
 [[package]]
 name = "oneclient_content"
-version = "2.16.0"
+version = "2.16.1"
 dependencies = [
  "async-trait",
  "async_zip",
@@ -4901,7 +4946,7 @@ dependencies = [
 
 [[package]]
 name = "oneclient_core"
-version = "2.16.0"
+version = "2.16.1"
 dependencies = [
  "anyhow",
  "async-compression",
@@ -4969,7 +5014,7 @@ dependencies = [
 
 [[package]]
 name = "oneclient_db"
-version = "2.16.0"
+version = "2.16.1"
 dependencies = [
  "async-tempfile",
  "chrono",
@@ -4984,7 +5029,7 @@ dependencies = [
 
 [[package]]
 name = "oneclient_discord"
-version = "2.16.0"
+version = "2.16.1"
 dependencies = [
  "chrono",
  "discord-rich-presence",
@@ -4996,7 +5041,7 @@ dependencies = [
 
 [[package]]
 name = "oneclient_events"
-version = "2.16.0"
+version = "2.16.1"
 dependencies = [
  "thiserror 2.0.21",
  "tokio",
@@ -5006,7 +5051,7 @@ dependencies = [
 
 [[package]]
 name = "oneclient_java"
-version = "2.16.0"
+version = "2.16.1"
 dependencies = [
  "astral-tokio-tar",
  "async-tempfile",
@@ -5031,7 +5076,7 @@ dependencies = [
 
 [[package]]
 name = "oneclient_macro"
-version = "2.16.0"
+version = "2.16.1"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -5040,7 +5085,7 @@ dependencies = [
 
 [[package]]
 name = "oneclient_mc"
-version = "2.16.0"
+version = "2.16.1"
 dependencies = [
  "base64 0.23.1",
  "chrono",
@@ -5062,7 +5107,7 @@ dependencies = [
 
 [[package]]
 name = "oneclient_net"
-version = "2.16.0"
+version = "2.16.1"
 dependencies = [
  "arc-swap",
  "async-trait",
@@ -5085,7 +5130,7 @@ dependencies = [
 
 [[package]]
 name = "oneclient_polyplus"
-version = "2.16.0"
+version = "2.16.1"
 dependencies = [
  "async-tungstenite 0.35.0",
  "bytes 1.12.1",
@@ -5113,7 +5158,7 @@ dependencies = [
 
 [[package]]
 name = "oneclient_protocol"
-version = "2.16.0"
+version = "2.16.1"
 dependencies = [
  "anyhow",
  "directories",
@@ -5262,8 +5307,7 @@ checksum = "2ee67f1008b1ba2321834326597b8e186293b049a023cdef258527550b9935b4"
 [[package]]
 name = "pathgraph"
 version = "0.5.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "fa0339ec7da1cff07a80109738535e8a0e8bd3563a81b90e6fbe7343e89885bb"
+source = "git+https://github.com/Polyfrost/freya?rev=f3226e81115d31a3775293dda8b81b84ed0c3c9a#f3226e81115d31a3775293dda8b81b84ed0c3c9a"
 
 [[package]]
 name = "percent-encoding"
@@ -5492,8 +5536,26 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2f3a9f18d041e6d0e102a0a46750538147e5e8992d3b4873aaafee2520b00ce3"
 
 [[package]]
+name = "polyfrost-design"
+version = "0.1.0"
+source = "git+https://github.com/Polyfrost/polyfrost-design-system?rev=42d6174b573e005d00e13b2b12c2d4e7edfa0744#42d6174b573e005d00e13b2b12c2d4e7edfa0744"
+dependencies = [
+ "accesskit",
+ "freya-components",
+ "freya-core",
+ "freya-winit",
+ "gilrs",
+ "hidapi",
+ "miniz_oxide 0.8.9",
+ "mundy",
+ "serde",
+ "serde_json",
+ "torin",
+]
+
+[[package]]
 name = "polyio"
-version = "2.16.0"
+version = "2.16.1"
 dependencies = [
  "astral-tokio-tar",
  "async-compression",
@@ -5780,8 +5842,7 @@ checksum = "f8dcc9c7d52a811697d2151c701e0d08956f92b0e24136cf4cf27b57a6a0d9bf"
 [[package]]
 name = "ragnarok"
 version = "0.5.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "10d56484b3e3d6dcc4de70f57c62fe155aaf729ab4a2765f2bdf9dea965655bb"
+source = "git+https://github.com/Polyfrost/freya?rev=f3226e81115d31a3775293dda8b81b84ed0c3c9a#f3226e81115d31a3775293dda8b81b84ed0c3c9a"
 dependencies = [
  "euclid",
  "hashbrown 0.16.1",
@@ -6608,10 +6669,11 @@ dependencies = [
 
 [[package]]
 name = "serde_json"
-version = "1.0.151"
+version = "1.0.154"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c841b55ecdae098c80dcae9cf767f6f8a0c2cdb3416bbef72181df4d0fe73f14"
+checksum = "e7e9cc8b1b85264074fbcc02a88680c4096b1e47df8f739dceb03bf482f04bd6"
 dependencies = [
+ "foldhash 0.2.0",
  "indexmap",
  "itoa",
  "memchr",
@@ -7405,8 +7467,7 @@ dependencies = [
 [[package]]
 name = "tiny-cache"
 version = "0.5.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "09d37996ad696bdaddd8d111c7d41ea535f80f9dbdf23f17df10387e2db2014b"
+source = "git+https://github.com/Polyfrost/freya?rev=f3226e81115d31a3775293dda8b81b84ed0c3c9a#f3226e81115d31a3775293dda8b81b84ed0c3c9a"
 dependencies = [
  "rustc-hash",
  "smallvec",
@@ -7415,8 +7476,7 @@ dependencies = [
 [[package]]
 name = "tiny-diff"
 version = "0.5.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4cdf3342203c1e41a5a04e71629e99abb548a077feb570290473e75e28a23960"
+source = "git+https://github.com/Polyfrost/freya?rev=f3226e81115d31a3775293dda8b81b84ed0c3c9a#f3226e81115d31a3775293dda8b81b84ed0c3c9a"
 dependencies = [
  "hashbrown 0.16.1",
  "rustc-hash",
@@ -7425,8 +7485,7 @@ dependencies = [
 [[package]]
 name = "tiny-notify"
 version = "0.5.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ec5285e73e180e8fc40ad3e7ea2f0269ee7b3546678ca23e2f9f3d2a4db50ba6"
+source = "git+https://github.com/Polyfrost/freya?rev=f3226e81115d31a3775293dda8b81b84ed0c3c9a#f3226e81115d31a3775293dda8b81b84ed0c3c9a"
 
 [[package]]
 name = "tiny-skia"
@@ -7615,8 +7674,7 @@ checksum = "7d56353a2a665ad0f41a421187180aab746c8c325620617ad883a99a1cbe66d2"
 [[package]]
 name = "torin"
 version = "0.5.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7df0924fe98fb3afc38e072209a83222ec8f9e2b1aa5f145eb429b8ec7cd9448"
+source = "git+https://github.com/Polyfrost/freya?rev=f3226e81115d31a3775293dda8b81b84ed0c3c9a#f3226e81115d31a3775293dda8b81b84ed0c3c9a"
 dependencies = [
  "euclid",
  "hashbrown 0.16.1",
@@ -8060,6 +8118,12 @@ name = "vcpkg"
 version = "0.2.15"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "accd4ea62f7bb7a82fe23066fb0957d48ef677f6eeb8215f372f52e48bb32426"
+
+[[package]]
+name = "vec_map"
+version = "0.8.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f1bddf1187be692e79c5ffeab891132dfb0f236ed36a43c7ed39f1165ee20191"
 
 [[package]]
 name = "version_check"

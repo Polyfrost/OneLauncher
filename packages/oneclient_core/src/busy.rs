@@ -169,7 +169,7 @@ impl ExportSlot {
                 Ordering::Acquire,
             )
             .is_ok()
-            .then_some(Self)
+            .then(|| Self)
     }
 }
 
@@ -249,7 +249,7 @@ impl LaunchClaim {
         launching()
             .get_or_insert_default()
             .insert(cluster_id)
-            .then_some(Self(cluster_id))
+            .then(|| Self(cluster_id))
     }
 }
 
@@ -282,7 +282,7 @@ impl UpdateCheckClaim {
         update_checks()
             .get_or_insert_default()
             .insert(cluster_id)
-            .then_some(Self(cluster_id))
+            .then(|| Self(cluster_id))
     }
 }
 
@@ -383,9 +383,27 @@ mod tests {
         assert!(exporting(7));
         assert!(!exporting(8));
         assert!(ExportSlot::claim(8).is_none());
+        assert!(exporting(7));
         drop(first);
         assert!(!exporting(7));
         assert!(ExportSlot::claim(8).is_some());
+    }
+
+    #[test]
+    fn a_refused_claim_leaves_the_running_one_alone() {
+        let (done, finished) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let check = UpdateCheckClaim::take(61);
+            let launch = LaunchClaim::take(61);
+            let refused = UpdateCheckClaim::take(61).is_none() && LaunchClaim::take(61).is_none();
+            let kept = update_check_running(61) && is_launching(61);
+            drop((check, launch));
+            let _ = done.send(refused && kept);
+        });
+        assert_eq!(
+            finished.recv_timeout(std::time::Duration::from_secs(5)),
+            Ok(true)
+        );
     }
 
     #[test]

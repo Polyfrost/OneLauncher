@@ -35,15 +35,15 @@ impl QueryCapability for CachedImageQuery {
     }
 }
 
-/// Returns the url alongside the bytes callers key their image handle on it
-/// and a stale url with fresh bytes renders the wrong picture for a frame
+/// Returns the bytes with a key for the image handle. The url alone won't do: a stale url with
+/// fresh bytes renders the wrong picture for a frame, and one picture is cached in several sizes
 pub fn loaded_image(
     url: Option<&str>,
     query: &UseQuery<CachedImageQuery>,
 ) -> Option<(String, Bytes)> {
     let url = url?;
     let bytes = super::state::settled_or_loading(query)?;
-    Some((url.to_string(), bytes))
+    Some((format!("{url}#{}", bytes.len()), bytes))
 }
 
 pub fn use_cached_image(url: Option<String>, max_edge: u32) -> UseQuery<CachedImageQuery> {

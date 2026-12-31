@@ -102,7 +102,10 @@ impl Actions {
             let exported = off_ui({
                 let state = state.clone();
                 let dest = dest.clone();
-                let title = tf("oneclient.actions.share.exporting", &[&cluster.name]);
+                let title = tf(
+                    "oneclient.actions.share.exporting",
+                    &[&cluster.display_name()],
+                );
                 async move {
                     let session = GroupedProgressSession::start(&state.services.events, title);
                     let exported =
@@ -119,7 +122,7 @@ impl Actions {
             .await;
 
             match exported {
-                Ok(report) => actions.report_export(&cluster.name, &dest, &report),
+                Ok(report) => actions.report_export(&cluster.display_name(), &dest, &report),
                 Err(err) => actions.report_export_failure(&err.to_string()),
             }
         });
@@ -148,7 +151,6 @@ impl Actions {
         };
         let actions = self.clone();
         spawn_global(async move {
-            let _slot = slot;
             let Ok(state) = launcher::state() else { return };
 
             let cluster = match state.clusters.get(cluster_id).await {
@@ -161,7 +163,10 @@ impl Actions {
 
             let shared = off_ui({
                 let state = state.clone();
-                let title = tf("oneclient.actions.share.sharing", &[&cluster.name]);
+                let title = tf(
+                    "oneclient.actions.share.sharing",
+                    &[&cluster.display_name()],
+                );
                 async move {
                     let session = GroupedProgressSession::start(&state.services.events, title);
                     let shared = async {
@@ -214,10 +219,35 @@ impl Actions {
                 }
             })
             .await;
+            drop(slot);
 
             match shared {
-                Ok(shared) => actions.report_share(cluster_id, &cluster.name, &shared),
-                Err(err) => actions.report_share_failure(cluster_id, &err.to_string()),
+                Ok(shared) => actions.report_share(cluster_id, &cluster.display_name(), &shared),
+                Err(err) => {
+                    if matches!(err, LauncherError::SharingError(SharingError::ServiceOff)) {
+                        actions.set_service_off(true);
+                        actions.check_sharing_service();
+                    }
+                    actions.report_share_failure(cluster_id, &err.to_string());
+                }
+            }
+        });
+    }
+
+    pub fn check_sharing_service(&self) {
+        let actions = self.clone();
+        spawn_global(async move {
+            let on = off_ui(async move {
+                let state = launcher::state()?;
+                let store = sharing::default_store(state.auth.clone());
+                oneclient_core::LauncherResult::Ok(store.service_on().await?)
+            })
+            .await;
+            match on {
+                Ok(on) => actions.set_service_off(!on),
+                Err(err) => {
+                    tracing::info!(error = %err, "could not check whether sharing is switched on")
+                }
             }
         });
     }
@@ -366,7 +396,7 @@ impl Actions {
             .clusters
             .get(cluster_id)
             .await
-            .map(|cluster| cluster.name)
+            .map(|cluster| cluster.display_name())
             .unwrap_or_else(|_| t("oneclient.actions.share.this_instance").to_string());
 
         match update {

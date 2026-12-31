@@ -148,15 +148,13 @@ fn dialog(
     picked: State<Picked>,
     dispatch: crate::Actions,
 ) -> impl IntoElement {
-    rect()
+    crate::theme::glass::popup_panel(rect(), 16., colors::card())
         .vertical()
         .width(Size::px(DIALOG_W))
         .height(Size::Inner)
         .max_width(Size::window_percent(95.))
         .max_height(Size::window_percent(85.))
         .overflow(Overflow::Clip)
-        .corner_radius(rounded(16.))
-        .background(colors::card())
         .border(border_all_color(1., colors::component_border()))
         .shadow(Shadow::from((
             0.,
@@ -383,7 +381,6 @@ impl Component for OptionalModCard {
     fn render(&self) -> impl IntoElement {
         let icon_query = use_cached_image(self.entry.icon_url.clone(), 256);
         let icon = package_icon(&self.entry, &icon_query, ICON_SIZE);
-        let hovered = use_state(|| false);
 
         grid_card(
             &self.entry,
@@ -394,7 +391,6 @@ impl Component for OptionalModCard {
             false,
             None,
             None,
-            hovered,
         )
     }
 }

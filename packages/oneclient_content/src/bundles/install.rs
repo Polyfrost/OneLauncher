@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::time::Instant;
 
 use chrono::DateTime;
@@ -6,14 +7,16 @@ use oneclient_db::dao::applied_migration as migration_dao;
 use oneclient_db::dao::artifact as artifact_dao;
 use oneclient_db::dao::cluster_bisect as bisect_dao;
 use oneclient_db::dao::cluster_bundle as bundle_dao;
-use oneclient_db::models::{ClusterArtifactRow, ClusterRow};
 use oneclient_db::models::OverrideType;
+use oneclient_db::models::{ClusterArtifactRow, ClusterRow};
 
 use crate::bundles::error::BundleError;
 use crate::bundles::manager::BundlesManager;
 use crate::bundles::overrides;
 use crate::bundles::types::{BundleArchive, BundleFile, BundleFileKind, BundleManifest};
-use crate::bundles::updates::{FIRST_BUNDLE_INSTALL_BUDGET, prefetch_until};
+use crate::bundles::updates::{
+    FIRST_BUNDLE_INSTALL_BUDGET, follow_version_move, lookup_bundle_versions, prefetch_until,
+};
 use crate::ctx::ContentCtx;
 use crate::error::ContentError;
 use crate::error::ContentResult;
@@ -26,8 +29,10 @@ use crate::packages::store::{
 use crate::packages::types::{ExternalFile, LinkedArtifactInfo, VersionDetail};
 use oneclient_common::domain::{ContentType, GameLoader, ProviderId};
 use oneclient_events::{GroupedProgressChild, GroupedProgressSession, TaskCategory, TaskPhase};
+use oneclient_net::RequestError;
 
-fn is_base62(s: &str) -> bool {
+/// A provider release id, as opposed to a version label some bundle URLs carry
+pub fn is_base62(s: &str) -> bool {
     !s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric())
 }
 
@@ -138,15 +143,17 @@ pub async fn pending_bundle_choices(
         return Ok(Vec::new());
     };
     let loader = GameLoader::from_repr(cluster.mc_loader as u8).unwrap_or(GameLoader::Fabric);
+    let archives = bundles
+        .archives_for(ctx, &cluster.mc_version, loader)
+        .await?;
+    follow_version_move(&cluster, &archives, ctx).await?;
     let decided: std::collections::HashSet<String> =
         bundle_dao::list_bundle_choices(&ctx.db, cluster_id)
             .await?
             .into_iter()
             .map(|(name, _)| name)
             .collect();
-    Ok(bundles
-        .archives_for(ctx, &cluster.mc_version, loader)
-        .await?
+    Ok(archives
         .into_iter()
         .filter(|archive| {
             !archive.manifest.enabled
@@ -370,7 +377,7 @@ pub async fn install_package_from_bundle(
             let version =
                 resolve_bundle_version(*provider, project_id, version_id, sha1, ctx).await?;
 
-            let (artifact, _, _) = PackageStore::install_to_cluster_recording_link(
+            let (artifact, _, _) = PackageStore::install_to_cluster_inner(
                 *provider,
                 &project,
                 &version,
@@ -379,6 +386,7 @@ pub async fn install_package_from_bundle(
                 false,
                 old,
                 Some(&meta),
+                false,
                 child,
                 ctx,
             )
@@ -410,6 +418,9 @@ async fn resolve_bundle_version(
     sha1: &str,
     ctx: &ContentCtx,
 ) -> ContentResult<VersionDetail> {
+    if let Some(version) = local_bundle_version(provider, project_id, version_id, sha1, ctx).await {
+        return Ok(version);
+    }
     if is_base62(version_id) {
         return crate::packages::get_version_cached(ctx, provider, project_id, version_id).await;
     }
@@ -420,13 +431,9 @@ async fn resolve_bundle_version(
         && let Ok(version) =
             crate::packages::get_version_cached(ctx, provider, project_id, &release.version_id)
                 .await
-        && (version
+        && version
             .primary_file()
             .is_some_and(|file| !file.url.is_empty())
-            || matches!(
-                cached_copy(&release.hash, ctx).await,
-                Ok(CachedCopy::Intact(_))
-            ))
     {
         return Ok(version);
     }
@@ -436,15 +443,152 @@ async fn resolve_bundle_version(
     crate::packages::get_version_cached(ctx, provider, project_id, version_id).await
 }
 
+async fn local_bundle_version(
+    provider: ProviderId,
+    project_id: &str,
+    version_id: &str,
+    sha1: &str,
+    ctx: &ContentCtx,
+) -> Option<VersionDetail> {
+    if is_base62(version_id) {
+        return crate::packages::metadata_cache::cached_version_detail(
+            ctx, provider, project_id, version_id,
+        )
+        .await;
+    }
+    let release = artifact_dao::get_release_by_hash(&ctx.db, &polyio::normalize_hash(sha1))
+        .await
+        .ok()
+        .flatten()
+        .filter(|release| {
+            release.provider == provider as i64 && release.project_id == project_id
+        })?;
+    let version = crate::packages::metadata_cache::cached_version_detail(
+        ctx,
+        provider,
+        project_id,
+        &release.version_id,
+    )
+    .await?;
+    matches!(
+        cached_copy(&release.hash, ctx).await,
+        Ok(CachedCopy::Intact(_))
+    )
+    .then_some(version)
+}
+
+pub(crate) type BundleVersions = HashMap<String, Result<VersionDetail, String>>;
+
+fn worth_single_lookups(err: &ContentError) -> bool {
+    match err {
+        ContentError::Request(RequestError::DeserializeError { .. }) => true,
+        ContentError::Request(RequestError::HttpStatus { status, .. }) => {
+            (400..500).contains(status) && *status != 429
+        }
+        _ => false,
+    }
+}
+
+pub(crate) fn batch_key(provider: ProviderId, version_id: &str) -> String {
+    format!("{}:{version_id}", provider as i64)
+}
+
+pub(crate) async fn cached_bundle_version(
+    file: &BundleFile,
+    ctx: &ContentCtx,
+) -> Option<VersionDetail> {
+    let BundleFileKind::Managed {
+        provider,
+        project_id,
+        version_id,
+        sha1,
+    } = &file.kind
+    else {
+        return None;
+    };
+    local_bundle_version(*provider, project_id, version_id, sha1, ctx).await
+}
+
+#[tracing::instrument(level = "debug", skip_all, fields(files = files.len()))]
+pub(crate) async fn resolve_bundle_versions(
+    files: &[BundleFile],
+    ctx: &ContentCtx,
+) -> BundleVersions {
+    let mut out = BundleVersions::new();
+    let mut wanted: HashMap<ProviderId, Vec<String>> = HashMap::new();
+    for file in files {
+        let BundleFileKind::Managed {
+            provider,
+            version_id,
+            ..
+        } = &file.kind
+        else {
+            continue;
+        };
+        if !is_base62(version_id) || out.contains_key(&batch_key(*provider, version_id)) {
+            continue;
+        }
+        if let Some(version) = cached_bundle_version(file, ctx).await {
+            out.insert(batch_key(*provider, version_id), Ok(version));
+        } else {
+            wanted
+                .entry(*provider)
+                .or_default()
+                .push(version_id.clone());
+        }
+    }
+
+    for (provider, ids) in wanted {
+        let Ok(client) = ctx.providers.get(provider) else {
+            continue;
+        };
+        for chunk in ids.chunks(100) {
+            match client.get_versions(chunk, ctx).await {
+                Ok(found) => {
+                    for version in found {
+                        out.insert(batch_key(provider, &version.version_id), Ok(version));
+                    }
+                }
+                Err(err) => {
+                    tracing::warn!(%provider, files = chunk.len(), error = %format!("{err:#}"), "could not look up bundle versions in one request");
+                    if !worth_single_lookups(&err) {
+                        for id in chunk {
+                            out.insert(batch_key(provider, id), Err(format!("{err:#}")));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+async fn bundle_file_version(
+    provider: ProviderId,
+    project_id: &str,
+    version_id: &str,
+    sha1: &str,
+    batch: Option<&BundleVersions>,
+    ctx: &ContentCtx,
+) -> Result<VersionDetail, String> {
+    if let Some(version) = batch.and_then(|batch| batch.get(&batch_key(provider, version_id))) {
+        return version.clone();
+    }
+    resolve_bundle_version(provider, project_id, version_id, sha1, ctx)
+        .await
+        .map_err(|err| format!("{err:#}"))
+}
+
 /// Puts the file in the package cache without linking it to any cluster
 /// `install_package_from_bundle` then finds it there and needs no network
 #[tracing::instrument(level = "debug", skip_all, fields(package_id = %file.kind.package_id()))]
 pub(crate) async fn prefetch_bundle_file(
     file: &BundleFile,
+    batch: Option<&BundleVersions>,
     meta: Option<&DownloadMeta>,
     child: Option<&GroupedProgressChild>,
     ctx: &ContentCtx,
-) -> ContentResult<()> {
+) -> Result<(), String> {
     match &file.kind {
         BundleFileKind::Managed {
             provider,
@@ -460,14 +604,17 @@ pub(crate) async fn prefetch_bundle_file(
             )
             .await;
             let version =
-                resolve_bundle_version(*provider, project_id, version_id, sha1, ctx).await?;
+                bundle_file_version(*provider, project_id, version_id, sha1, batch, ctx).await?;
             PackageStore::download_and_cache(
                 *provider, &project, &version, false, meta, child, ctx,
             )
-            .await?;
+            .await
+            .map_err(|err| format!("{err:#}"))?;
         }
         BundleFileKind::External { file: ext, .. } => {
-            crate::packages::store::download_external(ext, false, meta, child, ctx).await?;
+            crate::packages::store::download_external(ext, false, meta, child, ctx)
+                .await
+                .map_err(|err| format!("{err:#}"))?;
         }
     }
     Ok(())
@@ -739,7 +886,7 @@ pub(crate) fn external_ids_by_sha1(
         .collect()
 }
 
-async fn adopt_external_ids(
+pub(crate) async fn adopt_external_ids(
     cluster_id: i64,
     archives: &[BundleArchive],
     ctx: &ContentCtx,
@@ -836,12 +983,13 @@ pub(crate) async fn outdated_user_copies(
     );
 
     let mut kept = std::collections::HashSet::new();
+    let mut shipped_by: Vec<(&BundleFile, Vec<&LinkedArtifactInfo>)> = Vec::new();
     for file in wanted {
         let BundleFileKind::Managed {
             provider,
             project_id,
             version_id,
-            sha1,
+            ..
         } = &file.kind
         else {
             continue;
@@ -863,13 +1011,34 @@ pub(crate) async fn outdated_user_copies(
             kept.extend(copies.iter().map(|copy| copy.hash.clone()));
             continue;
         }
+        shipped_by.push((file, copies));
+    }
 
-        let shipped = match resolve_bundle_version(*provider, project_id, version_id, sha1, ctx)
-            .await
+    let to_resolve: Vec<BundleFile> = shipped_by.iter().map(|(file, _)| (*file).clone()).collect();
+    let batch = resolve_bundle_versions(&to_resolve, ctx).await;
+    for (file, copies) in shipped_by {
+        let BundleFileKind::Managed {
+            provider,
+            project_id,
+            version_id,
+            sha1,
+        } = &file.kind
+        else {
+            continue;
+        };
+        let shipped = match bundle_file_version(
+            *provider,
+            project_id,
+            version_id,
+            sha1,
+            Some(&batch),
+            ctx,
+        )
+        .await
         {
             Ok(shipped) => shipped,
             Err(err) => {
-                tracing::warn!(cluster_id, project_id, error = %format!("{err:#}"), "could not read the shipped version, leaving the user's copy on");
+                tracing::warn!(cluster_id, project_id, error = %err, "could not read the shipped version, leaving the user's copy on");
                 kept.extend(copies.iter().map(|copy| copy.hash.clone()));
                 continue;
             }
@@ -1178,10 +1347,11 @@ pub(crate) async fn install_bundle_files(
         );
     }
 
+    let versions = &lookup_bundle_versions(&to_install, ctx);
     let Some(deadline) = deadline else {
         return futures_util::stream::iter(to_install.into_iter().map(|file| async move {
             let child = file_child(&file, progress);
-            prefetch_until(&file, meta, child.as_ref(), None, ctx).await;
+            prefetch_until(&file, Some(versions), meta, child.as_ref(), None, ctx).await;
             let result = link_file(
                 &file,
                 cluster_id,
@@ -1202,7 +1372,15 @@ pub(crate) async fn install_bundle_files(
 
     let fetched = futures_util::future::join_all(to_install.into_iter().map(|file| async move {
         let child = file_child(&file, progress);
-        let fetched = prefetch_until(&file, meta, child.as_ref(), Some(deadline), ctx).await;
+        let fetched = prefetch_until(
+            &file,
+            Some(versions),
+            meta,
+            child.as_ref(),
+            Some(deadline),
+            ctx,
+        )
+        .await;
         (file, child, fetched)
     }))
     .await;
@@ -1610,6 +1788,25 @@ pub async fn enabled_bundle_projects(
     Ok(projects)
 }
 
+/// The content type of a package the cluster's bundles offer
+pub async fn bundle_package_type(
+    cluster_id: i64,
+    package_id: &str,
+    bundles: &BundlesManager,
+    ctx: &ContentCtx,
+) -> ContentResult<Option<ContentType>> {
+    let cluster = PackageStore::get_cluster(cluster_id, ctx).await?;
+    let loader = GameLoader::from_repr(cluster.mc_loader as u8).unwrap_or(GameLoader::Vanilla);
+    let archives = bundles
+        .archives_for(ctx, &cluster.mc_version, loader)
+        .await?;
+    Ok(archives
+        .iter()
+        .flat_map(|archive| &archive.manifest.files)
+        .find(|file| file.kind.package_id() == package_id)
+        .map(BundleFile::content_type))
+}
+
 pub(crate) async fn bundle_cluster(
     cluster_id: i64,
     ctx: &ContentCtx,
@@ -1860,10 +2057,12 @@ pub async fn can_undo_artifact(
     added_at: &str,
     ctx: &ContentCtx,
 ) -> ContentResult<bool> {
-    Ok(artifact_dao::matches_manual_artifact_link(&ctx.db, cluster_id, hash, added_at).await?
-        && clusters_sharing_artifact(cluster_id, hash, ctx)
-            .await?
-            .is_none_or(|count| count <= 1))
+    Ok(
+        artifact_dao::matches_manual_artifact_link(&ctx.db, cluster_id, hash, added_at).await?
+            && clusters_sharing_artifact(cluster_id, hash, ctx)
+                .await?
+                .is_none_or(|count| count <= 1),
+    )
 }
 
 /// The caller holds the exclusive package mutation guard through planning and
@@ -1887,7 +2086,8 @@ pub async fn detach_undo_artifacts(
                 staged.stage(&cluster, &link, content_type, ctx).await?;
             }
             ContentResult::Ok(())
-        }.await;
+        }
+        .await;
         if let Err(err) = prepared {
             staged.rollback().await;
             return Err(err);
@@ -1974,7 +2174,7 @@ async fn global_sharing_scope(
     Ok(sharing.contains(&cluster_id).then_some(sharing))
 }
 
-async fn sharing_clusters(
+pub async fn sharing_clusters(
     cluster_id: i64,
     hash: &str,
     ctx: &ContentCtx,
@@ -2031,510 +2231,4 @@ pub async fn delete_artifact(cluster_id: i64, hash: &str, ctx: &ContentCtx) -> C
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::bundles::types::BundleFileType;
-    use oneclient_common::domain::ContentType;
-    use oneclient_db::models::ClusterBundleOverrideRow;
-
-    fn file(enabled: bool) -> BundleFile {
-        BundleFile {
-            enabled,
-            hidden: false,
-            path: "mods/example.jar".to_string(),
-            size: 1,
-            file_type: BundleFileType::Normal,
-            kind: BundleFileKind::External {
-                file: ExternalFile {
-                    name: "example.jar".to_string(),
-                    url: "https://example.invalid/example.jar".to_string(),
-                    sha1: "abc123".to_string(),
-                    size: 1,
-                    content_type: ContentType::Mod,
-                },
-                id: None,
-                meta: None,
-            },
-        }
-    }
-
-    fn manifest(name: &str, enabled: bool, files: Vec<BundleFile>) -> BundleManifest {
-        BundleManifest {
-            name: name.to_string(),
-            version_id: "1".to_string(),
-            category: String::new(),
-            mc_version: "1.21.1".to_string(),
-            loader: GameLoader::Fabric,
-            loader_version: "0.16.5".to_string(),
-            enabled,
-            java_version_override: None,
-            files,
-        }
-    }
-
-    fn named(name: &str, enabled: bool) -> BundleFile {
-        let mut file = file(enabled);
-        file.path = format!("mods/{name}.jar");
-        if let BundleFileKind::External { file: ext, .. } = &mut file.kind {
-            ext.name = format!("{name}.jar");
-            ext.sha1 = name.to_string();
-        }
-        file
-    }
-
-    #[test]
-    fn the_planned_bundle_files_follow_choices_and_overrides() {
-        let manifests = vec![
-            manifest(
-                "Core",
-                true,
-                vec![named("a", true), named("b", true), named("off", false)],
-            ),
-            manifest("Picked", false, vec![named("c", true)]),
-            manifest(
-                "Declined",
-                false,
-                vec![named("d", true), named("opted", false)],
-            ),
-        ];
-        let accepted: std::collections::HashSet<String> = ["Picked".to_string()].into();
-        let disabled_b = named("b", true).kind.package_id();
-        let opted = named("opted", false).kind.package_id();
-
-        let wanted = wanted_bundle_files(&manifests, &accepted, |bundle, package| {
-            if bundle == "Core" && package == disabled_b {
-                Some(OverrideType::Disabled)
-            } else if bundle == "Declined" && package == opted {
-                Some(OverrideType::Enabled)
-            } else {
-                None
-            }
-        });
-
-        let paths: Vec<&str> = wanted.iter().map(|file| file.path.as_str()).collect();
-        assert_eq!(paths, vec!["mods/a.jar", "mods/c.jar", "mods/opted.jar"]);
-    }
-
-    #[test]
-    fn override_none_falls_back_to_manifest_default() {
-        assert!(effective_enabled(&file(true), None));
-        assert!(!effective_enabled(&file(false), None));
-    }
-
-    #[test]
-    fn suppressing_overrides_win_over_enabled_manifest() {
-        assert!(!effective_enabled(
-            &file(true),
-            Some(OverrideType::Disabled)
-        ));
-        assert!(!effective_enabled(&file(true), Some(OverrideType::Removed)));
-    }
-
-    #[test]
-    fn enabled_override_wins_over_disabled_manifest() {
-        assert!(effective_enabled(&file(false), Some(OverrideType::Enabled)));
-    }
-
-    #[test]
-    fn enabled_override_round_trips_through_the_db_string() {
-        let parsed = OverrideType::parse(OverrideType::Enabled.as_str());
-        assert_eq!(parsed, Some(OverrideType::Enabled));
-    }
-
-    #[test]
-    fn unknown_override_string_is_ignored() {
-        assert_eq!(OverrideType::parse("something-new"), None);
-    }
-
-    fn row(bundle: &str, pid: &str, ty: OverrideType) -> ClusterBundleOverrideRow {
-        ClusterBundleOverrideRow {
-            id: 1,
-            cluster_id: 1,
-            bundle_name: bundle.to_string(),
-            package_id: pid.to_string(),
-            override_type: ty.as_str().to_string(),
-        }
-    }
-
-    #[test]
-    fn a_disable_with_no_override_behind_it_is_an_accident() {
-        assert!(!disable_was_deliberate(None));
-    }
-
-    #[test]
-    fn a_users_own_disable_is_respected() {
-        assert!(disable_was_deliberate(Some(OverrideType::Disabled)));
-        assert!(disable_was_deliberate(Some(OverrideType::Removed)));
-    }
-
-    #[test]
-    fn a_hidden_dependency_can_be_disabled_on_its_own() {
-        let file = BundleFile {
-            hidden: true,
-            ..file(true)
-        };
-
-        assert!(
-            disable_was_deliberate(Some(OverrideType::Disabled)),
-            "the hidden filter offers the toggle so the choice behind it has to outlive a launch"
-        );
-        assert!(!effective_enabled(&file, Some(OverrideType::Disabled)));
-    }
-
-    #[test]
-    fn an_opt_in_override_never_reads_as_a_disable() {
-        assert!(!disable_was_deliberate(Some(OverrideType::Enabled)));
-    }
-
-    #[test]
-    fn suppression_is_found_under_a_bundle_the_package_has_since_left() {
-        let rows = vec![row("Bundle B", "fabric-api", OverrideType::Disabled)];
-
-        assert_eq!(
-            find_override(&rows, "Bundle C", "fabric-api"),
-            None,
-            "the per-bundle question is still answered per bundle"
-        );
-        assert_eq!(
-            find_user_suppression(&rows, "fabric-api"),
-            Some(OverrideType::Disabled),
-            "the user's choice follows the package, not the bundle it was filed under"
-        );
-    }
-
-    #[test]
-    fn declining_a_bundle_does_not_suppress_its_mods_elsewhere() {
-        let rows = vec![
-            row("Declined", "skyblocker", OverrideType::Removed),
-            row("Old", "modmenu", OverrideType::Removed),
-        ];
-        let suppressors: Vec<_> = rows
-            .into_iter()
-            .filter(|o| survives_decline(o, &["Declined"].into(), &Default::default()))
-            .collect();
-
-        assert_eq!(find_user_suppression(&suppressors, "skyblocker"), None);
-        assert_eq!(
-            find_user_suppression(&suppressors, "modmenu"),
-            Some(OverrideType::Removed)
-        );
-    }
-
-    #[test]
-    fn removal_outranks_a_disable_filed_elsewhere() {
-        let rows = vec![
-            row("Bundle A", "yacl", OverrideType::Disabled),
-            row("Bundle B", "yacl", OverrideType::Removed),
-        ];
-
-        assert_eq!(
-            find_user_suppression(&rows, "yacl"),
-            Some(OverrideType::Removed)
-        );
-    }
-
-    #[test]
-    fn an_opt_in_is_not_an_objection() {
-        let rows = vec![
-            row("Bundle A", "sodium", OverrideType::Enabled),
-            row("Bundle B", "lithium", OverrideType::Disabled),
-        ];
-
-        assert_eq!(find_user_suppression(&rows, "sodium"), None);
-        assert_eq!(find_user_suppression(&rows, "unheard-of"), None);
-    }
-
-    #[test]
-    fn find_override_matches_on_bundle_and_package() {
-        let rows = vec![
-            row("Bundle A", "pkg-1", OverrideType::Enabled),
-            row("Bundle B", "pkg-2", OverrideType::Disabled),
-        ];
-        assert_eq!(
-            find_override(&rows, "Bundle A", "pkg-1"),
-            Some(OverrideType::Enabled)
-        );
-        assert_eq!(
-            find_override(&rows, "Bundle B", "pkg-2"),
-            Some(OverrideType::Disabled)
-        );
-        assert_eq!(find_override(&rows, "Bundle B", "pkg-1"), None);
-        assert_eq!(find_override(&rows, "Bundle A", "pkg-3"), None);
-    }
-
-    fn tracked(
-        bundle: &str,
-        pid: &str,
-        hash: &str,
-        enabled: bool,
-    ) -> oneclient_db::models::BundleTrackedArtifactRow {
-        oneclient_db::models::BundleTrackedArtifactRow {
-            cluster_id: 1,
-            hash: hash.to_string(),
-            cluster_file_name: format!("{pid}.jar"),
-            enabled: i64::from(enabled),
-            bundle_name: Some(bundle.to_string()),
-            bundle_version_id: Some("v1".to_string()),
-            package_id: Some(pid.to_string()),
-            installed_at: None,
-        }
-    }
-
-    #[test]
-    fn a_disable_on_a_mod_still_held_from_a_declined_bundle_survives() {
-        let declined = std::collections::HashSet::from(["SkyBlock"]);
-        let held =
-            std::collections::HashSet::from([("SkyBlock".to_string(), "skyhanni".to_string())]);
-
-        assert!(survives_decline(
-            &row("SkyBlock", "skyhanni", OverrideType::Disabled),
-            &declined,
-            &held
-        ));
-    }
-
-    #[test]
-    fn a_removal_filed_by_declining_a_bundle_is_still_dropped() {
-        let declined = std::collections::HashSet::from(["SkyBlock"]);
-        let held =
-            std::collections::HashSet::from([("SkyBlock".to_string(), "skyblocker".to_string())]);
-
-        assert!(
-            !survives_decline(
-                &row("SkyBlock", "skyblocker", OverrideType::Removed),
-                &declined,
-                &held
-            ),
-            "a hand-installed mod the declined bundle also lists must keep updating"
-        );
-    }
-
-    #[test]
-    fn a_disable_on_a_declined_bundle_mod_that_is_not_installed_is_dropped() {
-        let declined = std::collections::HashSet::from(["SkyBlock"]);
-
-        assert!(!survives_decline(
-            &row("SkyBlock", "skyhanni", OverrideType::Disabled),
-            &declined,
-            &std::collections::HashSet::new()
-        ));
-    }
-
-    #[test]
-    fn overrides_of_a_taken_bundle_are_untouched() {
-        let declined = std::collections::HashSet::from(["SkyBlock"]);
-        let none = std::collections::HashSet::new();
-
-        assert!(survives_decline(
-            &row("HUD", "modmenu", OverrideType::Disabled),
-            &declined,
-            &none
-        ));
-        assert!(survives_decline(
-            &row("HUD", "modmenu", OverrideType::Removed),
-            &declined,
-            &none
-        ));
-    }
-
-    #[test]
-    fn a_disable_left_on_a_mod_that_is_switched_on_is_stale() {
-        let stale = stale_disables(
-            &[tracked("SkyBlock", "skyhanni", "a", true)],
-            &[row("SkyBlock", "skyhanni", OverrideType::Disabled)],
-        );
-
-        assert_eq!(stale, [("SkyBlock".to_string(), "skyhanni".to_string())]);
-    }
-
-    #[test]
-    fn a_disable_on_a_mod_that_is_switched_off_is_kept() {
-        assert!(
-            stale_disables(
-                &[tracked("SkyBlock", "skyhanni", "a", false)],
-                &[row("SkyBlock", "skyhanni", OverrideType::Disabled)],
-            )
-            .is_empty()
-        );
-    }
-
-    #[test]
-    fn a_disable_is_kept_while_any_copy_of_the_package_is_switched_off() {
-        assert!(
-            stale_disables(
-                &[
-                    tracked("SkyBlock", "skyhanni", "a", true),
-                    tracked("SkyBlock", "skyhanni", "b", false),
-                ],
-                &[row("SkyBlock", "skyhanni", OverrideType::Disabled)],
-            )
-            .is_empty()
-        );
-    }
-
-    #[test]
-    fn only_disables_on_held_content_under_the_same_bundle_are_stale() {
-        assert!(
-            stale_disables(
-                &[tracked("HUD", "skyhanni", "a", true)],
-                &[
-                    row("SkyBlock", "skyhanni", OverrideType::Disabled),
-                    row("HUD", "skyhanni", OverrideType::Removed),
-                    row("HUD", "skyhanni", OverrideType::Enabled),
-                    row("HUD", "unheld", OverrideType::Disabled),
-                ],
-            )
-            .is_empty()
-        );
-    }
-
-    struct ServedByHash;
-
-    #[async_trait::async_trait]
-    impl crate::packages::PackageProvider for ServedByHash {
-        fn id(&self) -> ProviderId {
-            ProviderId::Modrinth
-        }
-        async fn search(
-            &self,
-            _: &crate::packages::SearchFilters,
-            _: &ContentCtx,
-        ) -> ContentResult<crate::packages::Page<crate::packages::ProjectSummary>> {
-            unreachable!()
-        }
-        async fn get_project(
-            &self,
-            _: &str,
-            _: &ContentCtx,
-        ) -> ContentResult<crate::packages::ProjectDetail> {
-            unreachable!()
-        }
-        async fn get_projects(
-            &self,
-            _: &[String],
-            _: &ContentCtx,
-        ) -> ContentResult<Vec<crate::packages::ProjectDetail>> {
-            unreachable!()
-        }
-        async fn list_versions(
-            &self,
-            _: &str,
-            _: Option<&str>,
-            _: Option<GameLoader>,
-            _: usize,
-            _: usize,
-            _: &ContentCtx,
-        ) -> ContentResult<crate::packages::Page<crate::packages::VersionSummary>> {
-            unreachable!()
-        }
-        async fn get_version(
-            &self,
-            _: &str,
-            _: &str,
-            _: &ContentCtx,
-        ) -> ContentResult<VersionDetail> {
-            unreachable!()
-        }
-        async fn get_versions(
-            &self,
-            _: &[String],
-            _: &ContentCtx,
-        ) -> ContentResult<Vec<VersionDetail>> {
-            unreachable!()
-        }
-        async fn lookup_versions(
-            &self,
-            identities: &[crate::packages::FileIdentity],
-            _: &ContentCtx,
-        ) -> ContentResult<crate::packages::VersionLookup> {
-            Ok(identities
-                .iter()
-                .map(|identity| {
-                    let version = VersionDetail {
-                        version_id: "served".to_string(),
-                        project_id: "project".to_string(),
-                        name: String::new(),
-                        version_number: String::new(),
-                        changelog: None,
-                        game_versions: Vec::new(),
-                        loaders: Vec::new(),
-                        published: chrono::Utc::now(),
-                        downloads: 0,
-                        files: vec![crate::packages::VersionFile {
-                            sha1: identity.sha1.clone(),
-                            url: "https://example.invalid/managed.jar".to_string(),
-                            file_name: "managed.jar".to_string(),
-                            primary: true,
-                            size: 1,
-                            fingerprint: None,
-                        }],
-                        dependencies: Vec::new(),
-                    };
-                    (identity.sha1.clone(), version)
-                })
-                .collect())
-        }
-        async fn latest_for_game_version(
-            &self,
-            _: &[crate::packages::InstalledPackage],
-            _: &str,
-            _: GameLoader,
-            _: &ContentCtx,
-        ) -> ContentResult<std::collections::HashMap<String, VersionDetail>> {
-            unreachable!()
-        }
-    }
-
-    #[tokio::test]
-    async fn a_damaged_cached_copy_resolves_to_a_downloadable_version() {
-        let dir = polyio::tempdir().await.unwrap();
-        let mut providers = crate::packages::PackageProviderRegistry::new();
-        providers.register(std::sync::Arc::new(ServedByHash));
-        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
-        let ctx = ContentCtx::new(
-            oneclient_db::connect(dir.dir_path().join("test.db"))
-                .await
-                .unwrap(),
-            oneclient_net::RequestClient::new(oneclient_net::NetConfig::default()).unwrap(),
-            oneclient_events::EventBus::new(tx),
-            providers,
-            Default::default(),
-        );
-        let sha1 = polyio::sha1_bytes(b"the real jar");
-        let damaged = dir.dir_path().join("managed.jar");
-        tokio::fs::write(&damaged, b"not the real jar")
-            .await
-            .unwrap();
-        artifact_dao::insert_artifact(
-            &ctx.db,
-            &sha1,
-            ContentType::Mod as i64,
-            &damaged.to_string_lossy(),
-            "managed.jar",
-            Some(1),
-        )
-        .await
-        .unwrap();
-        artifact_dao::upsert_provider_release(
-            &ctx.db,
-            ProviderId::Modrinth as i64,
-            "project",
-            "cached",
-            &sha1,
-            "",
-            "",
-            None,
-            "[]",
-            "[]",
-        )
-        .await
-        .unwrap();
-
-        let version =
-            resolve_bundle_version(ProviderId::Modrinth, "project", "1.0.0+mc", &sha1, &ctx)
-                .await
-                .unwrap();
-
-        assert!(!version.primary_file().unwrap().url.is_empty());
-    }
-}
+mod tests;

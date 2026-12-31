@@ -576,6 +576,8 @@ pub(super) async fn run(
                 .into_iter()
                 .map(|file| (dunce::canonicalize(&file).unwrap_or(file), kind))
                 .collect();
+            // Keeps Undo from removing something these files need while they are added
+            let _mutation = oneclient_content::packages::package_mutation_guard().await;
             let report = PackageStore::import_local_files(&files, cluster.id, &ctx).await?;
             let mut deferred = false;
             for row in &report.imported {
@@ -587,6 +589,9 @@ pub(super) async fn run(
             clusters_changed(state);
             for row in &report.imported {
                 out.line(format!("Added {}", bold(&row.file_name)));
+            }
+            if report.filed_as_packs > 0 {
+                out.line(dim("Packs were added as packs, not mods"));
             }
             for (path, err) in &report.failed {
                 out.error(format!(

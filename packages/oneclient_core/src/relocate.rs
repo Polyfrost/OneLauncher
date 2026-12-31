@@ -27,6 +27,7 @@ struct InProgress;
 impl InProgress {
     fn begin() -> Self {
         IN_PROGRESS.store(true, Ordering::SeqCst);
+        crate::images::wait_for_deletion();
         Self
     }
 }
@@ -464,6 +465,7 @@ fn config_owned_names(dir: &Path) -> Vec<OsString> {
             paths::auth_file(),
             paths::logs_dir(),
             paths::app_icon_dir(),
+            paths::shader_cache_dir(),
             paths::ipc_socket(),
             paths::ipc_lock(),
         ]

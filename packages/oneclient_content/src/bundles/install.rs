@@ -2004,9 +2004,7 @@ async fn missing_bundle_mods(
     missing.lost = absent.lost;
 
     let mut mods = PackageStore::list_linked_artifacts(cluster_id, ctx).await?;
-    mods.retain(|link| {
-        link.content_type == ContentType::Mod && !lost.contains(link.hash.as_str())
-    });
+    mods.retain(|link| link.content_type == ContentType::Mod && !lost.contains(link.hash.as_str()));
     if !mods.iter().any(|link| link.enabled) {
         missing.blocks_launch = !absent.switched_off;
         return Ok(missing);

@@ -16,7 +16,8 @@ use oneclient_content::bundles::{
 };
 use oneclient_core::LauncherState;
 use oneclient_core::clusters::{
-    ClusterKind, ClusterUpdate, CreateClusterOptions, set_loader_update_policy, set_loader_version,
+    ClusterKind, ClusterUpdate, CreateClusterOptions, DirTarget, set_loader_update_policy,
+    set_loader_version,
 };
 use oneclient_db::dao::cluster::ClusterMigration;
 use oneclient_db::dao::{
@@ -3982,6 +3983,17 @@ async fn launch_blocked(state: &LauncherState, cluster_id: i64, budget_ms: u64) 
     content_missing(state, cluster_id).await
 }
 
+async fn cluster_in_own_shared_folder(state: &LauncherState, name: &str) -> i64 {
+    let cluster_id = named_cluster(state, name, ClusterKind::OneClient).await;
+    let group = state.clusters.create_shared_group(name).await.unwrap();
+    state
+        .clusters
+        .set_dir_target(cluster_id, &DirTarget::Shared(Some(group)), false)
+        .await
+        .unwrap();
+    cluster_id
+}
+
 async fn sync_mods(
     state: &LauncherState,
     cluster_id: i64,
@@ -4024,7 +4036,7 @@ async fn a_failed_library_the_player_put_in_the_mods_folder_does_not_block_the_l
     let (autotext, _) = served_mod("handtext", &["handlib"], None).await;
     let (lib, _) = served_mod("handlib", &[], None).await;
     seed_bundle_with_pack(&state, manifest(vec![autotext, failing(library(lib))])).await;
-    let cluster_id = named_cluster(&state, "Hand added library", ClusterKind::OneClient).await;
+    let cluster_id = cluster_in_own_shared_folder(&state, "Hand added library").await;
     assert!(launch_blocked(&state, cluster_id, 30_000).await);
     assert!(sync_mods(&state, cluster_id, false).await.blocks_launch);
 
@@ -4041,7 +4053,7 @@ async fn an_installed_library_whose_cached_file_is_gone_blocks_the_launch() {
     let (autotext, _) = served_mod("losttext", &["lostlib"], None).await;
     let (lib, lib_sha1) = served_mod("lostlib", &[], None).await;
     seed_bundle_with_pack(&state, manifest(vec![autotext, library(lib)])).await;
-    let cluster_id = named_cluster(&state, "Lost library", ClusterKind::OneClient).await;
+    let cluster_id = cluster_in_own_shared_folder(&state, "Lost library").await;
     assert!(!launch_blocked(&state, cluster_id, 30_000).await);
     assert!(!sync_mods(&state, cluster_id, false).await.blocks_launch);
 

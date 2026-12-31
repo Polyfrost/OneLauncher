@@ -745,7 +745,7 @@ impl JavaService {
                 found: major,
             });
         }
-        if expected_major.is_some() && platform::too_narrow_for_host(&info.os_arch) {
+        if platform::too_narrow_for_host(&info.os_arch) {
             return Err(JavaError::ThirtyTwoBit {
                 path: executable.display().to_string(),
             });

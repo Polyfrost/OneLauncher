@@ -133,7 +133,7 @@ pub fn runs_natively(os_arch: &str) -> bool {
 }
 
 /// A native-arch Java cannot load the game's emulated-only natives and a 32-bit
-/// one on a 64-bit host cannot reserve the game's heap. Any other runtime runs
+/// one on a 64-bit host cannot reserve the default heap. Any other runtime runs
 /// it, so an explicit pin is honored and the native preference stays with auto
 /// selection
 #[must_use]

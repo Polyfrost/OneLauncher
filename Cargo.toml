@@ -159,7 +159,7 @@ freya-testing = "0.5.4"
 freya-winit = "0.5.4"
 freya-skia-safe = "=0.104.0" # draws the plusrenderer player model
 polyfrost-design = {git = "https://github.com/Polyfrost/polyfrost-design-system", rev = "42d6174b573e005d00e13b2b12c2d4e7edfa0744", features = ["freya-0_5", "gilrs", "hid", "os-prefs", "share-codes"]}
-plusrenderer = {git = "https://github.com/Polyfrost/plusrenderer", tag = "v1.3.2"}
+plusrenderer = {git = "https://github.com/Polyfrost/plusrenderer", tag = "v1.4.0"}
 image = {version = "=0.25.10", default-features = false, features = ["png", "jpeg", "ico"]}
 
 # Proc macros are dylibs rustc loads during the build, and stripping them with

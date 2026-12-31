@@ -1135,7 +1135,9 @@ mod tests {
     fn custom_flags_newer_than_the_java_are_dropped() {
         assert!(!flag_supported("-XX:+UseCompactObjectHeaders", 21));
         assert!(!flag_supported("-XX:-UseCompactObjectHeaders", 23));
-        assert!(!flag_supported("-XX:+UseCompactObjectHeaders", 25));
+        for major in [24, 25, 26] {
+            assert!(!flag_supported("-XX:+UseCompactObjectHeaders", major));
+        }
         assert!(flag_supported("-XX:+UseCompactObjectHeaders", 27));
         assert!(!flag_supported("-XX:+ZGenerational", 17));
         assert!(flag_supported("-XX:+ZGenerational", 21));

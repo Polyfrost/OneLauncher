@@ -4092,6 +4092,133 @@ async fn a_copy_still_in_the_mods_folder_stands_in_for_a_lost_cached_file() {
 }
 
 #[tokio::test]
+async fn a_switched_off_duplicate_does_not_stand_in_for_a_lost_cached_file() {
+    let state = oneclient_core::dev::ephemeral_state().await.unwrap();
+    let (iris, _) = served_mod("iris", &["sodium"], None).await;
+    let (sodium, old_sha1) = served_mod("sodium", &[], None).await;
+    seed_bundle_with_pack(&state, manifest(vec![iris, sodium])).await;
+    let cluster_id = untouched_cluster(&state).await;
+    assert!(!launch_blocked(&state, cluster_id, 30_000).await);
+    let ctx = state.services.content();
+    let new_sha1 = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee";
+    artifact_dao::insert_artifact(
+        &state.services.db,
+        new_sha1,
+        ContentType::Mod as i64,
+        "artifacts/sodium-new.jar",
+        "sodium-new.jar",
+        Some(1),
+    )
+    .await
+    .unwrap();
+    artifact_dao::link_cluster_artifact(&state.services.db, cluster_id, new_sha1, "sodium-new.jar")
+        .await
+        .unwrap();
+    for (version, hash, published) in [
+        ("1", old_sha1.as_str(), "2026-01-01T00:00:00Z"),
+        ("2", new_sha1, "2026-02-01T00:00:00Z"),
+    ] {
+        artifact_dao::upsert_provider_release(
+            &state.services.db,
+            ProviderId::CurseForge as i64,
+            "394468",
+            version,
+            hash,
+            "Sodium",
+            version,
+            Some(published),
+            MC_VERSION,
+            "fabric",
+        )
+        .await
+        .unwrap();
+    }
+    let switched_off = oneclient_content::packages::reconcile_duplicate_activity(cluster_id, &ctx)
+        .await
+        .unwrap();
+    assert_eq!(switched_off, [old_sha1]);
+
+    let missing = bundle_content_missing_after_sync(
+        cluster_id,
+        state.bundles.as_ref(),
+        ReadJars::default(),
+        &std::collections::HashMap::from([(new_sha1.to_string(), None)]),
+        &ctx,
+    )
+    .await
+    .unwrap();
+
+    assert!(missing.blocks_launch);
+    assert_eq!(missing.required, ["sodium"]);
+}
+
+#[tokio::test]
+async fn a_switched_off_user_copy_does_not_stand_in_for_a_failed_download() {
+    let state = oneclient_core::dev::ephemeral_state().await.unwrap();
+    let (iris, _) = served_mod("iris", &["sodium"], None).await;
+    let (own_sodium, own_sha1) = served_mod("sodium", &[], None).await;
+    seed_bundle_with_pack(&state, manifest(vec![iris.clone(), own_sodium])).await;
+    let cluster_id = untouched_cluster(&state).await;
+    assert!(!launch_blocked(&state, cluster_id, 30_000).await);
+    let ctx = state.services.content();
+    bundle_dao::clear_bundle_tracking(&state.services.db, cluster_id, &own_sha1)
+        .await
+        .unwrap();
+    artifact_dao::upsert_provider_release(
+        &state.services.db,
+        ProviderId::Modrinth as i64,
+        PROJECT_ID,
+        "own",
+        &own_sha1,
+        "Sodium",
+        "1.0.0",
+        None,
+        MC_VERSION,
+        "fabric",
+    )
+    .await
+    .unwrap();
+    oneclient_content::bundles::set_artifact_enabled_to(cluster_id, &own_sha1, false, &ctx)
+        .await
+        .unwrap();
+    seed_bundle_with_pack(&state, manifest(vec![iris, managed_file(true)])).await;
+
+    let missing = bundle_content_missing(cluster_id, state.bundles.as_ref(), &ctx)
+        .await
+        .unwrap();
+
+    assert!(missing.blocks_launch);
+    assert_eq!(missing.required, ["sodium"]);
+}
+
+#[tokio::test]
+async fn a_switched_off_mod_does_not_excuse_losing_the_last_enabled_one() {
+    let state = oneclient_core::dev::ephemeral_state().await.unwrap();
+    let (iris, iris_sha1) = served_mod("iris", &[], None).await;
+    let (zoom, zoom_sha1) = served_mod("zoom", &[], None).await;
+    seed_bundle_with_pack(&state, manifest(vec![iris, zoom])).await;
+    let cluster_id = untouched_cluster(&state).await;
+    assert!(!launch_blocked(&state, cluster_id, 30_000).await);
+    let ctx = state.services.content();
+    oneclient_content::bundles::set_artifact_enabled_to(cluster_id, &zoom_sha1, false, &ctx)
+        .await
+        .unwrap();
+
+    let missing = bundle_content_missing_after_sync(
+        cluster_id,
+        state.bundles.as_ref(),
+        ReadJars::default(),
+        &HashMap::from([(iris_sha1, None)]),
+        &ctx,
+    )
+    .await
+    .unwrap();
+
+    assert!(missing.blocks_launch);
+    assert_eq!(missing.lost, ["iris.jar"]);
+}
+
+#[tokio::test]
 async fn a_bundle_mod_whose_dependency_failed_to_download_keeps_the_game_from_starting() {
     let state = oneclient_core::dev::ephemeral_state().await.unwrap();
     let (autotext, autotext_sha1) =

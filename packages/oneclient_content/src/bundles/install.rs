@@ -1484,7 +1484,7 @@ impl PresentContent {
     /// Leaves the `gone` hashes out, as if they were never installed
     async fn load_except(
         cluster_id: i64,
-        gone: &std::collections::HashSet<&str>,
+        gone: &std::collections::HashSet<String>,
         ctx: &ContentCtx,
     ) -> ContentResult<Self> {
         Self::load_with(cluster_id, &std::collections::HashSet::new(), gone, ctx).await
@@ -1493,13 +1493,13 @@ impl PresentContent {
     async fn load_with(
         cluster_id: i64,
         outdated: &std::collections::HashSet<String>,
-        gone: &std::collections::HashSet<&str>,
+        gone: &std::collections::HashSet<String>,
         ctx: &ContentCtx,
     ) -> ContentResult<Self> {
         let mut linked = PackageStore::list_linked_artifacts(cluster_id, ctx).await?;
-        linked.retain(|info| !gone.contains(info.hash.as_str()));
+        linked.retain(|info| !gone.contains(&info.hash));
         let mut tracked = bundle_dao::list_bundle_tracked(&ctx.db, cluster_id).await?;
-        tracked.retain(|row| !gone.contains(row.hash.as_str()));
+        tracked.retain(|row| !gone.contains(&row.hash));
         let tracked_hashes: std::collections::HashSet<&str> =
             tracked.iter().map(|row| row.hash.as_str()).collect();
 
@@ -1991,11 +1991,27 @@ async fn missing_bundle_mods(
     if bisect_dao::is_active(&ctx.db, cluster_id).await? {
         return Ok(missing);
     }
-    let lost: std::collections::HashSet<&str> = uncached
+    let mut mods = PackageStore::list_linked_artifacts(cluster_id, ctx).await?;
+    mods.retain(|link| link.content_type == ContentType::Mod);
+    let mut lost: std::collections::HashSet<String> = uncached
         .iter()
         .filter(|(_, kept)| kept.is_none())
-        .map(|(hash, _)| hash.as_str())
+        .map(|(hash, _)| hash.clone())
         .collect();
+    let switched_off_duplicates: Vec<String> = mods
+        .iter()
+        .filter(|link| {
+            !link.enabled
+                && link.project_id.is_some()
+                && mods.iter().any(|other| {
+                    lost.contains(&other.hash)
+                        && other.provider == link.provider
+                        && other.project_id == link.project_id
+                })
+        })
+        .map(|link| link.hash.clone())
+        .collect();
+    lost.extend(switched_off_duplicates);
     let absent = absent_bundle_mods(cluster_id, archives, &lost, ctx).await?;
     if absent.wanted.is_empty() && absent.lost.is_empty() {
         return Ok(missing);
@@ -2003,10 +2019,16 @@ async fn missing_bundle_mods(
     missing.names = absent.wanted;
     missing.lost = absent.lost;
 
-    let mut mods = PackageStore::list_linked_artifacts(cluster_id, ctx).await?;
-    mods.retain(|link| link.content_type == ContentType::Mod && !lost.contains(link.hash.as_str()));
+    mods.retain(|link| {
+        !lost.contains(&link.hash)
+            && (link.enabled
+                || !link
+                    .project_id
+                    .as_ref()
+                    .is_some_and(|id| absent.package_ids.contains(id)))
+    });
     if !mods.iter().any(|link| link.enabled) {
-        missing.blocks_launch = !absent.switched_off;
+        missing.blocks_launch = !absent.switched_off || !missing.lost.is_empty();
         return Ok(missing);
     }
 
@@ -2042,6 +2064,7 @@ async fn missing_bundle_mods(
 struct AbsentBundleMods {
     wanted: Vec<String>,
     lost: Vec<String>,
+    package_ids: std::collections::HashSet<String>,
     hidden_wanted: bool,
     turned_down: bool,
     switched_off: bool,
@@ -2050,7 +2073,7 @@ struct AbsentBundleMods {
 async fn absent_bundle_mods(
     cluster_id: i64,
     archives: &[BundleArchive],
-    lost: &std::collections::HashSet<&str>,
+    lost: &std::collections::HashSet<String>,
     ctx: &ContentCtx,
 ) -> ContentResult<AbsentBundleMods> {
     let accepted = accepted_bundles(cluster_id, ctx).await?;
@@ -2090,6 +2113,7 @@ async fn absent_bundle_mods(
                 if !names.contains(&name) {
                     names.push(name);
                 }
+                absent.package_ids.insert(package_id);
             }
         }
     }

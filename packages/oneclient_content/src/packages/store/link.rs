@@ -193,7 +193,10 @@ pub(super) async fn session_owns(cluster: &ClusterRow, db: &DbPool) -> bool {
         .await
         .is_some_and(|session| session.cluster_id == cluster.id);
 
-    if !owned || !cluster.is_isolated() {
+    // A shared folder drops its manifest when the game exits. An own folder keeps it
+    let own_folder =
+        cluster.is_isolated() || paths::cluster_uses_dedicated_dir(&cluster.folder_name);
+    if !owned || !own_folder {
         return owned;
     }
 

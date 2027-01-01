@@ -7,13 +7,20 @@
   "pixel_icons": true,
   "colors": {
     "light": true,
-    "page": "#E8EDFF",
-    "page_elevated": "#DCE2F9",
-    "card": "#F5F8FF",
-    "component": "#D0D7F3",
-    "border": "#A3A3A34D",
-    "text": "#000000",
-    "text_secondary": "#4E5661",
-    "accent": "#2B4BFF"
+    "page": "#D0D7F3",
+    "page_elevated": "#C8CFEB",
+    "card": "#E2E6F8",
+    "component": "#E8EBF9",
+    "border": "#1B22361A",
+    "text": "#1B2236",
+    "text_secondary": "#3D4560",
+    "accent": "#405DFF",
+    "danger": "#971A1E",
+    "success": "#005932",
+    "warning": "#6C4500",
+    "info": "#005375",
+    "border_control": "#1B22368C",
+    "on_accent": "#FFFFFF",
+    "focus_ring": "#000000"
   }
 }

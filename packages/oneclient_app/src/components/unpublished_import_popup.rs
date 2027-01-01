@@ -7,7 +7,7 @@ use crate::components::{
 use crate::hooks::{use_dispatch, use_notifications_snapshot};
 use crate::i18n::{t, tf};
 use crate::notifications::{UnpublishedImport, UnpublishedInstance};
-use crate::theme::{colors, rounded, text_size};
+use crate::theme::{colors, text_size};
 use crate::ui::border_all_color;
 use crate::utils::count_label;
 
@@ -132,14 +132,12 @@ fn dialog(
         t("oneclient.components.unpublished_import.import_anyway")
     };
 
-    rect()
+    crate::theme::glass::popup_panel(rect(), 16., colors::card())
         .vertical()
         .width(Size::px(DIALOG_W))
         .max_width(Size::window_percent(95.))
         .spacing(SECTION_GAP)
         .padding(Gaps::new_all(DIALOG_PAD))
-        .corner_radius(rounded(16.))
-        .background(colors::card())
         .border(border_all_color(1., colors::component_border()))
         .shadow(Shadow::from((
             0.,

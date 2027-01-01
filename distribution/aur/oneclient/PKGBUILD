@@ -16,6 +16,7 @@ depends=(
   'libxkbcommon'
   'wayland'
   'dbus'
+  'systemd-libs'
 )
 makedepends=(
   'rust'

@@ -50,7 +50,8 @@ impl Component for OnboardingSummary {
         let items = loaded.unwrap_or_default();
         let selected = selected_state.read().clone();
         let language = selection.language.read().clone();
-        let reduce_motion = *selection.reduce_motion.read();
+        let system_reduced = crate::motion::use_system_reduced_motion();
+        let reduce_motion = *selection.reduce_motion.read() || system_reduced;
         let account_name = try_default_account(&account_query)
             .map(|account| account.username.clone())
             .unwrap_or_else(|| t("oneclient.onboarding.summary.not_signed_in").to_string());

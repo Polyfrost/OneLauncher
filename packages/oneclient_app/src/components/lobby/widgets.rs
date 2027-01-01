@@ -3,7 +3,7 @@ use oneclient_polyplus::party::Party;
 use uuid::Uuid;
 
 use super::{sorted_members, use_lobby, use_my_uuid};
-use crate::components::Avatar;
+use crate::components::{Avatar, Pressable};
 use crate::hooks::use_dispatch;
 use crate::i18n::{t, tf};
 use crate::theme::{colors, rounded, text_size};
@@ -49,28 +49,30 @@ impl Component for LobbyHeroChip {
             count => tf("oneclient.components.lobby.hero.friends", &[&count]),
         };
 
-        rect()
-            .horizontal()
-            .cross_align(Alignment::Center)
-            .spacing(8.)
-            .margin(Gaps::new(10., 0., 0., 0.))
-            .padding(Gaps::new(3., 12., 3., 3.))
-            .corner_radius(rounded(8.))
-            .background(colors::shade().with_a(if *hovered.read() { 170 } else { 110 }))
-            .border(border_all_color(1., colors::component_border_hover()))
-            .cursor(CursorIcon::Pointer)
-            .a11y_role(AccessibilityRole::Button)
-            .on_pointer_enter(move |_| hovered.set(true))
-            .on_pointer_leave(move |_| hovered.set(false))
-            .on_press(move |_| dispatch.show_party())
-            .child(avatar_stack(&party, me, 4, 20., Color::TRANSPARENT))
-            .child(
-                label()
-                    .text(text)
-                    .font_size(text_size(12.))
-                    .font_weight(FontWeight::MEDIUM)
-                    .color(colors::on_media()),
-            )
-            .into_element()
+        Pressable::new(
+            rect()
+                .horizontal()
+                .cross_align(Alignment::Center)
+                .spacing(8.)
+                .margin(Gaps::new(10., 0., 0., 0.))
+                .padding(Gaps::new(3., 12., 3., 3.))
+                .corner_radius(rounded(8.))
+                .background(colors::shade().with_a(if *hovered.read() { 170 } else { 110 }))
+                .border(border_all_color(1., colors::component_border_hover()))
+                .cursor(CursorIcon::Pointer)
+                .a11y_role(AccessibilityRole::Button)
+                .on_pointer_enter(move |_| hovered.set(true))
+                .on_pointer_leave(move |_| hovered.set(false))
+                .on_press(move |_| dispatch.show_party())
+                .child(avatar_stack(&party, me, 4, 20., Color::TRANSPARENT))
+                .child(
+                    label()
+                        .text(text)
+                        .font_size(text_size(12.))
+                        .font_weight(FontWeight::MEDIUM)
+                        .color(colors::on_media()),
+                ),
+        )
+        .into_element()
     }
 }

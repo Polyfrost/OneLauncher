@@ -4,14 +4,15 @@ use freya::engine::prelude::{Paint, SamplingOptions, SkData, SkImage, SkRect};
 use freya::prelude::*;
 use freya::query::QueryStateData;
 use freya::router::*;
+use freya_core::integration::ACCESSIBILITY_ROOT_ID;
 use skia_safe::canvas::SrcRectConstraint;
 use skia_safe::sampling_options::CubicResampler;
 
 use crate::Route;
 use crate::components::Button;
 use crate::components::{
-    ART_PREVIEW_EDGE, AppNavbar, CodeBlock, CrashDialog, DynamicArt, FileDropOverlay, Icon,
-    IconType, OverlayPopup, accept_drop, copy_button, use_provide_home_stack, use_provide_lobby,
+    ART_PREVIEW_EDGE, AppNavbar, CodeBlock, CrashDialog, DynamicArt, FileDropOverlay, HomeStack,
+    Icon, IconType, OverlayPopup, accept_drop, copy_button, use_provide_lobby,
 };
 use crate::i18n::{t, tf};
 use crate::layout::AnimatedAppOutlet;
@@ -44,7 +45,31 @@ impl Component for AppShell {
         let active_cluster = use_state(|| None::<ClusterId>);
         use_provide_active_cluster(ActiveClusterState(active_cluster));
         use_provide_lobby();
-        use_provide_home_stack();
+        let home_stack = use_hook(consume_context::<HomeStack>);
+        super::ArtworkBrand::provide();
+        let list_wheel = crate::components::PageWheelInput::provide();
+        let route = use_route::<Route>();
+        let page = super::workspace_dialog::use_page_for_route(&route);
+        let fullscreen = use_state(|| 0f32);
+        use_provide_context(|| super::DisplayedWorkspace(fullscreen));
+        let primary_list = match &route {
+            Route::Browser {
+                in_instance: false, ..
+            } => Some(crate::components::PrimaryList::Browse),
+            Route::Wardrobe {} => Some(crate::components::PrimaryList::Wardrobe),
+            _ => None,
+        };
+        let window = Platform::get().current_window();
+        let scale = window.scale_factor;
+        let focused_id = window.focused_accessibility_id;
+        let wheel_claims = crate::hooks::use_overlay_claims();
+        let key_claims = wheel_claims.clone();
+        let at_home = matches!(route, Route::Home {});
+        let on_page_key = move |event: Event<KeyboardEventData>| {
+            home_stack.handle_page_key(&event, !at_home || key_claims.any());
+        };
+        let on_root_page_key = on_page_key.clone();
+        use_side_effect_with_deps(&page, move |_| list_wheel.clear());
 
         let browser_compat = use_state(|| BROWSER_COMPAT_DEFAULT);
         use_provide_browser_compat(BrowserCompatState(browser_compat));
@@ -78,10 +103,23 @@ impl Component for AppShell {
             .find(|(_, s)| **s == LaunchStage::Running)
             .map(|(id, _)| *id);
 
+        // A page that opens by itself, such as the game log, would take the keyboard and
+        // clicks from an open navbar panel and leave it stuck on top
+        let panels = dispatch.clone();
+        use_side_effect_with_deps(&route, move |_| {
+            panels.close_notification_center();
+            panels.close_control_center();
+            panels.close_account_switcher();
+        });
+
         // Peeked so turning the setting back on mid-game doesn't yank the view
         let station = use_dispatch().station();
+        let dialog_claims = wheel_claims.clone();
         use_side_effect_with_deps(&running_cluster, move |running| {
-            let open_log = station.peek().settings.settings.open_game_log_on_launch;
+            let app = station.peek();
+            // A dialog, such as New Instance, keeps the page under it
+            let open_log =
+                app.settings.settings.open_game_log_on_launch && !dialog_claims.any_dialog();
             if let Some(cluster_id) = *running
                 && open_log
             {
@@ -97,6 +135,30 @@ impl Component for AppShell {
             .height(Size::fill())
             .color(colors::fg_primary())
             .overflow(Overflow::Clip)
+            // Descendant controls can consume paging keys before they reach the shell.
+            .on_key_down(on_page_key)
+            .on_global_key_down(move |event: Event<KeyboardEventData>| {
+                if *focused_id.peek() == ACCESSIBILITY_ROOT_ID {
+                    on_root_page_key(event);
+                }
+            })
+            // Lists consume their own wheel events. Over the navbar or heading, send the
+            // unhandled gesture to the current page's main list when a modal is not open.
+            .on_wheel(move |event: Event<WheelEventData>| {
+                if let Some(list) = primary_list
+                    && !wheel_claims.any()
+                    && event.delta_y != 0.
+                    && event.source.is_device()
+                {
+                    let delta = crate::components::normalize_wheel_delta(
+                        event.delta_y,
+                        event.source,
+                        *scale.peek(),
+                    );
+                    list_wheel.forward(list, delta, event.source == WheelSource::Line);
+                    event.stop_propagation();
+                }
+            })
             .on_global_file_hover({
                 let dispatch = dispatch.clone();
                 move |_| {
@@ -169,6 +231,7 @@ impl Component for LaunchErrorDialog {
                             .padding(Gaps::new_all(24.))
                             .spacing(16.)
                             .border(crate::ui::border_all_color(1., colors::component_border()))
+                            .a11y_focusable(false)
                             .on_press(|e: Event<PressEventData>| e.stop_propagation())
                             .child(
                                 rect()
@@ -222,24 +285,35 @@ impl Component for LaunchErrorDialog {
     }
 }
 
-pub(crate) fn appshell_overlay(alpha: f32) -> Rect {
+pub(crate) fn appshell_overlay(alpha: f32, versions: bool) -> Rect {
     let alpha = alpha.clamp(0., 1.);
-    let scale = |a: u8| (f32::from(a) * alpha).round() as u8;
-    let top = if colors::is_light() { 215 } else { 100 };
-
-    rect()
+    let overlay = rect()
         .width(Size::fill())
         .height(Size::fill())
         .position(Position::new_absolute())
         .interactive(false)
-        .layer(Layer::Relative(2))
+        .layer(Layer::Relative(2));
+    let theme = colors::active_theme();
+    if versions && theme.liquid_glass {
+        // Frost the artwork behind Versions without adding a rim around the whole window.
+        let tint = if theme.colors.light { 198. } else { 188. };
+        return overlay
+            .backdrop_blur(8. * alpha)
+            .background(colors::page().with_a((tint * alpha).round() as u8));
+    }
+    if theme.colors.light || theme.liquid_glass {
+        return overlay.background(colors::page().with_a((255. * alpha).round() as u8));
+    }
+
+    let scale = |a: u8| (f32::from(a) * alpha).round() as u8;
+    overlay
         .child(
             rect()
-                .height(Size::px(200.))
+                .height(Size::px(PAGE_BANNER_PX))
                 .width(Size::fill())
                 .background(
                     LinearGradient::new()
-                        .stop((colors::shade().with_a(scale(top)), 0.))
+                        .stop((colors::shade().with_a(scale(100)), 0.))
                         .stop((colors::page().with_a(scale(255)), 95.0)),
                 ),
         )
@@ -298,9 +372,39 @@ impl Component for HomeArtWarm {
 #[derive(PartialEq, Clone, Copy)]
 pub struct AppHomeBackground;
 
+/// Whether a full page lets the page under it show through
+pub(super) fn shows_what_is_behind(theme: &crate::theme::Theme) -> bool {
+    theme.liquid_glass || theme.colors.page.0.a() != u8::MAX
+}
+
+fn home_parallax_visible(
+    on_home: bool,
+    fullscreen_workspace: bool,
+    theme: &crate::theme::Theme,
+) -> bool {
+    if fullscreen_workspace && !shows_what_is_behind(theme) {
+        return false;
+    }
+    // Only the non-glass dark page overlay leaves the header artwork exposed.
+    on_home || (!theme.liquid_glass && !theme.colors.light)
+}
+
 impl Component for AppHomeBackground {
     fn render(&self) -> impl IntoElement {
-        let parallax_enabled = use_settings_snapshot().settings.dynamic_background_enabled;
+        let route = super::use_app_page();
+        let stack = crate::components::use_home_stack();
+        let on_home = matches!(route, Route::Home {})
+            && !stack.is_some_and(|stack| *stack.on_versions.read());
+        let theme = colors::active_theme();
+        let settings = use_settings_snapshot().settings;
+        let workspace = super::workspace_dialog::WorkspaceDialog::for_route(&use_route::<Route>());
+        // Follow the displayed page, not the saved preference: the art behind a
+        // popup that is still growing would otherwise snap to its resting offset.
+        let super::DisplayedWorkspace(displayed) = consume_context();
+        let page_covers = use_memo(move || *displayed.read() >= 1.);
+        let page_open = *page_covers.read() && workspace.is_some();
+        let parallax_enabled = settings.dynamic_background_enabled
+            && home_parallax_visible(on_home, page_open, &theme);
         let clusters_query = use_clusters();
         let active_id = use_active_cluster_id();
         let launcher = use_launcher();
@@ -344,18 +448,80 @@ impl Component for AppHomeBackground {
 
         ParallaxArt {
             art_bytes,
+            shade_brand: on_home && colors::active_theme().liquid_glass,
             fade_opacity,
             parallax_enabled,
+            covered: page_open && !shows_what_is_behind(&theme),
         }
         .into_element()
     }
 }
 
+/// The height the header art fades out over, the same on every page
+const PAGE_BANNER_PX: f32 = 200.;
+
+/// The header art behind a full page. The page covers the window's own copy, so it brings this one.
+#[derive(PartialEq, Clone, Copy)]
+pub(super) struct PageBanner;
+
+impl PageBanner {
+    /// Light and glass pages have their own backdrop
+    pub(super) fn shown() -> bool {
+        let theme = colors::active_theme();
+        !theme.colors.light && !theme.liquid_glass
+    }
+}
+
+impl Component for PageBanner {
+    fn render(&self) -> impl IntoElement {
+        let clusters_query = use_clusters();
+        let active_id = use_active_cluster_id();
+        let art = {
+            let reader = clusters_query.read();
+            let state = reader.state();
+            let clusters = state.ok().map_or(&[][..], Vec::as_slice);
+            home_art(home_cluster(clusters, *active_id.read()))
+        };
+        let (_, art_bytes) = art.use_bytes();
+
+        rect()
+            .width(Size::window_percent(100.))
+            .height(Size::px(PAGE_BANNER_PX))
+            .overflow(Overflow::Clip)
+            .interactive(false)
+            .child(
+                rect()
+                    .width(Size::window_percent(100.))
+                    .height(Size::window_percent(100.))
+                    .child(ParallaxArt {
+                        art_bytes,
+                        shade_brand: false,
+                        fade_opacity: 1.,
+                        // Following the pointer would redraw the whole page under it
+                        parallax_enabled: false,
+                        covered: false,
+                    })
+                    // Above every layer of the art, whichever of the two mounts first
+                    .child(
+                        rect()
+                            .position(Position::new_absolute().top(0.).left(0.))
+                            .width(Size::fill())
+                            .height(Size::fill())
+                            .layer(Layer::Relative(8))
+                            .child(appshell_overlay(1., false)),
+                    ),
+            )
+    }
+}
+
 #[derive(PartialEq, Clone)]
 pub struct ParallaxArt {
+    pub shade_brand: bool,
     pub art_bytes: Bytes,
     pub fade_opacity: f32,
     pub parallax_enabled: bool,
+    /// An opaque page hides all of it, so there is nothing to draw
+    pub covered: bool,
 }
 
 impl Component for ParallaxArt {
@@ -406,7 +572,7 @@ impl Component for ParallaxArt {
         let image = match cached {
             Some((ptr, img)) if ptr == src_ptr => Some(img),
             _ => {
-                let decoded = decode_background_image(&self.art_bytes);
+                let decoded = background_image(&self.art_bytes);
                 if let Some(img) = &decoded {
                     img_cache.set(Some((src_ptr, img.clone())));
                 }
@@ -415,6 +581,9 @@ impl Component for ParallaxArt {
         };
 
         let parallax_enabled = self.parallax_enabled;
+        let brand = super::ArtworkBrand::get();
+        let bounds = self.shade_brand.then(|| *brand.bounds.read()).flatten();
+        let brand_paint = use_hook(super::artwork_brand::contrast_paint);
         let fade_opacity = self.fade_opacity;
 
         let render_cb = RenderCallback::new(move |ctx: &mut FillRenderContext| {
@@ -440,30 +609,7 @@ impl Component for ParallaxArt {
                 (0.0, 0.0)
             };
 
-            let canvas_aspect = w / h;
-            let img_aspect = iw / ih;
-            let (mut crop_w, mut crop_h) = if img_aspect > canvas_aspect {
-                (ih * canvas_aspect, ih)
-            } else {
-                (iw, iw / canvas_aspect)
-            };
-
-            const SCALE: f32 = 1.10;
-            crop_w /= SCALE;
-            crop_h /= SCALE;
-
-            const STRENGTH: f32 = 0.01;
-            let pan_x = cx * w * 0.5 * STRENGTH * (crop_w / w);
-            let pan_y = cy * h * 0.5 * STRENGTH * (crop_h / h);
-            let ccx = iw * 0.5 - pan_x;
-            let ccy = ih * 0.5 - pan_y;
-
-            let src = SkRect::new(
-                ccx - crop_w * 0.5,
-                ccy - crop_h * 0.5,
-                ccx + crop_w * 0.5,
-                ccy + crop_h * 0.5,
-            );
+            let src = super::artwork_brand::artwork_crop(iw, ih, w, h, (cx, cy));
             let dst = SkRect::new(0.0, 0.0, w, h);
 
             let mut paint = Paint::default();
@@ -476,14 +622,18 @@ impl Component for ParallaxArt {
                 sampling,
                 &paint,
             );
+            if let Some(area) = bounds {
+                super::artwork_brand::draw_contrast(canvas, area, &brand_paint);
+            }
         });
 
+        let shading = home_art_shading().into_element();
         rect()
             .width(Size::fill())
             .height(Size::fill())
             .overflow(Overflow::Clip)
             .position(Position::new_absolute())
-            .background(colors::art_backdrop())
+            .background(colors::page())
             .interactive(false)
             .on_sized(move |e: Event<SizedEventData>| {
                 let (sw, sh) = (e.area.width(), e.area.height());
@@ -505,29 +655,52 @@ impl Component for ParallaxArt {
                     }
                 })
             })
-            .child(
-                rect()
-                    .expanded()
-                    .position(Position::new_absolute())
-                    .layer(Layer::Relative(1))
-                    .child(gradient_overlay_radial()),
-            )
-            .child(
-                rect()
-                    .width(Size::fill())
-                    .height(Size::fill())
-                    .position(Position::new_absolute())
-                    .layer(Layer::Relative(0))
-                    .opacity(fade_opacity)
-                    .child(
-                        rect()
-                            .key(src_ptr as u64)
-                            .width(Size::fill())
-                            .height(Size::fill())
-                            .background(render_cb),
-                    ),
-            )
+            .maybe(!self.covered, |el| {
+                el.child(
+                    rect()
+                        .expanded()
+                        .position(Position::new_absolute())
+                        .layer(Layer::Relative(1))
+                        .child(shading),
+                )
+                .child(
+                    rect()
+                        .width(Size::fill())
+                        .height(Size::fill())
+                        .position(Position::new_absolute())
+                        .layer(Layer::Relative(0))
+                        .opacity(fade_opacity)
+                        .child(
+                            rect()
+                                .key(src_ptr as u64)
+                                .width(Size::fill())
+                                .height(Size::fill())
+                                .background(render_cb),
+                        ),
+                )
+            })
     }
+}
+
+thread_local! {
+    /// The window and an open full page draw the same art, so they share one decoded copy.
+    /// Holding the bytes keeps their address from being reused for other art.
+    static DECODED_ART: std::cell::RefCell<Option<(Bytes, SkImage)>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+fn background_image(bytes: &Bytes) -> Option<SkImage> {
+    DECODED_ART.with_borrow_mut(|cached| {
+        if let Some((held, image)) = cached
+            && held.as_ptr() == bytes.as_ptr()
+            && held.len() == bytes.len()
+        {
+            return Some(image.clone());
+        }
+        let image = decode_background_image(bytes)?;
+        *cached = Some((bytes.clone(), image.clone()));
+        Some(image)
+    })
 }
 
 fn decode_background_image(bytes: &Bytes) -> Option<SkImage> {
@@ -536,11 +709,20 @@ fn decode_background_image(bytes: &Bytes) -> Option<SkImage> {
     Some(img.make_raster_image(None, None).unwrap_or(img))
 }
 
-const VIGNETTE_SPOTLIGHT_SHADER: &str = r#"
+const HOME_ART_SHADING_SHADER: &str = r#"
 uniform float2 iResolution;
+uniform float localContrast;
 
 half4 main(float2 fragCoord) {
     float2 uv = fragCoord / iResolution;
+    if (localContrast > 0.5) {
+        // Keep the illustration at full color beyond the text and action area.
+        float reach = clamp(iResolution.x * 0.72, 870.0, 1250.0);
+        // Long falloffs, so it never reads as a dark patch.
+        float left = 1.0 - smoothstep(0.0, 1.0, fragCoord.x / reach);
+        float middle = 1.0 - smoothstep(0.0, 0.62, abs(uv.y - 0.44));
+        return half4(0.0, 0.0, 0.0, 0.62 * left * middle);
+    }
 
     float2 center = float2(0.80, 0.45);
     float2 distVec = uv - center;
@@ -570,25 +752,27 @@ half4 main(float2 fragCoord) {
 }
 "#;
 
-fn gradient_overlay_radial() -> impl IntoElement {
+fn home_art_shading() -> impl IntoElement {
     let effect = use_hook(|| {
-        freya::engine::prelude::RuntimeEffect::make_for_shader(VIGNETTE_SPOTLIGHT_SHADER, None)
+        freya::engine::prelude::RuntimeEffect::make_for_shader(HOME_ART_SHADING_SHADER, None)
             .expect("Failed to compile vignette shader")
     });
 
+    let theme = colors::active_theme();
+    let local_contrast = theme.colors.light || theme.liquid_glass;
     rect()
         .width(Size::fill())
         .height(Size::fill())
         .position(Position::new_absolute())
         .background(ShaderFill::new(
-            VIGNETTE_SPOTLIGHT_SHADER,
+            HOME_ART_SHADING_SHADER,
             effect,
             move |effect, bounds| {
                 let w = bounds.width();
                 let h = bounds.height();
 
                 #[rustfmt::skip]
-                let uniforms: [f32; 2] = [w, h];
+                let uniforms: [f32; 3] = [w, h, if local_contrast { 1. } else { 0. }];
 
                 let bytes = unsafe {
                     std::slice::from_raw_parts(
@@ -611,15 +795,11 @@ pub(crate) fn navigate_back(at_home: bool) {
     }
 }
 
-pub(crate) fn back_button(destination: &str) -> impl IntoElement {
+pub(crate) fn back_button(destination: &str, on_back: impl Fn() + 'static) -> Button {
     Button::new()
         .ghost()
         .small()
-        .on_press(|_| {
-            // Only rendered off home so the history-empty fallback is reachable
-            navigate_back(false);
-        })
-        .margin(Gaps::new(0., 0., 0., 32.))
+        .on_press(move |_| on_back())
         .child(Icon::new(IconType::ArrowLeft).size(12.))
         .text(tf("oneclient.layout.back_to", &[&destination]))
 }

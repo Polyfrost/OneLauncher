@@ -5,9 +5,6 @@ pub use app_navbar::Navbar as AppNavbar;
 pub use onboarding_navbar::OnboardingNavbar;
 
 use freya::prelude::*;
-#[cfg(target_os = "macos")]
-use freya::winit::window::Fullscreen;
-use freya::winit::window::Window;
 
 use crate::components::{Button, Icon, IconType};
 use crate::hooks::use_settings_snapshot;
@@ -31,28 +28,7 @@ pub(crate) fn close_launcher() {
     crate::platform::close();
 }
 
-#[cfg(target_os = "macos")]
-const EXPAND_TOOLTIP: &str = "oneclient.components.navbar.fullscreen";
-#[cfg(not(target_os = "macos"))]
-const EXPAND_TOOLTIP: &str = "oneclient.components.navbar.maximize";
-
-#[cfg(target_os = "macos")]
-fn toggle_expanded(window: &Window) {
-    window.set_fullscreen(match window.fullscreen() {
-        Some(_) => None,
-        None => Some(Fullscreen::Borderless(None)),
-    });
-}
-
-#[cfg(not(target_os = "macos"))]
-fn toggle_expanded(window: &Window) {
-    window.set_maximized(!window.is_maximized());
-}
-
-pub fn window_controls_with(
-    foreground: Option<Color>,
-    on_close: fn(),
-) -> Option<impl IntoElement> {
+pub fn window_controls_with(foreground: Option<Color>, on_close: fn()) -> Option<impl IntoElement> {
     if use_settings_snapshot().settings.hide_title_bar_buttons {
         return None;
     }
@@ -61,10 +37,6 @@ pub fn window_controls_with(
         Platform::get().with_window(Platform::window_id(), |win| {
             win.set_minimized(true);
         });
-    };
-
-    let maximize = |_| {
-        Platform::get().with_window(Platform::window_id(), |win| toggle_expanded(win));
     };
 
     let close = move |_| on_close();
@@ -82,12 +54,7 @@ pub fn window_controls_with(
                     .child(Icon::new(IconType::Minus))
                     .on_press(minimize),
             )
-            .child(
-                navbar_button(foreground)
-                    .tooltip(t(EXPAND_TOOLTIP))
-                    .child(Icon::new(IconType::Maximize01).size(20.))
-                    .on_press(maximize),
-            )
+            .child(MaximizeButton { foreground })
             .child(
                 navbar_button(foreground)
                     .tooltip(t("oneclient.common.close"))
@@ -95,4 +62,59 @@ pub fn window_controls_with(
                     .on_press(close),
             ),
     )
+}
+
+/// Shows Restore while the window is maximized
+#[derive(PartialEq)]
+struct MaximizeButton {
+    foreground: Option<Color>,
+}
+
+impl Component for MaximizeButton {
+    fn render(&self) -> impl IntoElement {
+        let mut maximized = use_state(|| false);
+        // Dragging to the top edge or a system shortcut maximizes too, and every way resizes it
+        let size = *Platform::get().current_window().root_size.read();
+        use_side_effect_with_deps(&(size.width, size.height), move |_| {
+            Platform::get().with_window(Platform::window_id(), move |win| {
+                maximized.set_if_modified(win.is_maximized());
+            });
+        });
+
+        let (icon, name) = if maximized() {
+            (
+                IconType::Minimize01,
+                t("oneclient.components.navbar.restore"),
+            )
+        } else {
+            (
+                IconType::Maximize01,
+                t("oneclient.components.navbar.maximize"),
+            )
+        };
+        let button = navbar_button(self.foreground)
+            .alt(name)
+            // Windows shows its snap layouts there
+            .maybe(!cfg!(target_os = "windows"), |button| button.tooltip(name))
+            .child(Icon::new(icon).size(20.))
+            .on_press(|_| {
+                Platform::get().with_window(Platform::window_id(), |win| {
+                    win.set_maximized(!win.is_maximized());
+                });
+            });
+        #[cfg(target_os = "windows")]
+        let button = {
+            use crate::platform::frame;
+
+            let owner = use_hook(frame::MaximizeArea::next);
+            let main = crate::platform::main_window() == Some(Platform::window_id());
+            use_drop(move || owner.clear());
+            rect()
+                .maybe(main, |el| {
+                    el.on_sized(move |event: Event<SizedEventData>| owner.set(event.area))
+                })
+                .child(button)
+        };
+        button
+    }
 }

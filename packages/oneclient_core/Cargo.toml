@@ -19,6 +19,7 @@ default = []
 [dev-dependencies]
 async-tungstenite = {version = "=0.35.0", features = ["tokio-runtime"]}
 polyio = {workspace = true, features = ["testing"]}
+tokio = {workspace = true, features = ["test-util"]}
 
 [dependencies]
 # core (extra)

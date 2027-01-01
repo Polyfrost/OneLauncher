@@ -1,4 +1,5 @@
-<?xml version="1.0" encoding="UTF-8"?>
+<?xml version="1.0" encoding="UTF-8" ?>
+<!-- Copyright 2027 Polyfront Inc. -->
 <component type="desktop-application">
   <id>org.polyfrost.OneClient</id>
 
@@ -13,29 +14,67 @@
 
   <description>
     <p>
-      OneClient is a next-generation open source Minecraft launcher by Polyfrost.
+      OneClient is a next-generation open source Minecraft launcher by Polyfrost. OneClient ships the most bleeding edge mods, while being open source and community driven.
+    </p>
+    <p>
+   	**Sleek User Interface:** OneClient features a clean and sleek user interface, meticulously designed by our in-house design team. Optimized for looking good without sacrificing ease of use.
+    </p>
+    <p>
+    **Unified Mod Settings:** OneClient features unified mod settings, allowing you to configure all your mods in one place. No more searching through multiple configuration menus.
+    </p>
+    <p>
+    **Simply Insane Performance:** We aim to provide the best performance for systems of all kinds and specifications. To do so we actively benchmark with the community and use that information to better optimize our client for all users.
+    </p>
+    <p>
+    With no unnecessary bloat, OneClient's launcher provides the smoothest experience for managing your Minecraft mods. Install all your mods in one click and immediately get into the game.
     </p>
   </description>
+  <categories>
+  	<category>Game</category>
+   <category>ActionGame</category>
+   <category>AdventureGame</category>
+   <category>Simulation</category>
+  </categories>
+
+  <keywords>
+    <keyword>game</keyword>
+    <keyword>minecraft</keyword>
+    <keyword>mc</keyword>
+  </keywords>
 
   <launchable type="desktop-id">org.polyfrost.OneClient.desktop</launchable>
   <screenshots>
     <screenshot type="default">
-      <image>https://raw.githubusercontent.com/Polyfrost/OneLauncher/refs/heads/main/.github/media/Home.png</image>
+      <image
+			>https://raw.githubusercontent.com/Polyfrost/OneLauncher/refs/heads/main/.github/media/Home.png</image>
       <caption>The home screen of the app</caption>
     </screenshot>
     <screenshot>
-      <image>https://raw.githubusercontent.com/Polyfrost/OneLauncher/refs/heads/main/.github/media/Browse.png</image>
+      <image
+			>https://raw.githubusercontent.com/Polyfrost/OneLauncher/refs/heads/main/.github/media/Browse.png</image>
       <caption>Mod browsing and installation</caption>
     </screenshot>
     <screenshot>
-      <image>https://raw.githubusercontent.com/Polyfrost/OneLauncher/refs/heads/main/.github/media/Versions.png</image>
+      <image
+			>https://raw.githubusercontent.com/Polyfrost/OneLauncher/refs/heads/main/.github/media/Versions.png</image>
       <caption>Instance and version management</caption>
     </screenshot>
   </screenshots>
   <url type="homepage">https://polyfrost.org/projects/oneclient</url>
   <url type="bugtracker">https://github.com/Polyfrost/OneLauncher/issues</url>
   <url type="vcs-browser">https://github.com/Polyfrost/OneLauncher</url>
-  <content_rating type="oars-1.1"/>
+
+  <branding>
+    <color type="primary" scheme_preference="light">#9db4e9</color>
+    <color type="primary" scheme_preference="dark">#264ca6</color>
+  </branding>
+
+  <content_rating type="oars-1.1">
+    <content_attribute id="violence-fantasy">moderate</content_attribute>
+    <content_attribute id="social-chat">intense</content_attribute>
+    <content_attribute id="money-purchasing">intense</content_attribute>
+  </content_rating>
+
   <provides>
     <binary>oneclient_app</binary>
   </provides>

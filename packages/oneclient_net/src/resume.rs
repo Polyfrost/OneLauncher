@@ -351,7 +351,9 @@ pub(crate) async fn send_first(
         None => None,
     };
     if let Some(response) = probed {
-        if response.status() != StatusCode::PARTIAL_CONTENT {
+        // An empty file has no first piece
+        let empty = response.status() == StatusCode::RANGE_NOT_SATISFIABLE;
+        if !empty && response.status() != StatusCode::PARTIAL_CONTENT {
             return Ok(response);
         }
         // Only a body known to be the same file can be stitched together

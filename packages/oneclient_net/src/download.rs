@@ -1567,7 +1567,10 @@ mod tests {
                         }
                         if let Some(spec) = line.strip_prefix("range: bytes=") {
                             let (a, b) = spec.split_once('-').unwrap();
-                            let last = b.parse().unwrap_or(usize::MAX).min(body.len() - 1);
+                            let last = b
+                                .parse()
+                                .unwrap_or(usize::MAX)
+                                .min(body.len().saturating_sub(1));
                             range = Some((a.parse::<usize>().unwrap(), last));
                         }
                     }
@@ -1584,6 +1587,9 @@ mod tests {
                         frozen.then
                     };
                     let (head, slice) = match range.filter(|_| !frozen.ignore_ranges) {
+                        Some(_) if body.is_empty() => {
+                            ("416 Range Not Satisfiable".to_string(), &body[..])
+                        }
                         Some((a, b)) => (
                             format!(
                                 "206 Partial Content\r\nContent-Range: bytes {a}-{b}/{}\r\nETag: {}",
@@ -2078,6 +2084,24 @@ mod tests {
             1,
             "the second fetch did not reuse the learned piece"
         );
+    }
+
+    #[tokio::test]
+    async fn an_empty_file_arrives_from_a_host_known_to_freeze() {
+        let (url, hits) = serve_freezing(patterned(0), Frozen::default()).await;
+        let client = RequestClient::new(crate::config::NetConfig::default()).unwrap();
+        let mut freezes = FreezeTracker::for_url(&client, &url.parse().unwrap());
+        freezes.froze(0);
+        freezes.froze(0);
+
+        let response = client
+            .send_resumable(reqwest::Request::new(Method::GET, url.parse().unwrap()))
+            .await
+            .unwrap();
+
+        assert_eq!(response.status, reqwest::StatusCode::OK);
+        assert!(response.bytes().await.unwrap().is_empty());
+        assert_eq!(hits.ranged.load(Ordering::Relaxed), 1);
     }
 
     #[tokio::test]

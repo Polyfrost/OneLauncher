@@ -1,14 +1,17 @@
 use std::cmp::Reverse;
 use std::collections::HashSet;
 use std::path::Path;
+use std::sync::Arc;
 
 use oneclient_common::domain::GameLoader;
 
-use oneclient_cluster::Cluster;
+use oneclient_cluster::{Cluster, SYNCED_SETTINGS};
 use oneclient_common::version::parse_mc_version;
 use oneclient_content::bundles::bundle_override_paths;
 use oneclient_content::packages::release_migration::{
-    has_migratable_packages, has_packages_to_migrate,
+    ReleaseMigrationPackage, ReleaseMigrationPlan, SkipReason, add_to_waitlist,
+    apply_release_migration_dependency, apply_release_migration_package, has_migratable_packages,
+    has_packages_to_migrate, pending_release_migration,
 };
 
 use crate::LauncherResult;
@@ -266,9 +269,9 @@ pub async fn copy_configs(
     if target.missing_shared_group().is_some() {
         return Ok(0);
     }
-    let from = source.game_dir()?.join("config");
-    let to = target.game_dir()?.join("config");
-    if from == to || !polyio::try_exists(&from).await? {
+    let from = source.game_dir()?;
+    let to = target.game_dir()?;
+    if same_dir(&from, &to) {
         return Ok(0);
     }
     let bundled = bundle_override_paths(
@@ -278,7 +281,34 @@ pub async fn copy_configs(
         target.mc_loader,
     )
     .await?;
-    copy_missing(&from, &to, "config", &bundled).await
+    copy_settings(&from, &to, &bundled).await
+}
+
+fn same_dir(a: &Path, b: &Path) -> bool {
+    a == b
+        || polyio::canonicalize(a)
+            .ok()
+            .is_some_and(|a| polyio::canonicalize(b).ok().is_some_and(|b| a == b))
+}
+
+async fn copy_settings(from: &Path, to: &Path, bundled: &HashSet<String>) -> LauncherResult<usize> {
+    let skip: HashSet<String> = bundled.iter().map(|path| path.to_lowercase()).collect();
+    let mut copied = 0;
+    for name in SYNCED_SETTINGS {
+        let src = from.join(name);
+        let Ok(meta) = polyio::stat(&src).await else {
+            continue;
+        };
+        let dst = to.join(name);
+        if meta.is_dir() {
+            copied += copy_missing(&src, &dst, name, &skip).await?;
+        } else if meta.is_file() && !skip.contains(name) && !polyio::try_exists(&dst).await? {
+            polyio::create_dir_all(to).await?;
+            polyio::copy(&src, &dst).await?;
+            copied += 1;
+        }
+    }
+    Ok(copied)
 }
 
 async fn copy_missing(
@@ -300,7 +330,7 @@ async fn copy_missing(
             if file_type.is_dir() {
                 stack.push((entry.path(), child, child_rel));
             } else if file_type.is_file()
-                && !skip.contains(&child_rel)
+                && !skip.contains(&child_rel.to_lowercase())
                 && !polyio::try_exists(&child).await?
             {
                 polyio::copy(entry.path(), &child).await?;
@@ -346,6 +376,114 @@ mod tests {
                 .unwrap(),
             "b"
         );
+    }
+
+    fn files_under(root: &Path) -> Vec<(String, String)> {
+        let mut out = Vec::new();
+        let mut stack = vec![root.to_path_buf()];
+        while let Some(dir) = stack.pop() {
+            for entry in std::fs::read_dir(&dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    stack.push(path);
+                } else {
+                    let rel = path.strip_prefix(root).unwrap().to_string_lossy();
+                    out.push((
+                        rel.replace('\\', "/"),
+                        std::fs::read_to_string(&path).unwrap(),
+                    ));
+                }
+            }
+        }
+        out.sort();
+        out
+    }
+
+    #[tokio::test]
+    async fn copy_settings_touches_only_missing_settings_files() {
+        let src = polyio::tempdir().await.expect("src dir");
+        let dst = polyio::tempdir().await.expect("dst dir");
+        let (src, dst) = (src.dir_path(), dst.dir_path());
+
+        for (path, body) in [
+            ("options.txt", "src options"),
+            ("optionsof.txt", "src optionsof"),
+            ("optionsshaders.txt", "src shaders"),
+            ("servers.dat", "src servers"),
+            ("hotbar.nbt", "src hotbar"),
+            ("config/a.json", "src a"),
+            ("config/sub/b.json", "src b"),
+            ("config/bundled.json", "src bundled"),
+            ("saves/World/level.dat", "world"),
+            ("mods/x.jar", "jar"),
+            ("resourcepacks/p.zip", "pack"),
+            ("logs/latest.log", "log"),
+            ("options.txt.bak", "backup"),
+        ] {
+            let path = src.join(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, body).unwrap();
+        }
+        std::fs::create_dir_all(dst.join("config")).unwrap();
+        std::fs::write(dst.join("optionsshaders.txt"), "mine").unwrap();
+        std::fs::write(dst.join("config/a.json"), "mine").unwrap();
+
+        let bundled = HashSet::from(["Config/Bundled.json".to_string(), "hotbar.nbt".to_string()]);
+        assert_eq!(copy_settings(src, dst, &bundled).await.unwrap(), 4);
+        assert_eq!(
+            files_under(dst),
+            [
+                ("config/a.json", "mine"),
+                ("config/sub/b.json", "src b"),
+                ("options.txt", "src options"),
+                ("optionsof.txt", "src optionsof"),
+                ("optionsshaders.txt", "mine"),
+                ("servers.dat", "src servers"),
+            ]
+            .map(|(path, body)| (path.to_string(), body.to_string()))
+        );
+    }
+
+    #[tokio::test]
+    async fn copy_settings_keeps_a_differently_cased_file_on_case_insensitive_disks() {
+        let src = polyio::tempdir().await.expect("src dir");
+        let dst = polyio::tempdir().await.expect("dst dir");
+        let (src, dst) = (src.dir_path(), dst.dir_path());
+
+        std::fs::write(src.join("options.txt"), "src").unwrap();
+        std::fs::write(dst.join("OPTIONS.TXT"), "mine").unwrap();
+        if !dst.join("options.txt").exists() {
+            return;
+        }
+
+        assert_eq!(copy_settings(src, dst, &HashSet::new()).await.unwrap(), 0);
+        assert_eq!(
+            files_under(dst),
+            [("OPTIONS.TXT".to_string(), "mine".to_string())]
+        );
+    }
+
+    #[tokio::test]
+    async fn copy_settings_with_nothing_to_carry_creates_nothing() {
+        let src = polyio::tempdir().await.expect("src dir");
+        let dst = polyio::tempdir().await.expect("dst dir");
+        let (src, dst) = (src.dir_path(), dst.dir_path());
+        std::fs::create_dir_all(src.join("saves/World")).unwrap();
+        std::fs::write(src.join("saves/World/level.dat"), "world").unwrap();
+
+        assert_eq!(copy_settings(src, dst, &HashSet::new()).await.unwrap(), 0);
+        assert_eq!(std::fs::read_dir(dst).unwrap().count(), 0);
+    }
+
+    #[tokio::test]
+    async fn the_same_folder_spelled_differently_is_one_folder() {
+        let dir = polyio::tempdir().await.expect("dir");
+        let dir = dir.dir_path();
+        let nested = dir.join("a");
+        std::fs::create_dir_all(&nested).unwrap();
+        assert!(same_dir(&nested, &dir.join("a").join("..").join("a")));
+        assert!(!same_dir(&nested, dir));
+        assert!(!same_dir(&dir.join("missing"), &nested));
     }
 
     #[test]
@@ -505,4 +643,188 @@ mod tests {
         assert_eq!(ids(rank_migration_targets(&fabric, &clusters)), [2]);
         assert!(rank_migration_targets(&ornithe, &clusters).is_empty());
     }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct MigrationOutcome {
+    pub migrated: usize,
+    pub total: usize,
+    pub session_id: uuid::Uuid,
+}
+
+pub async fn migrate_release_packages(
+    state: &Arc<LauncherState>,
+    source: Option<&Cluster>,
+    target: &Cluster,
+    plan: Option<&ReleaseMigrationPlan>,
+    packages: Vec<ReleaseMigrationPackage>,
+    copy_configs_too: bool,
+    title: String,
+) -> oneclient_content::ContentResult<Option<MigrationOutcome>> {
+    migrate_release_packages_with(
+        state,
+        source,
+        target,
+        plan,
+        packages,
+        copy_configs_too,
+        title,
+        || {},
+    )
+    .await
+}
+
+async fn carry_bundle_choices(
+    source: Option<&Cluster>,
+    target: &Cluster,
+    content: &oneclient_content::ContentCtx,
+) {
+    if let Some(source) = source
+        && let Err(err) =
+            oneclient_content::bundles::inherit_bundle_choices(source.id, target.id, content).await
+    {
+        tracing::warn!(error = %err, "could not carry the bundle choices over to the target");
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn migrate_release_packages_with(
+    state: &Arc<LauncherState>,
+    source: Option<&Cluster>,
+    target: &Cluster,
+    plan: Option<&ReleaseMigrationPlan>,
+    packages: Vec<ReleaseMigrationPackage>,
+    copy_configs_too: bool,
+    title: String,
+    on_validated: impl FnOnce(),
+) -> oneclient_content::ContentResult<Option<MigrationOutcome>> {
+    let _write = crate::busy::ClusterWrite::take(target.id);
+    let content = state.services.content();
+    // Shown from here on, as a running install can hold the instance for minutes
+    let session = (!packages.is_empty())
+        .then(|| oneclient_events::GroupedProgressSession::start(&state.services.events, title));
+    let instance = oneclient_content::packages::instance_package_guard(target.id).await;
+    let Some(session) = session else {
+        carry_bundle_choices(source, target, &content).await;
+        on_validated();
+        return Ok(None);
+    };
+
+    let mutation = oneclient_content::packages::package_mutation_guard().await;
+    // A failed check returns here, which leaves the offer for the next start.
+    let (packages, dependencies) =
+        pending_release_migration(target.id, packages, plan, state.bundles.as_ref(), &content)
+            .await?;
+    // The waits above can outlast a launch, and the dialog that blocks this has closed by now
+    if crate::busy::is_launching(target.id) || state.games.is_active(target.id) {
+        return Err(oneclient_content::ContentError::InvalidData {
+            reason: "The game was started before the migration could".into(),
+        });
+    }
+    on_validated();
+    // Taken again for each package, so an Undo elsewhere can get in between downloads
+    drop(mutation);
+    let unavailable: Vec<_> = plan
+        .into_iter()
+        .flat_map(|plan| &plan.unavailable)
+        .filter(|skip| skip.reason == SkipReason::NoCompatibleVersion)
+        .cloned()
+        .collect();
+    let waitlisted = !source.is_some_and(|source| source.mc_loader != target.mc_loader);
+    let total = packages.len() + dependencies.len();
+
+    session.expect(
+        oneclient_events::TaskCategory::Packages,
+        total as u64,
+        total as u64,
+    );
+
+    let mut migrated = 0usize;
+    let mut blocked: HashSet<String> = HashSet::new();
+    for dependency in &dependencies {
+        let enabled = dependency.enabled_for(&packages);
+        let child = session.child(
+            dependency.project.name.clone(),
+            1,
+            oneclient_events::TaskCategory::Packages,
+        );
+        let mutation = oneclient_content::packages::package_mutation_guard().await;
+        let applied = apply_release_migration_dependency(
+            target.id,
+            dependency,
+            enabled,
+            Some(&child),
+            &content,
+        )
+        .await;
+        drop(mutation);
+        match applied {
+            Ok(_) => migrated += 1,
+            Err(err) => {
+                tracing::warn!(
+                    dependency = %dependency.project.name,
+                    error = %err,
+                    "release migration failed for dependency"
+                );
+                blocked.extend(dependency.required_by.iter().cloned());
+            }
+        }
+        child.finish();
+    }
+
+    for package in &packages {
+        let child = session.child(
+            package.display_name.clone(),
+            1,
+            oneclient_events::TaskCategory::Packages,
+        );
+        if blocked.contains(&package.source_hash) {
+            tracing::warn!(
+                package = %package.display_name,
+                "skipping release migration for a package whose dependency failed"
+            );
+            child.finish();
+            continue;
+        }
+        let mutation = oneclient_content::packages::package_mutation_guard().await;
+        let applied =
+            apply_release_migration_package(target.id, package, Some(&child), &content).await;
+        drop(mutation);
+        match applied {
+            Ok(_) => migrated += 1,
+            Err(err) => tracing::warn!(
+                package = %package.display_name,
+                error = %err,
+                "release migration failed for package"
+            ),
+        }
+        child.finish();
+    }
+
+    // Even if every download failed: the offer is gone by now, so nothing else would copy them
+    carry_bundle_choices(source, target, &content).await;
+    drop(instance);
+
+    if !waitlisted {
+        tracing::info!(
+            target_cluster_id = target.id,
+            skipped = unavailable.len(),
+            "cross-loader migration, not adding packages without a build to the waitlist"
+        );
+    } else if let Err(err) = add_to_waitlist(target.id, &unavailable, &content).await {
+        tracing::warn!(error = %err, "could not add packages without a build to the migration waitlist");
+    }
+
+    if let Some(source) = source.filter(|_| copy_configs_too) {
+        match copy_configs(state, source, target).await {
+            Ok(copied) => tracing::info!(copied, "copied config files into the target"),
+            Err(err) => tracing::warn!(error = %err, "could not copy config files"),
+        }
+    }
+
+    Ok(Some(MigrationOutcome {
+        migrated,
+        total,
+        session_id: session.detach(),
+    }))
 }

@@ -1,10 +1,10 @@
 use freya::prelude::*;
 use freya::router::RouterContext;
-use oneclient_core::settings::LauncherSettings;
+use oneclient_core::settings::{DEFAULT_LIVE_LOG_LINES, LauncherSettings};
 
-use super::settings_page;
+use super::{first_section_header, settings_page};
 use crate::Route;
-use crate::components::{IconType, link_button, toggle};
+use crate::components::{IconType, TextInput, link_button, toggle, validate_number};
 use crate::hooks::{
     BROWSER_COMPAT_DEFAULT, use_browser_compat, use_dispatch, use_settings_snapshot,
 };
@@ -21,6 +21,7 @@ impl Component for SettingsDeveloper {
         let settings = use_settings_snapshot().settings;
         let defaults = LauncherSettings::default();
         let dispatch = use_dispatch();
+        let lines_dispatch = dispatch.clone();
         let nightly_dispatch = dispatch.clone();
 
         let log_debug = use_state({
@@ -28,14 +29,40 @@ impl Component for SettingsDeveloper {
             move || v
         });
 
+        let hide_title_bar_buttons = use_state({
+            let v = settings.hide_title_bar_buttons;
+            move || v
+        });
+
         let mut first = use_state(|| true);
         use_side_effect(move || {
-            let enabled = *log_debug.read();
+            let debug = *log_debug.read();
+            let hide_buttons = *hide_title_bar_buttons.read();
             if *first.peek() {
                 first.set(false);
                 return;
             }
-            dispatch.edit_settings(|settings| settings.log_debug = enabled);
+            dispatch.edit_settings(|settings| {
+                settings.log_debug = debug;
+                settings.hide_title_bar_buttons = hide_buttons;
+            });
+        });
+
+        let log_lines = use_state({
+            let v = settings.live_log_lines.to_string();
+            move || v
+        });
+        let mut first_lines = use_state(|| true);
+        use_side_effect(move || {
+            let raw = log_lines.read().clone();
+            if *first_lines.peek() {
+                first_lines.set(false);
+                return;
+            }
+            let Ok(lines) = raw.trim().parse::<u32>() else {
+                return;
+            };
+            lines_dispatch.edit_settings(|settings| settings.live_log_lines = lines as usize);
         });
 
         let nightly_bundles = use_state({
@@ -55,7 +82,7 @@ impl Component for SettingsDeveloper {
         let browser_compat = use_browser_compat();
 
         settings_page()
-            .child(section_header(t(
+            .child(first_section_header(t(
                 "oneclient.settings.developer.section.browser",
             )))
             .child(settings_row(
@@ -72,19 +99,43 @@ impl Component for SettingsDeveloper {
                 "oneclient.settings.developer.section.dev_tools",
             )))
             .child(settings_row(
-                IconType::Sliders04,
+                IconType::File02,
                 t("oneclient.settings.developer.log_debug.title"),
                 t("oneclient.settings.developer.log_debug.description"),
                 resettable(toggle(log_debug), log_debug, defaults.log_debug),
             ))
             .child(settings_row(
-                IconType::Sliders04,
+                IconType::Terminal,
+                t("oneclient.settings.developer.live_log_lines.title"),
+                t("oneclient.settings.developer.live_log_lines.description"),
+                resettable(
+                    TextInput::new(log_lines)
+                        .placeholder(DEFAULT_LIVE_LOG_LINES.to_string())
+                        .on_validate(validate_number)
+                        .text_align(TextAlign::Center)
+                        .width(Size::px(110.)),
+                    log_lines,
+                    defaults.live_log_lines.to_string(),
+                ),
+            ))
+            .child(settings_row(
+                IconType::Moon01,
                 t("oneclient.settings.developer.nightly_bundles.title"),
                 t("oneclient.settings.developer.nightly_bundles.description"),
                 resettable(
                     toggle(nightly_bundles),
                     nightly_bundles,
                     defaults.nightly_bundles,
+                ),
+            ))
+            .child(settings_row(
+                IconType::X,
+                t("oneclient.settings.developer.hide_title_bar_buttons.title"),
+                t("oneclient.settings.developer.hide_title_bar_buttons.description"),
+                resettable(
+                    toggle(hide_title_bar_buttons),
+                    hide_title_bar_buttons,
+                    defaults.hide_title_bar_buttons,
                 ),
             ))
             .child(settings_row(
@@ -119,7 +170,7 @@ inventory::submit! {
 inventory::submit! {
     SearchItem {
         id: "developer.log_debug",
-        icon: IconType::Terminal,
+        icon: IconType::File02,
         title: "oneclient.settings.developer.log_debug.title",
         description: "oneclient.layout.search.developer.log_debug.description",
         keywords: &["debug", "logs", "logging"],
@@ -129,11 +180,33 @@ inventory::submit! {
 
 inventory::submit! {
     SearchItem {
+        id: "developer.live_log_lines",
+        icon: IconType::Terminal,
+        title: "oneclient.settings.developer.live_log_lines.title",
+        description: "oneclient.settings.developer.live_log_lines.description",
+        keywords: &["log", "memory", "lines", "ram", "game log"],
+        route: Route::SettingsDeveloper {},
+    }
+}
+
+inventory::submit! {
+    SearchItem {
         id: "developer.nightly_bundles",
-        icon: IconType::Sliders04,
+        icon: IconType::Moon01,
         title: "oneclient.settings.developer.nightly_bundles.title",
         description: "oneclient.layout.search.developer.nightly_bundles.description",
         keywords: &["nightly", "stable", "bundles", "channel", "datastorage"],
+        route: Route::SettingsDeveloper {},
+    }
+}
+
+inventory::submit! {
+    SearchItem {
+        id: "developer.hide_title_bar_buttons",
+        icon: IconType::X,
+        title: "oneclient.settings.developer.hide_title_bar_buttons.title",
+        description: "oneclient.settings.developer.hide_title_bar_buttons.description",
+        keywords: &["window", "buttons", "titlebar", "minimize", "close", "tiling"],
         route: Route::SettingsDeveloper {},
     }
 }

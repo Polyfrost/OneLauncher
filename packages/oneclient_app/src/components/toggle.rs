@@ -99,7 +99,7 @@ impl Component for Switch {
 
         let knob_align = if on { Alignment::End } else { Alignment::Start };
 
-        let track_border = if focus().is_focused() && !disabled {
+        let track_border = if crate::layout::own_focus_ring(focus()) && !disabled {
             colors::fg_primary()
         } else {
             colors::control_border()
@@ -139,7 +139,8 @@ impl Component for Switch {
             .spacing(8.)
             .a11y_id(a11y_id)
             .a11y_focusable(!disabled)
-            .a11y_role(AccessibilityRole::Button)
+            .a11y_role(AccessibilityRole::Switch)
+            .a11y_builder(move |node| node.set_toggled(on.into()))
             .maybe(!disabled, |el| {
                 el.cursor(CursorIcon::Pointer).on_press(move |_| {
                     on_press.call(());

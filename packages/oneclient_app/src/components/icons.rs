@@ -148,6 +148,7 @@ pub enum IconType {
     Lock01,
     LogOut01,
     Maximize01,
+    Minimize01,
     MessageTextSquare01,
     Minus,
     Modrinth,

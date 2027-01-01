@@ -4,6 +4,7 @@ use std::time::Duration;
 
 use freya::prelude::spawn_global;
 use oneclient_core::sharing::SharingError;
+pub use oneclient_core::sync::forget_deleted_cluster;
 use oneclient_core::sync::{
     self, CloudSync, Resolution, SyncError, SyncOutcome, SyncReport, SyncStatus,
 };
@@ -23,7 +24,6 @@ const EXIT_DELAY: Duration = Duration::from_secs(3);
 const FULL_SYNC_EVERY: Duration = Duration::from_secs(10 * 60);
 const BEFORE_LAUNCH_LIMIT: Duration = Duration::from_secs(90);
 
-static ENGINE: OnceLock<Option<Arc<CloudSync>>> = OnceLock::new();
 static SIGNALS: OnceLock<mpsc::UnboundedSender<CloudSignal>> = OnceLock::new();
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -40,42 +40,12 @@ pub fn cloud_sync_signal(signal: CloudSignal) {
 
 #[must_use]
 pub fn cloud_engine() -> Option<Arc<CloudSync>> {
-    if let Some(engine) = ENGINE.get() {
-        return engine.clone();
-    }
-    let state = launcher::state().ok()?;
-    ENGINE
-        .get_or_init(|| match CloudSync::from_defaults(state.auth.clone()) {
-            Ok(engine) => Some(Arc::new(engine.with_busy(super::modpack_job_running))),
-            Err(err) => {
-                tracing::warn!(error = %err, "cloud sync is unavailable");
-                None
-            }
-        })
-        .clone()
+    sync::engine(launcher::state().ok()?.auth.clone())
 }
 
-pub async fn forget_deleted_cluster(state: &LauncherState, cluster_id: ClusterId) {
-    let Some(engine) = cloud_engine() else {
-        return;
-    };
-    let account = sync::current_account(state).await.ok();
-    if let Err(err) = engine.cluster_deleted(account.as_ref(), cluster_id).await {
-        tracing::warn!(cluster_id, error = %err, "could not remove the deleted instance from cloud sync");
-    }
-}
-
-pub async fn load_sync_left_out(cluster_id: ClusterId) -> BTreeSet<String> {
-    let Ok(engine) = engine_or_err() else {
-        return BTreeSet::new();
-    };
-    match off_ui(async move { engine.left_out(cluster_id).await }).await {
-        Ok(left_out) => left_out,
-        Err(err) => {
-            tracing::warn!(cluster_id, error = %err, "could not read which settings files stay on this computer");
-            BTreeSet::new()
-        }
-    }
+pub async fn load_sync_left_out(cluster_id: ClusterId) -> LauncherResult<BTreeSet<String>> {
+    let engine = engine_or_err()?;
+    Ok(off_ui(async move { engine.left_out(cluster_id).await }).await?)
 }
 
 fn engine_or_err() -> LauncherResult<Arc<CloudSync>> {
@@ -86,8 +56,14 @@ fn engine_or_err() -> LauncherResult<Arc<CloudSync>> {
 fn quiet(err: &LauncherError) -> bool {
     matches!(
         err,
-        LauncherError::SyncError(SyncError::NotSignedIn | SyncError::NotSynced)
+        LauncherError::SyncError(
+            SyncError::NotSignedIn | SyncError::NotSynced | SyncError::ServiceOff
+        )
     )
+}
+
+fn service_off(err: &LauncherError) -> bool {
+    matches!(err, LauncherError::SyncError(SyncError::ServiceOff))
 }
 
 impl Actions {
@@ -135,6 +111,18 @@ impl Actions {
         }
     }
 
+    fn cloud_sync_on(&self) -> bool {
+        let chosen = launcher::state()
+            .ok()
+            .and_then(|state| state.settings.read().cloud_sync);
+        chosen.unwrap_or_else(|| !self.station.peek().cloud_sync.statuses.is_empty())
+    }
+
+    pub fn sync_everything_now(&self) {
+        let actions = self.clone();
+        spawn_global(async move { actions.full_cloud_sync().await });
+    }
+
     fn synced_clusters(&self) -> Vec<ClusterId> {
         self.station
             .peek()
@@ -155,6 +143,9 @@ impl Actions {
     }
 
     fn schedule_cloud_sync(&self, signal: CloudSignal, due: &mut HashMap<ClusterId, Instant>) {
+        if !self.cloud_sync_on() {
+            return;
+        }
         let now = Instant::now();
         match signal {
             CloudSignal::Changed(None) => {
@@ -191,20 +182,35 @@ impl Actions {
         }
     }
 
+    pub(super) fn set_service_off(&self, off: bool) {
+        let mut guard = self.station.clone().write_channel(AppChannel::CloudSync);
+        if guard.cloud_sync.service_off != off {
+            guard.cloud_sync.service_off = off;
+        }
+    }
+
+    fn note_service_off<T>(&self, outcome: &LauncherResult<T>) {
+        if outcome.as_ref().is_err_and(service_off) {
+            self.set_service_off(true);
+        }
+    }
+
     pub async fn refresh_cloud_sync(&self) {
         let Some(engine) = cloud_engine() else { return };
         let Ok(state) = launcher::state() else { return };
-        let fresh = off_ui(async move {
+        let mut fresh = off_ui(async move {
             match sync::current_account(&state).await {
                 Ok(account) => match engine.statuses(&account).await {
                     Ok(statuses) => CloudSyncState {
                         signed_in: true,
+                        service_off: false,
                         statuses,
                     },
                     Err(err) => {
                         tracing::warn!(error = %err, "could not read the cloud sync state");
                         CloudSyncState {
                             signed_in: true,
+                            service_off: false,
                             statuses: HashMap::new(),
                         }
                     }
@@ -213,6 +219,7 @@ impl Actions {
             }
         })
         .await;
+        fresh.service_off = fresh.signed_in && self.station.peek().cloud_sync.service_off;
         let mut guard = self.station.clone().write_channel(AppChannel::CloudSync);
         if guard.cloud_sync != fresh {
             guard.cloud_sync = fresh;
@@ -223,11 +230,18 @@ impl Actions {
         let Some(engine) = cloud_engine() else { return };
         let Ok(state) = launcher::state() else { return };
         self.refresh_cloud_sync().await;
+        if !self.cloud_sync_on() {
+            return;
+        }
         let report = off_ui(async move {
             let account = sync::current_account(&state).await?;
             engine.sync_all(&state, &account).await
         })
         .await;
+        match &report {
+            Ok(_) => self.set_service_off(false),
+            Err(_) => self.note_service_off(&report),
+        }
         self.refresh_cloud_sync().await;
         match report {
             Ok(report) => self.report_full_sync(report).await,
@@ -250,7 +264,7 @@ impl Actions {
             let mut names = Vec::new();
             for id in ids {
                 if let Ok(cluster) = state.clusters.get(*id).await {
-                    names.push(cluster.name);
+                    names.push(cluster.display_name());
                 }
             }
             names
@@ -308,13 +322,13 @@ impl Actions {
             .clusters
             .get(new)
             .await
-            .map(|cluster| cluster.name)
+            .map(|cluster| cluster.display_name())
             .unwrap_or_else(|_| t("oneclient.actions.cloud_sync.replaced.unknown_new").into());
         let old_name = state
             .clusters
             .get(old)
             .await
-            .map(|cluster| cluster.name)
+            .map(|cluster| cluster.display_name())
             .unwrap_or_else(|_| t("oneclient.actions.cloud_sync.replaced.unknown_old").into());
         self.notify(t("oneclient.actions.cloud_sync.replaced.title"))
             .body(tf(
@@ -377,12 +391,13 @@ impl Actions {
         cluster_id: ClusterId,
         outcome: LauncherResult<SyncOutcome>,
     ) {
+        self.note_service_off(&outcome);
         self.refresh_cloud_sync().await;
         let name = state
             .clusters
             .get(cluster_id)
             .await
-            .map(|cluster| cluster.name)
+            .map(|cluster| cluster.display_name())
             .unwrap_or_else(|_| t("oneclient.actions.cloud_sync.this_instance").into());
         match outcome {
             Ok(SyncOutcome::Pulled { .. } | SyncOutcome::Copied { .. }) => {
@@ -424,6 +439,9 @@ impl Actions {
     }
 
     pub fn set_cloud_sync(&self, cluster_id: ClusterId, enabled: bool) {
+        if enabled {
+            self.edit_settings(|settings| settings.cloud_sync = Some(true));
+        }
         let actions = self.clone();
         spawn_global(async move {
             let Ok(state) = launcher::state() else { return };
@@ -455,6 +473,7 @@ impl Actions {
                 }
             })
             .await;
+            actions.note_service_off(&done);
             actions.refresh_cloud_sync().await;
             match done {
                 Ok(Some(outcome)) => {
@@ -463,6 +482,7 @@ impl Actions {
                         .await
                 }
                 Ok(None) => {}
+                Err(err) if service_off(&err) => {}
                 Err(err) => actions.report_cloud_failure(&err.to_string()),
             }
         });

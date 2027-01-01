@@ -2,22 +2,32 @@ use std::time::Duration;
 
 use freya::prelude::*;
 use freya::router::RouterContext;
+use freya::text_edit::Clipboard;
 use oneclient_core::settings::LauncherSettings;
 
 use super::settings_page;
-use crate::components::{Button, ColorPicker, ContextMenu, Icon, IconType, toggle};
+use crate::components::{
+    Button, ColorPicker, ContextMenu, Icon, IconType, TooltipPlacement, toggle, toggle_controlled,
+    use_tooltip_anchor,
+};
 use crate::hooks::{Actions, use_debounced, use_dispatch, use_settings_snapshot};
 use crate::i18n::{t, tf};
 use crate::layout::SearchItem;
 use crate::routes::Route;
+use crate::theme::shared::share_code;
 use crate::theme::{
-    colors, copy_family, delete_theme, duplicate_theme, export_theme, family_variants,
-    import_theme, is_known, system_theme_id, text_size,
+    ImportedTheme, Theme, colors, copy_family, delete_theme, duplicate_theme, export_theme,
+    family_variants, glass, import_theme, import_theme_code, is_known, resolve_theme,
+    system_theme_id, text_size,
 };
+use crate::ui::border_all_color;
 use crate::view::app::settings::appearance_picker::{
-    compose_theme, section, section_with_action, split_theme, style_picker, theme_mode_picker,
+    Mode, compose_theme, section_with_action, split_theme, style_picker, theme_icon,
+    theme_mode_picker,
 };
-use crate::view::app::settings::{resettable, settings_row};
+use crate::view::app::settings::{
+    confirm_dialog, readable_secondary, resettable, section_header, settings_row,
+};
 
 #[derive(PartialEq)]
 pub struct SettingsAppearance;
@@ -28,6 +38,7 @@ impl Component for SettingsAppearance {
         let dense = Platform::get().current_window().root_size.read().width < 1080.;
         let defaults = LauncherSettings::default();
         let dispatch = use_dispatch();
+        let system_contrast = crate::motion::use_system_high_contrast();
 
         let dynamic_bg = use_state({
             let v = settings.dynamic_background_enabled;
@@ -70,46 +81,87 @@ impl Component for SettingsAppearance {
             persist_accent.edit_settings(|settings| settings.accent_color = value);
         });
 
+        let flip_full_pages = EventHandler::new({
+            let dispatch = dispatch.clone();
+            move |()| {
+                dispatch.edit_settings(|settings| {
+                    settings.fullscreen_workspaces = !settings.fullscreen_workspaces;
+                });
+            }
+        });
+
+        // Same pickers as the onboarding Appearance step. The style cards add columns as the page
+        // widens, so they keep their proportions
         settings_page()
             .child(
-                // Same pickers as the onboarding Appearance step. The style cards add columns
-                // as the page widens, so they keep their proportions
                 rect()
                     .vertical()
                     .width(Size::fill())
                     .spacing(20.)
                     .padding(Gaps::new(0., 0., 12., 0.))
-                    .child(section(
-                        t("oneclient.settings.appearance.mode"),
-                        theme_mode_picker(&settings.theme, &dispatch),
-                    ))
+                    .child(super::FocusAnchor {
+                        id: "appearance.theme",
+                        inline: false,
+                        heading: Some(t("oneclient.settings.appearance.mode")),
+                        child: theme_mode_picker(&settings.theme, &dispatch).into_element(),
+                    })
                     .child(section_with_action(
                         t("oneclient.settings.appearance.style"),
                         Some(theme_actions(&dispatch)),
-                        style_picker(&settings.theme, dense, true),
+                        style_picker(
+                            &settings.theme,
+                            dense,
+                            Some(crate::layout::settings_content_widths()),
+                        ),
                     )),
             )
-            .child(
-                rect()
-                    .vertical()
-                    .width(Size::fill())
-                    .spacing(4.)
-                    .padding(Gaps::new(8., 0., 0., 0.))
-                    .child(accent_color_row(accent, defaults.accent_color.clone()))
-                    .child(dynamic_background_row(
-                        dynamic_bg,
-                        defaults.dynamic_background_enabled,
-                    ))
-                    .child(animations_row(animations_on, defaults.animations_enabled)),
-            )
-            .child(
-                rect().padding(Gaps::new(8., 0., 0., 0.)).child(
-                    label()
-                        .text(t("oneclient.settings.appearance.language_hint"))
-                        .font_size(text_size(12.))
-                        .color(colors::fg_primary()),
+            .child(section_header(t(
+                "oneclient.settings.appearance.section.effects",
+            )))
+            .child(super::focus_anchor(
+                "appearance.fullscreen_workspaces",
+                settings_row(
+                    IconType::LayoutTop,
+                    t("oneclient.settings.appearance.fullscreen_workspaces.title"),
+                    t("oneclient.settings.appearance.fullscreen_workspaces.description"),
+                    super::resettable_when(
+                        toggle_controlled(settings.fullscreen_workspaces, flip_full_pages.clone()),
+                        settings.fullscreen_workspaces != defaults.fullscreen_workspaces,
+                        flip_full_pages,
+                    ),
                 ),
-            )
+            ))
+            .child(accent_color_row(accent, defaults.accent_color.clone()))
+            .child(dynamic_background_row(
+                dynamic_bg,
+                defaults.dynamic_background_enabled,
+            ))
+            .child(animations_row(animations_on, defaults.animations_enabled))
+            .child(flag_row(
+                &dispatch,
+                "appearance.high_contrast",
+                IconType::Eye,
+                t("oneclient.settings.appearance.high_contrast.title"),
+                t(if system_contrast {
+                    "oneclient.settings.appearance.high_contrast.system"
+                } else {
+                    "oneclient.settings.appearance.high_contrast.description"
+                }),
+                settings.high_contrast,
+                defaults.high_contrast,
+                |settings| &mut settings.high_contrast,
+            ))
+            .child(flag_row(
+                &dispatch,
+                "appearance.controller_navigation",
+                IconType::Sliders04,
+                t("oneclient.settings.appearance.controller_navigation.title"),
+                t("oneclient.settings.appearance.controller_navigation.description"),
+                settings.controller_navigation,
+                defaults.controller_navigation,
+                |settings| &mut settings.controller_navigation,
+            ))
+            .child(language_link())
             .into_element()
     }
 }
@@ -124,11 +176,71 @@ fn select_family(dispatch: &Actions, family: &str) {
     });
 }
 
+fn select_imported(dispatch: &Actions, imported: &ImportedTheme) {
+    dispatch.edit_settings(|settings| {
+        if let Some(id) = imported_setting(&settings.theme, imported) {
+            settings.theme = id;
+        }
+    });
+}
+
+fn imported_setting(current: &str, imported: &ImportedTheme) -> Option<String> {
+    let mode = match imported.only_light {
+        Some(true) => Mode::Light,
+        Some(false) => Mode::Dark,
+        None => split_theme(current).1,
+    };
+    compose_theme(&imported.family, mode)
+}
+
+/// "Looking to change your language?" with a link to the Language page
+fn language_link() -> impl IntoElement {
+    let mut hovered = use_state(|| false);
+    let a11y_id = use_a11y();
+    let keyboard = use_focus(a11y_id)() == Focus::Keyboard;
+    let link = t("oneclient.settings.appearance.language_link");
+    rect()
+        .horizontal()
+        .cross_align(Alignment::Center)
+        .spacing(6.)
+        .padding(Gaps::new(12., 0., 0., 0.))
+        .child(
+            label()
+                .text(t("oneclient.settings.appearance.language_hint"))
+                .font_size(text_size(12.))
+                .color(readable_secondary()),
+        )
+        .child(
+            rect()
+                .a11y_id(a11y_id)
+                .a11y_role(AccessibilityRole::Link)
+                .a11y_focusable(true)
+                .a11y_alt(link)
+                .cursor(CursorIcon::Pointer)
+                .on_pointer_enter(move |_| hovered.set_if_modified(true))
+                .on_pointer_leave(move |_| hovered.set_if_modified(false))
+                .on_press(|_| {
+                    let _ = RouterContext::get().replace(Route::SettingsLanguage {});
+                })
+                .child(
+                    label()
+                        .text(link)
+                        .font_size(text_size(12.))
+                        .font_weight(FontWeight::MEDIUM)
+                        // The link color the Markdown pages use, readable on every surface
+                        .color(colors::code_info())
+                        .maybe(*hovered.read() || keyboard, |el| {
+                            el.text_decoration(TextDecoration::Underline)
+                        }),
+                ),
+        )
+}
+
 fn open_editor(id: String) {
     let _ = RouterContext::get().push(Route::SettingsThemeEditor { id });
 }
 
-/// New custom themes start as a copy of the built-in PolyGlass dark and light pair
+/// New custom themes start as a copy of the built-in Polyfrost dark and light pair
 fn create_theme(dispatch: &Actions) {
     let dispatch = dispatch.clone();
     // The window task below has no component context to find the router in
@@ -165,6 +277,7 @@ fn theme_actions(dispatch: &Actions) -> Element {
                 .text(text),
         )
         .child(import_button(dispatch))
+        .child(paste_code_button(dispatch))
         .into_element()
 }
 
@@ -187,7 +300,7 @@ fn import_button(dispatch: &Actions) -> Element {
                     return;
                 };
                 match import_theme(file.path()).await {
-                    Ok(id) => select_family(&dispatch, &id),
+                    Ok(imported) => select_imported(&dispatch, &imported),
                     Err(err) => notify_failure(
                         &dispatch,
                         t("oneclient.settings.appearance.theme.import_failed"),
@@ -201,6 +314,88 @@ fn import_button(dispatch: &Actions) -> Element {
         .into_element()
 }
 
+fn paste_code_button(dispatch: &Actions) -> Element {
+    let dispatch = dispatch.clone();
+    let text = t("oneclient.settings.appearance.theme.paste_code");
+    Button::new()
+        .secondary()
+        .small()
+        .alt(text)
+        .tooltip(t("oneclient.settings.appearance.theme.paste_code_hint"))
+        .on_press(move |_| {
+            let dispatch = dispatch.clone();
+            spawn_in_window(async move {
+                let imported = match Clipboard::get() {
+                    Ok(code) => import_theme_code(&code).await,
+                    Err(err) => Err(anyhow::anyhow!("{err:?}")),
+                };
+                match imported {
+                    Ok(imported) => select_imported(&dispatch, &imported),
+                    Err(err) => notify_failure(
+                        &dispatch,
+                        t("oneclient.settings.appearance.theme.import_failed"),
+                        err,
+                    ),
+                }
+            });
+        })
+        .child(Icon::new(IconType::ClipboardCheck).size(14.))
+        .text(text)
+        .into_element()
+}
+
+pub(super) const KEBAB_SIZE: f32 = 22.;
+
+/// The kebab itself, in the previewed theme
+#[derive(PartialEq)]
+struct ThemeFileButton {
+    alt: String,
+    preview: Theme,
+    on_press: EventHandler<()>,
+}
+
+impl Component for ThemeFileButton {
+    fn render(&self) -> impl IntoElement {
+        let mut hovered = use_state(|| false);
+        let alt = self.alt.clone();
+        let on_press = self.on_press.clone();
+        let a11y_id = use_a11y();
+        let keyboard = crate::layout::own_keyboard_ring(use_focus(a11y_id)());
+        let tooltip = use_tooltip_anchor(Some(alt.clone().into()), TooltipPlacement::Top);
+        let preview = &self.preview;
+        let palette = preview.colors;
+        let radius = 6. * preview.radius_scale;
+        let face = rect().corner_radius(CornerRadius::new_all(radius));
+        let face = if preview.liquid_glass {
+            glass::panel(face, preview, radius, palette.card.0)
+        } else {
+            face.background(palette.card.0)
+                .border(border_all_color(1., palette.border.0))
+        };
+        let face = face
+            .width(Size::px(KEBAB_SIZE))
+            .height(Size::px(KEBAB_SIZE))
+            .center()
+            .maybe(*hovered.read(), |el| {
+                el.background(palette.text.0.with_a(28))
+            })
+            .maybe(keyboard, |el| {
+                el.border(border_all_color(1.5, palette.text.0))
+            })
+            .a11y_id(a11y_id)
+            .a11y_role(AccessibilityRole::Button)
+            .a11y_focusable(true)
+            .a11y_alt(alt)
+            .cursor(CursorIcon::Pointer)
+            // The tooltip owns pointer-enter and pointer-leave on this rect
+            .on_pointer_over(move |_| hovered.set_if_modified(true))
+            .on_pointer_out(move |_| hovered.set_if_modified(false))
+            .on_press(move |_| on_press.call(()))
+            .child(theme_icon(preview, "dots-vertical", 14., palette.text.0));
+        tooltip.attach(face)
+    }
+}
+
 /// The kebab menu on a style card; custom families can also be edited and deleted
 #[derive(PartialEq)]
 pub(super) struct ThemeFileMenu {
@@ -209,32 +404,34 @@ pub(super) struct ThemeFileMenu {
     pub(super) custom: bool,
     /// Owned by the card so a right-click on it opens this menu too
     pub(super) menu_at: State<Option<(f32, f32)>>,
+    /// The theme the card previews; the button is drawn in it like the card's Play button,
+    /// so every card keeps its own look whichever style is applied
+    pub(super) preview: Theme,
+    /// From the card's edges to the preview's content, so the button lines up with its panel
+    pub(super) inset: f32,
 }
 
 impl Component for ThemeFileMenu {
     fn render(&self) -> impl IntoElement {
         let mut anchor = use_state(|| (0., 0.));
         let mut menu_at = self.menu_at;
+        let mut deleting = use_state(|| false);
         let dispatch = use_dispatch();
         let alt = tf("oneclient.settings.appearance.theme.actions", &[&self.name]);
+        let face = ThemeFileButton {
+            alt,
+            preview: self.preview.clone(),
+            on_press: (move |()| menu_at.set(Some(*anchor.peek()))).into(),
+        };
 
         rect()
-            .position(Position::new_absolute().top(8.).right(8.))
+            .position(Position::new_absolute().top(self.inset).right(self.inset))
             .layer(Layer::Relative(3))
             .on_sized(move |event: Event<SizedEventData>| {
                 let frame = event.data().area;
                 anchor.set_if_modified((frame.min_x(), frame.max_y()));
             })
-            .child(
-                Button::new()
-                    .icon()
-                    .width(Size::px(26.))
-                    .height(Size::px(26.))
-                    .alt(alt.clone())
-                    .tooltip(alt)
-                    .on_press(move |_| menu_at.set(Some(*anchor.peek())))
-                    .child(Icon::new(IconType::DotsVertical).size(14.)),
-            )
+            .child(face)
             .maybe_child((*menu_at.read()).map(|(x, y)| {
                 let mut menu = ContextMenu::new(x, y).title(self.name.clone());
                 if self.custom {
@@ -247,38 +444,60 @@ impl Component for ThemeFileMenu {
                 }
                 menu = theme_file_actions(menu, &self.id, &dispatch);
                 if self.custom {
-                    menu = theme_delete_action(menu, &self.id, &dispatch);
+                    menu = menu.separator().danger_action(
+                        IconType::Trash01,
+                        t("oneclient.common.delete"),
+                        move |()| deleting.set(true),
+                    );
                 }
                 menu.on_close(move |()| menu_at.set(None))
+            }))
+            .maybe_child((*deleting.read()).then(|| {
+                let id = self.id.clone();
+                let dispatch = dispatch.clone();
+                confirm_dialog(
+                    tf(
+                        "oneclient.settings.appearance.theme.delete_confirm.title",
+                        &[&self.name],
+                    ),
+                    t("oneclient.settings.appearance.theme.delete_confirm.body"),
+                    t("oneclient.common.delete"),
+                    (move |()| deleting.set(false)).into(),
+                    (move |()| {
+                        deleting.set(false);
+                        delete_family(&id, &dispatch);
+                    })
+                    .into(),
+                )
             }))
     }
 }
 
-fn theme_delete_action(menu: ContextMenu, id: &str, dispatch: &Actions) -> ContextMenu {
+fn delete_family(id: &str, dispatch: &Actions) {
     let id = id.to_owned();
     let dispatch = dispatch.clone();
-    menu.separator()
-        .danger_action(IconType::Trash01, t("oneclient.common.delete"), move |()| {
-            let id = id.clone();
-            let dispatch = dispatch.clone();
-            spawn_in_window(async move {
-                // Capture the ids that name this family before deletion, then repair only
-                // the current selection if it actually became invalid.
-                let affected = family_ids(&id);
-                match delete_theme(&id).await {
-                    Ok(()) => dispatch.edit_settings(|settings| {
-                        if theme_needs_fallback(&settings.theme, &affected, is_known) {
-                            settings.theme = "dark".into();
-                        }
-                    }),
-                    Err(err) => notify_failure(
-                        &dispatch,
-                        t("oneclient.settings.appearance.theme.delete_failed"),
-                        err,
-                    ),
+    spawn_in_window(async move {
+        // Capture the ids that name this family before deletion, then repair only
+        // the current selection if it actually became invalid.
+        let affected = family_ids(&id);
+        match delete_theme(&id).await {
+            Ok(()) => {
+                for id in &affected {
+                    super::theme_editor::clear_draft(id);
                 }
-            });
-        })
+                dispatch.edit_settings(|settings| {
+                    if theme_needs_fallback(&settings.theme, &affected, is_known) {
+                        settings.theme = "dark".into();
+                    }
+                });
+            }
+            Err(err) => notify_failure(
+                &dispatch,
+                t("oneclient.settings.appearance.theme.delete_failed"),
+                err,
+            ),
+        }
+    });
 }
 
 /// Every setting value that selects the family `id` belongs to
@@ -349,6 +568,34 @@ fn theme_file_actions(menu: ContextMenu, id: &str, dispatch: &Actions) -> Contex
         }
     };
 
+    let copy_code = {
+        let id = id.to_owned();
+        let dispatch = dispatch.clone();
+        move |()| {
+            let copied = share_code(&id).and_then(|code| {
+                Clipboard::set(code).map_err(|err| anyhow::anyhow!("{err:?}"))
+            });
+            match copied {
+                Ok(()) => dispatch
+                    .notify(if resolve_theme(&id).colors.light {
+                        t("oneclient.settings.appearance.theme.code_copied.light")
+                    } else {
+                        t("oneclient.settings.appearance.theme.code_copied.dark")
+                    })
+                    .body(t("oneclient.settings.appearance.theme.code_copied.body"))
+                    .icon(IconType::ClipboardCheck)
+                    .info()
+                    .toast_only()
+                    .send(),
+                Err(err) => notify_failure(
+                    &dispatch,
+                    t("oneclient.settings.appearance.theme.code_failed"),
+                    err,
+                ),
+            }
+        }
+    };
+
     menu.action(
         IconType::Copy01,
         t("oneclient.settings.appearance.theme.duplicate"),
@@ -358,6 +605,11 @@ fn theme_file_actions(menu: ContextMenu, id: &str, dispatch: &Actions) -> Contex
         IconType::Download01,
         t("oneclient.settings.appearance.theme.export"),
         export,
+    )
+    .action(
+        IconType::Share01,
+        t("oneclient.settings.appearance.theme.copy_code"),
+        copy_code,
     )
 }
 
@@ -403,13 +655,57 @@ fn dynamic_background_row(enabled: State<bool>, default: bool) -> impl IntoEleme
     )
 }
 
+#[allow(clippy::too_many_arguments)]
+fn flag_row(
+    dispatch: &Actions,
+    id: &'static str,
+    icon: IconType,
+    title: &'static str,
+    description: &'static str,
+    on: bool,
+    default: bool,
+    field: fn(&mut LauncherSettings) -> &mut bool,
+) -> impl IntoElement {
+    let dispatch = dispatch.clone();
+    let flip = EventHandler::new(move |()| {
+        dispatch.edit_settings(|settings| {
+            let field = field(settings);
+            *field = !*field;
+        });
+    });
+    super::focus_anchor(
+        id,
+        settings_row(
+            icon,
+            title,
+            description,
+            super::resettable_when(toggle_controlled(on, flip.clone()), on != default, flip),
+        ),
+    )
+}
+
 fn animations_row(animations_on: State<bool>, default: bool) -> impl IntoElement {
     settings_row(
         IconType::Play,
         t("oneclient.settings.appearance.animations.title"),
-        t("oneclient.settings.appearance.animations.description"),
+        t(if crate::motion::use_system_reduced_motion() {
+            "oneclient.settings.appearance.animations.system_reduced"
+        } else {
+            "oneclient.settings.appearance.animations.description"
+        }),
         resettable(toggle(animations_on), animations_on, default),
     )
+}
+
+inventory::submit! {
+    SearchItem {
+        id: "appearance.fullscreen_workspaces",
+        icon: IconType::LayoutTop,
+        title: "oneclient.settings.appearance.fullscreen_workspaces.title",
+        description: "oneclient.settings.appearance.fullscreen_workspaces.description",
+        keywords: &["popup", "modal", "fullscreen", "workspace"],
+        route: Route::SettingsAppearance {},
+    }
 }
 
 inventory::submit! {
@@ -447,6 +743,28 @@ inventory::submit! {
 
 inventory::submit! {
     SearchItem {
+        id: "appearance.high_contrast",
+        icon: IconType::Eye,
+        title: "oneclient.settings.appearance.high_contrast.title",
+        description: "oneclient.settings.appearance.high_contrast.description",
+        keywords: &["contrast", "accessibility", "readable", "colors"],
+        route: Route::SettingsAppearance {},
+    }
+}
+
+inventory::submit! {
+    SearchItem {
+        id: "appearance.controller_navigation",
+        icon: IconType::Sliders04,
+        title: "oneclient.settings.appearance.controller_navigation.title",
+        description: "oneclient.settings.appearance.controller_navigation.description",
+        keywords: &["controller", "gamepad", "xbox", "playstation"],
+        route: Route::SettingsAppearance {},
+    }
+}
+
+inventory::submit! {
+    SearchItem {
         id: "appearance.theme",
         icon: IconType::Colors,
         title: "oneclient.onboarding.summary.accessibility.theme",
@@ -458,7 +776,24 @@ inventory::submit! {
 
 #[cfg(test)]
 mod tests {
-    use super::theme_needs_fallback;
+    use super::{imported_setting, theme_needs_fallback};
+    use crate::theme::ImportedTheme;
+
+    #[test]
+    fn a_single_imported_variant_is_the_one_shown() {
+        let select = |current, only_light| {
+            let imported = ImportedTheme {
+                family: "polyglass-dark".into(),
+                only_light,
+            };
+            imported_setting(current, &imported).unwrap()
+        };
+        assert_eq!(select("dark", Some(true)), "polyglass-light");
+        assert_eq!(select("light", Some(false)), "polyglass-dark");
+        assert_eq!(select("system:dark", Some(true)), "polyglass-light");
+        assert_eq!(select("light", None), "polyglass-light");
+        assert_eq!(select("system:dark", None), "system:polyglass-dark");
+    }
 
     #[test]
     fn deleting_a_theme_repairs_only_the_current_invalid_selection() {

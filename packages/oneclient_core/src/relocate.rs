@@ -27,6 +27,7 @@ struct InProgress;
 impl InProgress {
     fn begin() -> Self {
         IN_PROGRESS.store(true, Ordering::SeqCst);
+        crate::images::wait_for_deletion();
         Self
     }
 }
@@ -418,6 +419,13 @@ fn busy_reason(state: &LauncherState) -> Option<String> {
         return Some("Wait for the sync from the shared folder to finish first.".to_string());
     }
 
+    if crate::busy::any_cluster_writing()
+        || !crate::busy::modpack_job_idle()
+        || crate::busy::import_running()
+    {
+        return Some("Wait for the running install or import to finish first.".to_string());
+    }
+
     let active = state.games.active_ids().len();
     if active == 0 {
         return None;
@@ -456,6 +464,9 @@ fn config_owned_names(dir: &Path) -> Vec<OsString> {
             paths::damaged_settings_file(),
             paths::auth_file(),
             paths::logs_dir(),
+            paths::shader_cache_dir(),
+            paths::ipc_socket(),
+            paths::ipc_lock(),
         ]
         .into_iter()
         .flatten()

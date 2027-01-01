@@ -49,18 +49,19 @@ pub use auth::{
     RemoveAccountKeys, SetDefaultAccountKeys, UseRefreshAccount, UseRemoveAccount,
     UseSetDefaultAccount, accounts_have_microsoft, invalidate_auth_queries,
     login_code_already_handled, mutation_error, mutation_is_pending, mutation_is_running,
-    mutation_ok, reset_login_code_dedup, try_account, try_accounts, try_default_account,
-    use_account, use_accounts, use_add_microsoft_account, use_add_offline_account,
-    use_begin_microsoft_login, use_cancel_microsoft_login, use_current_account,
-    use_default_account, use_finish_microsoft_login, use_refresh_account, use_refresh_all_accounts,
-    use_remove_account, use_set_default_account,
+    reset_login_code_dedup, try_account, try_accounts, try_default_account, use_account,
+    use_accounts, use_add_microsoft_account, use_add_offline_account, use_begin_microsoft_login,
+    use_cancel_microsoft_login, use_current_account, use_default_account,
+    use_finish_microsoft_login, use_refresh_account, use_refresh_all_accounts, use_remove_account,
+    use_set_default_account,
 };
 pub use bisect::{BisectAction, BisectMutation, bisect_report, use_bisect, use_bisect_mutation};
 pub use bundles::{
-    AvailableBundlesQuery, ClusterBundles, OnboardingBundlesQuery, available_bundles,
-    bundle_overrides_map, bundles_with_status_items, imported_modpacks_list, modpack_sources_map,
-    onboarding_bundles_items, use_available_bundles, use_bundle_overrides, use_bundle_updates,
-    use_bundles_with_status, use_imported_modpacks, use_modpack_sources, use_onboarding_bundles,
+    AvailableBundlesQuery, BundleOverridesQuery, BundlesWithStatusQuery, ClusterBundles,
+    OnboardingBundlesQuery, available_bundles, bundle_overrides_map, bundles_with_status_items,
+    imported_modpacks_list, modpack_sources_map, onboarding_bundles_items, use_available_bundles,
+    use_bundle_overrides, use_bundle_updates, use_bundles_with_status, use_imported_modpacks,
+    use_modpack_sources, use_onboarding_bundles,
 };
 pub(crate) use bundles::{
     UNCREATED_CLUSTER, bundle_plan, bundle_taken, pkg_key, shared_mod_keys, toggle_keys,
@@ -70,8 +71,9 @@ pub use changelog::{
     use_changelog,
 };
 pub use cluster_content::{
-    cluster_content_items, use_cluster_content, use_folder_packs, use_is_migration_source,
-    use_migratable_routes, use_mods_folder_sync, use_packs_folder_watch, use_shadowed_mods,
+    ClusterContentQuery, cluster_content_items, use_cluster_content, use_folder_packs,
+    use_is_migration_source, use_migratable_routes, use_mods_folder_sync, use_packs_folder_watch,
+    use_shadowed_mods,
 };
 pub use clusters::{
     GraphicsBackendQuery, use_cluster, use_clusters, use_graphics_backend, use_has_game_options,
@@ -96,8 +98,8 @@ pub use logs::{
 pub use migration::{MigrationQuery, has_migration_data, migration_detection, use_migration};
 pub(crate) use mutations::{take_bundles, turn_on_bundles};
 pub use mutations::{
-    ClusterAction, ClusterMutation, invalidate_cluster_content_queries, invalidate_cluster_queries,
-    invalidate_profile_queries, use_cluster_mutation,
+    ClusterAction, ClusterMutation, invalidate_after_cli, invalidate_cluster_content_queries,
+    invalidate_cluster_queries, invalidate_profile_queries, use_cluster_mutation,
 };
 pub use package_updates::{PackageUpdatesQuery, package_updates, stale_hashes, use_package_updates};
 pub use packages::ALL_VERSIONS;
@@ -113,8 +115,8 @@ pub use schematics::{
     use_schematic_folder_watch,
 };
 pub use screenshots::{
-    ScreenshotAction, UseScreenshotAction, invalidate_screenshots_queries, try_cluster_screenshots,
-    use_cluster_screenshots, use_local_image, use_screenshot_action, use_screenshot_folder_watch,
+    delete_screenshots, invalidate_screenshots_queries, try_cluster_screenshots,
+    use_cluster_screenshots, use_local_image, use_screenshot_folder_watch,
 };
 pub use settings_profiles::{
     try_game_profile, use_cluster_profile, use_cluster_settings, use_game_profile,
@@ -130,8 +132,9 @@ pub use storage::{
 };
 pub use tos::{TermsQuery, terms_document, terms_error, terms_is_loading, use_terms};
 pub use version_metadata::{
-    cluster_art_url, pick_version_metadata, refresh_version_art_gallery, resolve_art_url,
-    use_version_art, use_version_art_gallery, use_version_metadata,
+    cluster_art_url, invalidate_version_queries, pick_version_metadata,
+    refresh_version_art_gallery, resolve_art_url, use_version_art, use_version_art_gallery,
+    use_version_metadata,
 };
 pub use versions::{
     GameVersion, JavaMajorsQuery, game_versions, java_majors, loader_versions, use_game_versions,
@@ -139,7 +142,7 @@ pub use versions::{
 };
 pub use worlds::{
     add_world_datapacks, delete_world, delete_world_datapack, invalidate_cluster_worlds,
-    invalidate_world_contents, spawn_world_task, try_cluster_worlds, try_world_datapacks,
-    try_world_size, use_cluster_worlds, use_saves_folder_watch, use_world_datapacks,
-    use_world_size,
+    invalidate_world_contents, spawn_world_imports, spawn_world_task, try_cluster_worlds,
+    try_world_datapacks, try_world_size, use_cluster_worlds, use_saves_folder_watch,
+    use_world_datapacks, use_world_size,
 };

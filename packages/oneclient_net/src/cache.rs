@@ -98,19 +98,18 @@ pub async fn fetch_cached(
         }
     };
 
-    match client.send(request).await {
-        Ok(res) if res.status() == StatusCode::NOT_MODIFIED => {
+    match client.send_and_read(request.into()).await {
+        Ok((status, _, _, _)) if status == StatusCode::NOT_MODIFIED => {
             tracing::debug!("cache hit (304)");
             cached(false).await
         }
-        Ok(res) if res.status().is_success() => {
-            let server_etag = res
-                .headers()
+        Ok((status, headers, _, bytes)) if status.is_success() => {
+            let server_etag = headers
                 .get(header::ETAG)
                 .and_then(|value| value.to_str().ok())
                 .map(str::to_string);
 
-            let bytes = res.bytes().await?.to_vec();
+            let bytes = bytes.to_vec();
             polyio::write_atomic(cache_path, &bytes).await?;
 
             let etag = match (&server_etag, policy) {
@@ -129,8 +128,8 @@ pub async fn fetch_cached(
                 stale: false,
             }))
         }
-        Ok(res) => {
-            tracing::warn!(status = %res.status(), "unexpected response; using cache if present");
+        Ok((status, _, _, _)) => {
+            tracing::warn!(%status, "unexpected response; using cache if present");
             cached(true).await
         }
         Err(err) => {

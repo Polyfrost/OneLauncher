@@ -6,7 +6,6 @@ pub struct TabItem {
     label: String,
     active: bool,
     count: Option<String>,
-    accent: Option<Color>,
     on_press: Option<EventHandler<Event<PressEventData>>>,
 }
 
@@ -16,7 +15,6 @@ impl TabItem {
             label: label.into(),
             active,
             count: None,
-            accent: None,
             on_press: None,
         }
     }
@@ -24,11 +22,6 @@ impl TabItem {
     #[allow(dead_code)]
     pub fn count_text(mut self, text: impl Into<String>) -> Self {
         self.count = Some(text.into());
-        self
-    }
-
-    pub fn accent(mut self, color: Color) -> Self {
-        self.accent = Some(color);
         self
     }
 
@@ -89,7 +82,7 @@ impl TabBar {
     }
 }
 
-fn tab_label(text: &str, font_size: f32, active: bool, accent: Option<Color>) -> impl IntoElement {
+fn tab_label(text: &str, font_size: f32, active: bool) -> impl IntoElement {
     const ACTIVE_WEIGHT: FontWeight = FontWeight::MEDIUM;
 
     rect()
@@ -124,11 +117,11 @@ fn tab_label(text: &str, font_size: f32, active: bool, accent: Option<Color>) ->
                             FontWeight::NORMAL
                         })
                         .max_lines(1)
-                        .color(accent.unwrap_or(if active {
+                        .color(if active {
                             colors::fg_primary()
                         } else {
                             colors::fg_secondary()
-                        }))
+                        })
                         .text_align(TextAlign::Center),
                 ),
         )
@@ -176,7 +169,6 @@ impl IntoElement for TabBar {
                     label: tab.label,
                     active: tab.active,
                     count: tab.count,
-                    accent: tab.accent,
                     font_size,
                     min_width,
                     on_press: tab.on_press,
@@ -192,7 +184,6 @@ struct TabButton {
     label: String,
     active: bool,
     count: Option<String>,
-    accent: Option<Color>,
     font_size: f32,
     min_width: Option<f32>,
     on_press: Option<EventHandler<Event<PressEventData>>>,
@@ -205,7 +196,7 @@ impl Component for TabButton {
 
         let active = self.active;
         let font_size = self.font_size;
-        let underline_on = active || focus().is_focused();
+        let focused = focus() == Focus::Keyboard;
 
         let mut el = rect()
             .vertical()
@@ -214,8 +205,14 @@ impl Component for TabButton {
             .map(self.min_width, |el, w| el.min_width(Size::px(w)))
             .a11y_id(a11y_id)
             .a11y_focusable(true)
-            .a11y_role(AccessibilityRole::Button)
-            .cursor(CursorIcon::Pointer);
+            .a11y_role(AccessibilityRole::Tab)
+            .a11y_builder(move |node| node.set_selected(active))
+            .cursor(CursorIcon::Pointer)
+            // The underline alone looks the same as the tab that is already open
+            .maybe(crate::layout::own_keyboard_ring(focus()), |el| {
+                el.corner_radius(rounded(6.))
+                    .border(crate::ui::border_all_color(1., colors::brand()))
+            });
 
         if let Some(handler) = self.on_press.clone() {
             el = el.on_press(move |e| handler.call(e));
@@ -231,15 +228,15 @@ impl Component for TabButton {
                     rect()
                         .vertical()
                         .content(Content::Fit)
-                        .child(tab_label(&self.label, font_size, active, self.accent))
+                        .child(tab_label(&self.label, font_size, active))
                         .child(
                             rect()
                                 .height(Size::px(2.))
                                 .width(Size::fill_minimum())
                                 .margin(Gaps::new_symmetric(0., 4.0))
                                 .corner_radius(rounded(2.))
-                                .background(if underline_on {
-                                    self.accent.unwrap_or_else(colors::fg_primary)
+                                .background(if active || focused {
+                                    colors::fg_primary()
                                 } else {
                                     Color::TRANSPARENT
                                 }),

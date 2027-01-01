@@ -6,19 +6,33 @@ use oneclient_core::relocate::RelocationPlan;
 use oneclient_core::settings::{LaunchBehaviour, LauncherSettings, data_dir};
 use oneclient_core::storage::format_bytes;
 
-use super::{resettable, section_header, settings_page, settings_row};
+use super::{
+    first_section_header, resettable, section_header, settings_control_width, settings_page,
+    settings_row,
+};
 use crate::Route;
 use crate::components::{
     Button, Dropdown, Icon, IconType, OverlayPopup, onedrive_warning, open_folder_button, toggle,
 };
 use crate::hooks::{
     Actions, DiscardLeftoversKeys, mutation_error, mutation_is_running, try_leftovers,
-    use_discard_leftovers, use_dispatch, use_launcher, use_leftovers, use_settings_snapshot,
+    use_cloud_sync, use_discard_leftovers, use_dispatch, use_launcher, use_leftovers,
+    use_settings_snapshot,
 };
 use crate::i18n::{t, tf};
-use crate::layout::SearchItem;
+use crate::layout::{SearchItem, replace_route};
 use crate::theme::{colors, rounded, text_size};
 use crate::ui::{border_all_color, note, path_block};
+
+thread_local! {
+    static TERMS_FROM_SETTINGS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether the Terms page now opening was asked for by Review here, so it can offer a way back
+/// to Settings and skip the "updated since you accepted" wording. Reading it clears it.
+pub(crate) fn take_terms_review_from_settings() -> bool {
+    TERMS_FROM_SETTINGS.replace(false)
+}
 
 #[derive(PartialEq)]
 pub struct SettingsLauncher;
@@ -64,6 +78,26 @@ impl Component for SettingsLauncher {
             move || v
         });
 
+        let synced_any = !use_cloud_sync().statuses.is_empty();
+        let cloud_sync = use_state({
+            let v = settings.cloud_sync.unwrap_or(synced_any);
+            move || v
+        });
+
+        let mut cloud_first = use_state(|| true);
+        let cloud_dispatch = dispatch.clone();
+        use_side_effect(move || {
+            let on = *cloud_sync.read();
+            if *cloud_first.peek() {
+                cloud_first.set(false);
+                return;
+            }
+            cloud_dispatch.edit_settings(|next| next.cloud_sync = Some(on));
+            if on {
+                cloud_dispatch.sync_everything_now();
+            }
+        });
+
         let mut first = use_state(|| true);
         use_side_effect(move || {
             let discord = *discord_rpc.read();
@@ -98,12 +132,13 @@ impl Component for SettingsLauncher {
             .secondary()
             .small()
             .on_press(|_| {
+                TERMS_FROM_SETTINGS.set(true);
                 let _ = RouterContext::get().replace(Route::OnboardingTerms {});
             })
             .text(t("oneclient.settings.launcher.terms.review"));
 
         settings_page()
-            .child(section_header(t(
+            .child(first_section_header(t(
                 "oneclient.settings.launcher.section.general",
             )))
             .child(settings_row(
@@ -111,6 +146,16 @@ impl Component for SettingsLauncher {
                 t("oneclient.settings.launcher.discord_rpc.title"),
                 t("oneclient.settings.launcher.discord_rpc.description"),
                 resettable(toggle(discord_rpc), discord_rpc, defaults.discord_enabled),
+            ))
+            .child(settings_row(
+                IconType::DownloadCloud02,
+                t("oneclient.settings.launcher.cloud_sync.title"),
+                t("oneclient.settings.launcher.cloud_sync.description"),
+                resettable(
+                    toggle(cloud_sync),
+                    cloud_sync,
+                    defaults.cloud_sync.unwrap_or(false),
+                ),
             ))
             .child(settings_row(
                 IconType::AlertTriangle,
@@ -196,7 +241,7 @@ fn launch_behaviour_field(mut selected: State<LaunchBehaviour>) -> impl IntoElem
         .collect();
 
     Dropdown::new(selected.read().label(), options)
-        .width(Size::px(220.))
+        .width(settings_control_width())
         .height(Size::px(34.))
         .on_select(move |idx: usize| {
             if let Some(behaviour) = LaunchBehaviour::ALL.get(idx).copied() {
@@ -209,10 +254,14 @@ fn launch_behaviour_field(mut selected: State<LaunchBehaviour>) -> impl IntoElem
 fn close_behaviour_field(mut background: State<bool>) -> impl IntoElement {
     let exit = t("oneclient.settings.launcher.close_behaviour.exit");
     let to_background = t("oneclient.settings.launcher.close_behaviour.background");
-    let current = if *background.read() { to_background } else { exit };
+    let current = if *background.read() {
+        to_background
+    } else {
+        exit
+    };
 
     Dropdown::new(current, vec![exit.to_string(), to_background.to_string()])
-        .width(Size::px(220.))
+        .width(settings_control_width())
         .height(Size::px(34.))
         .on_select(move |idx: usize| background.set(idx == 1))
 }
@@ -499,7 +548,7 @@ fn confirm_move(
                         .on_press(move |_| {
                             actions.relocate(start.clone());
                             pending.set(None);
-                            let _ = RouterContext::get().replace(Route::Relocating {});
+                            replace_route(Route::Relocating {});
                         })
                         .text(t("oneclient.settings.launcher.move.confirm")),
                 ),
@@ -524,6 +573,17 @@ inventory::submit! {
         title: "oneclient.settings.launcher.discord_rpc.title",
         description: "oneclient.settings.launcher.discord_rpc.description",
         keywords: &["discord", "rpc", "rich presence"],
+        route: Route::SettingsLauncher {},
+    }
+}
+
+inventory::submit! {
+    SearchItem {
+        id: "launcher.cloud_sync",
+        icon: IconType::DownloadCloud02,
+        title: "oneclient.settings.launcher.cloud_sync.title",
+        description: "oneclient.settings.launcher.cloud_sync.description",
+        keywords: &["cloud", "sync", "backup", "devices", "computers"],
         route: Route::SettingsLauncher {},
     }
 }

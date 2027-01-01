@@ -11,6 +11,9 @@ pub struct RemoteBundleEntry {
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BundleManifest {
     pub versions: HashMap<String, HashMap<String, Vec<RemoteBundleEntry>>>,
+    /// The OneClient modpack's Modrinth version id for each game version
+    #[serde(default, rename = "modrinthVersions")]
+    pub modrinth_versions: HashMap<String, String>,
 }
 
 impl BundleManifest {

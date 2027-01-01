@@ -5,8 +5,8 @@ use super::actions::Actions;
 use crate::components::IconType;
 use crate::i18n::{t, tf};
 use crate::launcher;
-use crate::shortcut::{self, ShortcutRequest};
 use crate::state::{AppChannel, LaunchBlock};
+use oneclient_protocol::shortcut::{self, ShortcutRequest};
 
 impl Actions {
     pub fn request_launch_by_folder(&self, folder: String) {
@@ -83,7 +83,7 @@ impl Actions {
             };
 
             let request = ShortcutRequest {
-                cluster_name: cluster.name.clone(),
+                cluster_name: cluster.display_name(),
                 folder_name: cluster.folder_name.clone(),
                 dir: dir.clone(),
                 icon: cluster.modpack_icon_file().filter(|icon| icon.is_file()),
@@ -94,7 +94,7 @@ impl Actions {
                     let name = path
                         .file_name()
                         .map(|name| name.to_string_lossy().into_owned())
-                        .unwrap_or_else(|| cluster.name.clone());
+                        .unwrap_or_else(|| cluster.display_name());
 
                     actions
                         .notify(t("oneclient.shortcut_actions.created.title"))

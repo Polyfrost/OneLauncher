@@ -3,6 +3,7 @@ use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
 use bytes::Bytes;
+use oneclient_polyplus::api;
 use oneclient_polyplus::colors::Palette as Colors;
 use plusrenderer::asset::{self, CosmeticAsset};
 use plusrenderer::container::{CAPABILITIES, ENGINE_CAPABILITIES, MANIFEST, Source};
@@ -181,6 +182,7 @@ pub struct CosmeticBundle {
     pub animation: Option<Bytes>,
     pub controllers: Vec<(String, Bytes)>,
     pub texture: Option<Bytes>,
+    pub glow: Option<Bytes>,
     pub sheet: Option<Bytes>,
     pub pet: Option<Bytes>,
     pub engine: Option<Arc<EngineAsset>>,
@@ -201,6 +203,7 @@ impl PartialEq for CosmeticBundle {
             && self.animation == other.animation
             && self.controllers == other.controllers
             && self.texture == other.texture
+            && self.glow == other.glow
             && self.sheet == other.sheet
             && self.pet == other.pet
     }
@@ -228,12 +231,22 @@ impl CosmeticBundle {
             .or_else(|| self.texture.clone())
     }
 
-    pub fn read(files: Vec<(String, Bytes)>, variant: Option<&str>) -> Result<Self, String> {
-        let names: Vec<&str> = files
+    pub fn read(
+        files: Vec<(String, Bytes)>,
+        variant: Option<&str>,
+        cape: bool,
+    ) -> Result<Self, String> {
+        let mut names: Vec<&str> = files
             .iter()
             .map(|(name, _)| name.as_str())
             .filter(|name| !name.to_ascii_lowercase().ends_with(".idx.png"))
             .collect();
+        let has_base = names.iter().any(|name| {
+            name.to_ascii_lowercase().ends_with(".png") && api::cape_glow_stem(name).is_none()
+        });
+        if cape && has_base {
+            names.retain(|name| api::cape_glow_stem(name).is_none());
+        }
         let parts = bundle::parts(&names);
         let file = |name: &str| {
             files
@@ -242,10 +255,11 @@ impl CosmeticBundle {
                 .map(|(_, data)| data.clone())
         };
         let pick = |index: Option<usize>| index.and_then(|index| file(names[index]));
+        let texture = variant_texture(&names, variant)
+            .or_else(|| cape.then(|| api::cape_base(&names)).flatten())
+            .or_else(|| parts.texture.map(|index| names[index]));
         let mut bundle = Self {
-            texture: variant_texture(&names, variant)
-                .and_then(&file)
-                .or_else(|| pick(parts.texture)),
+            texture: texture.and_then(&file),
             sheet: pick(parts.sheet),
             ..Self::default()
         };
@@ -254,6 +268,15 @@ impl CosmeticBundle {
             bundle.engine = Some(Arc::new(load_engine(&files, &manifest, variant)?));
             return Ok(bundle);
         }
+        let all: Vec<&str> = files
+            .iter()
+            .map(|(name, _)| name.as_str())
+            .filter(|name| !api::is_resource_fork(name))
+            .collect();
+        bundle.glow = texture
+            .filter(|_| cape)
+            .and_then(|texture| api::cape_glow(&all, texture))
+            .and_then(&file);
         bundle.geometry = pick(parts.geometry);
         bundle.animation = pick(parts.animation);
         bundle.pet = file("pet.json");
@@ -406,26 +429,27 @@ mod tests {
                 file("textures/hat.idx.png", png(1)),
             ]
         };
-        let rgba = |variant, colors: &[(&str, i32)]| match CosmeticBundle::read(files(), variant)
-            .unwrap()
-            .engine
-            .as_deref()
-        {
-            Some(engine) => {
-                let colors = colors
-                    .iter()
-                    .map(|(id, rgb)| (id.to_string(), *rgb))
-                    .collect();
-                engine.texture(&colors).unwrap().rgba.to_vec()
-            }
-            None => panic!("no engine asset"),
-        };
+        let rgba =
+            |variant, colors: &[(&str, i32)]| match CosmeticBundle::read(files(), variant, false)
+                .unwrap()
+                .engine
+                .as_deref()
+            {
+                Some(engine) => {
+                    let colors = colors
+                        .iter()
+                        .map(|(id, rgb)| (id.to_string(), *rgb))
+                        .collect();
+                    engine.texture(&colors).unwrap().rgba.to_vec()
+                }
+                None => panic!("no engine asset"),
+            };
         assert_eq!(rgba(None, &[]), [0x10, 0x10, 0x10, 255]);
         assert_eq!(rgba(Some("storm"), &[]), [0, 0, 255, 255]);
         assert_eq!(rgba(None, &[("felt", 0xff_0000)]), [255, 0, 0, 255]);
         assert_eq!(rgba(None, &[("other", 0xff_0000)]), [0x10, 0x10, 0x10, 255]);
 
-        let engine = CosmeticBundle::read(files(), Some("storm"))
+        let engine = CosmeticBundle::read(files(), Some("storm"), false)
             .unwrap()
             .engine
             .unwrap();
@@ -444,7 +468,7 @@ mod tests {
                 file("cat_black.png", "black"),
                 file("cat_tabby.png", "tabby"),
             ];
-            CosmeticBundle::read(files, variant)
+            CosmeticBundle::read(files, variant, false)
                 .unwrap()
                 .texture
                 .unwrap()
@@ -455,8 +479,68 @@ mod tests {
     }
 
     #[test]
+    fn capes_keep_their_glow_apart() {
+        let files = vec![file("a_glow.png", "glow"), file("b.png", "cape")];
+        let bundle = CosmeticBundle::read(files, None, true).unwrap();
+        assert_eq!(bundle.texture.unwrap(), "cape");
+        assert_eq!(bundle.glow.unwrap(), "glow");
+
+        let files = vec![
+            file("cape.png", "cape"),
+            file("cape_glow.png", "glow"),
+            file("textures/icon.png", "icon"),
+            file("__MACOSX/._cape.geo.json", "resource fork"),
+        ];
+        let bundle = CosmeticBundle::read(files, None, true).unwrap();
+        assert_eq!(bundle.texture.unwrap(), "cape");
+        assert_eq!(bundle.glow.unwrap(), "glow");
+    }
+
+    #[test]
+    fn a_glow_named_texture_stays_the_texture() {
+        let bundle = CosmeticBundle::read(vec![file("halo_glow.png", "halo")], None, true).unwrap();
+        assert_eq!(bundle.texture.unwrap(), "halo");
+        assert!(bundle.glow.is_none());
+
+        let files = vec![
+            file("hat.geo.json", "{}"),
+            file("icon.png", "icon"),
+            file("textures/hat_glow.png", "hat"),
+        ];
+        let bundle = CosmeticBundle::read(files, None, false).unwrap();
+        assert_eq!(bundle.texture.unwrap(), "hat");
+        assert!(bundle.glow.is_none());
+    }
+
+    #[test]
+    fn variant_swatches_include_the_glow() {
+        let png = |pixel: [u8; 4]| {
+            let mut png = std::io::Cursor::new(Vec::new());
+            image::RgbaImage::from_pixel(64, 32, image::Rgba(pixel))
+                .write_to(&mut png, image::ImageFormat::Png)
+                .unwrap();
+            Bytes::from(png.into_inner())
+        };
+        let files = vec![
+            file("cape_blue.png", png([0, 0, 0, 0])),
+            file("cape_red.png", png([0, 0, 0, 0])),
+            file("cape_red_glow.png", png([200, 20, 20, 255])),
+            file("__MACOSX/._cape_red_glow.png", "resource fork"),
+        ];
+        let bundle = CosmeticBundle::read(files, Some("red"), true).unwrap();
+        let texture = bundle.swatch().unwrap();
+
+        let swatch = api::build_swatch(&texture, bundle.glow.as_deref(), true).unwrap();
+        let api::SwatchArt::Picture(front) = swatch else {
+            panic!("expected a picture");
+        };
+        let front = image::load_from_memory(&front).unwrap().to_rgba8();
+        assert_eq!(front.get_pixel(0, 0).0, [200, 20, 20, 255]);
+    }
+
+    #[test]
     fn a_broken_manifest_is_an_error() {
         let files = vec![file("manifest.json", "{"), file("hat.geo.json", "{}")];
-        assert!(CosmeticBundle::read(files, None).is_err());
+        assert!(CosmeticBundle::read(files, None, false).is_err());
     }
 }

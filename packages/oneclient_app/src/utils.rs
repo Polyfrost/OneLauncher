@@ -1,17 +1,56 @@
-use std::cmp::Ordering;
 use std::collections::BTreeMap;
+use std::path::Path;
 
 use chrono::{Datelike, NaiveDate};
 use oneclient_common::domain::GameLoader;
 use oneclient_common::{ParsedMcVersion, VersionKey, format_mc_version, parse_mc_version};
-use oneclient_core::BundleArchive;
-use oneclient_core::clusters::Cluster;
+use oneclient_core::clusters::{Cluster, ClusterKind};
 
 pub use oneclient_common::total_ram_mb;
 
 use crate::i18n::{format_placeholders, t, tf};
 
+/// Watching or opening a content folder must never recreate a renamed shared group.
+pub(crate) fn create_content_dir(path: &Path) -> std::io::Result<()> {
+    let shared = oneclient_common::paths::shared_groups_dir().map_err(std::io::Error::other)?;
+    create_content_dir_under(path, &shared)
+}
+
+fn create_content_dir_under(path: &Path, shared: &Path) -> std::io::Result<()> {
+    let Ok(relative) = path.strip_prefix(shared) else {
+        return std::fs::create_dir_all(path);
+    };
+    let mut parts = relative.iter();
+    let Some(group) = parts.next() else {
+        return std::fs::read_dir(shared).map(drop);
+    };
+    let mut dir = shared.join(group);
+    if !dir.is_dir() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            "The shared game folder is missing",
+        ));
+    }
+    // Create descendants one at a time so a concurrent rename cannot
+    // cause create_dir_all to recreate the group after the check.
+    for part in parts {
+        dir.push(part);
+        if let Err(err) = std::fs::create_dir(&dir)
+            && !(err.kind() == std::io::ErrorKind::AlreadyExists && dir.is_dir())
+        {
+            return Err(err);
+        }
+    }
+    Ok(())
+}
+
 pub type ClusterGroups = BTreeMap<ReleaseLine, Vec<Cluster>>;
+
+/// Default display title for built-in OneClient versions that have not been renamed.
+pub fn builtin_oneclient_title(cluster: &Cluster) -> Option<String> {
+    (cluster.kind == ClusterKind::OneClient && !cluster.has_own_name())
+        .then(|| format!("{} OneClient", cluster.mc_version))
+}
 
 /// The modern scheme puts a full release in the first two components (`26.1`) so each
 /// minor is its own line. `1.21.x` is split the same way (`1.21.5`) since it spans many
@@ -372,15 +411,6 @@ pub fn format_day(date: NaiveDate) -> String {
     tf("oneclient.utils.format_day", &[&month, &date.day()])
 }
 
-pub fn bundle_display_name(archive: &BundleArchive) -> String {
-    let category = archive.manifest.category.trim();
-    if category.is_empty() {
-        archive.manifest.name.clone()
-    } else {
-        category.to_string()
-    }
-}
-
 pub fn default_cluster(clusters: Vec<Cluster>, active: Option<i64>) -> Option<Cluster> {
     home_cluster(&clusters, active).cloned()
 }
@@ -392,31 +422,11 @@ pub fn home_cluster(clusters: &[Cluster], active: Option<i64>) -> Option<&Cluste
         .or_else(|| clusters.iter().min_by(|a, b| compare_recent_activity(a, b)))
 }
 
+pub use oneclient_cluster::{compare_recent_activity, version_sort_key};
+
 pub fn sort_clusters_for_home(mut clusters: Vec<Cluster>) -> Vec<Cluster> {
     clusters.sort_by(compare_recent_activity);
     clusters
-}
-
-fn recent_activity(cluster: &Cluster) -> Option<chrono::DateTime<chrono::Utc>> {
-    let created = cluster.created_at.filter(|_| cluster.user_created);
-    cluster.last_played.max(created)
-}
-
-fn compare_recent_activity(a: &Cluster, b: &Cluster) -> Ordering {
-    match (recent_activity(a), recent_activity(b)) {
-        // Most recently played first
-        (Some(a), Some(b)) => b.cmp(&a),
-        (Some(_), None) => Ordering::Less,
-        (None, Some(_)) => Ordering::Greater,
-        // Never played latest version first (major then minor)
-        (None, None) => version_sort_key(&b.mc_version).cmp(&version_sort_key(&a.mc_version)),
-    }
-}
-
-pub fn version_sort_key(version: &str) -> (u32, u32, u32) {
-    parse_mc_version(version)
-        .map(|v| (v.major, v.minor.unwrap_or(0), v.patch.unwrap_or(0)))
-        .unwrap_or((0, 0, 0))
 }
 
 #[cfg(not(target_os = "linux"))]

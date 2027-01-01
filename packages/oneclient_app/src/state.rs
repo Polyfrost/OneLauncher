@@ -1,7 +1,7 @@
 //! [`AppChannel`] gives per-concern subscription a single `watch` channel woke every
 //! consumer and deep-cloned the inbox on every event
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 
 use freya::radio::RadioChannel;
@@ -138,6 +138,7 @@ pub enum OwnerCheck {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct CloudSyncState {
     pub signed_in: bool,
+    pub service_off: bool,
     pub statuses: HashMap<i64, oneclient_core::sync::SyncStatus>,
 }
 
@@ -285,28 +286,42 @@ pub struct RelocationState {
 /// In-flight installs so the button that started one stays disabled until it lands
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct InstallState {
-    pending: HashSet<(i64, ProviderId, String)>,
+    pending: HashMap<(i64, ProviderId, String), usize>,
+    package_requests: HashSet<PackageInstallKey>,
     missing_lookups: HashSet<(i64, String)>,
     missing_found: HashMap<(i64, String), String>,
-    pub flagged: Option<FlaggedInstallPrompt>,
-    pub incompatible: Option<IncompatibleInstallPrompt>,
+    /// Installs waiting for an answer, oldest first, so a second one never replaces the first
+    pub flagged: VecDeque<FlaggedInstallPrompt>,
+    pub incompatible: VecDeque<IncompatibleInstallPrompt>,
     pub modpack_busy: bool,
     pub modpack_project: Option<(ProviderId, String)>,
     pub modpack_cluster: Option<i64>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct PackageInstallKey {
+    pub cluster_id: i64,
+    pub provider: ProviderId,
+    pub project_id: String,
+    pub version_id: String,
+    pub world: Option<String>,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct IncompatibleInstallPrompt {
+    pub offer_undo: bool,
     pub cluster_id: i64,
     pub provider: ProviderId,
     pub project_id: String,
     pub version_id: String,
     pub name: String,
     pub allow_flagged: bool,
+    pub world: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct FlaggedInstallPrompt {
+    pub offer_undo: bool,
     pub cluster_id: i64,
     pub provider: ProviderId,
     pub project_id: String,
@@ -368,13 +383,44 @@ impl InstallState {
         }
     }
 
+    pub(crate) fn has_package_request(&self, request: &PackageInstallKey) -> bool {
+        self.package_requests.contains(request)
+    }
+
+    pub(crate) fn begin_package_request(&mut self, request: &PackageInstallKey) -> bool {
+        if !self.package_requests.insert(request.clone()) {
+            return false;
+        }
+        self.begin(
+            request.cluster_id,
+            request.provider,
+            request.project_id.clone(),
+        );
+        true
+    }
+
+    pub(crate) fn finish_package_request(&mut self, request: &PackageInstallKey) {
+        if self.package_requests.remove(request) {
+            self.finish(request.cluster_id, request.provider, &request.project_id);
+        }
+    }
+
     pub fn begin(&mut self, cluster_id: i64, provider: ProviderId, project_id: String) {
-        self.pending.insert((cluster_id, provider, project_id));
+        *self
+            .pending
+            .entry((cluster_id, provider, project_id))
+            .or_default() += 1;
     }
 
     pub fn finish(&mut self, cluster_id: i64, provider: ProviderId, project_id: &str) {
-        self.pending
-            .remove(&(cluster_id, provider, project_id.to_string()));
+        let key = (cluster_id, provider, project_id.to_string());
+        if let std::collections::hash_map::Entry::Occupied(mut entry) = self.pending.entry(key) {
+            if *entry.get() == 1 {
+                entry.remove();
+            } else {
+                *entry.get_mut() -= 1;
+            }
+        }
     }
 
     #[must_use]
@@ -404,13 +450,13 @@ impl InstallState {
 
     #[must_use]
     pub fn cluster_installing(&self, cluster_id: i64) -> bool {
-        self.pending.iter().any(|(id, _, _)| *id == cluster_id)
+        self.pending.keys().any(|(id, _, _)| *id == cluster_id)
     }
 
     #[must_use]
     pub fn is_installing(&self, cluster_id: i64, provider: ProviderId, project_id: &str) -> bool {
         self.pending
-            .contains(&(cluster_id, provider, project_id.to_string()))
+            .contains_key(&(cluster_id, provider, project_id.to_string()))
     }
 }
 
@@ -501,10 +547,12 @@ impl GameState {
     }
 
     #[must_use]
-    pub fn shared_sync_touches(&self, folder: &DirTarget) -> bool {
+    pub fn shared_sync_holding(&self, folder: &DirTarget) -> Option<i64> {
         self.shared_syncs
-            .values()
-            .any(|folders| folders.contains(folder))
+            .iter()
+            .filter(|(_, folders)| folders.contains(folder))
+            .map(|(cluster_id, _)| *cluster_id)
+            .min()
     }
 
     #[must_use]
@@ -597,6 +645,12 @@ impl GameState {
         self.pending.contains(&cluster_id)
     }
 
+    /// Running, or anywhere between pressing Launch and that
+    #[must_use]
+    pub fn is_in_use(&self, cluster_id: i64) -> bool {
+        self.block_for(cluster_id).is_some()
+    }
+
     #[must_use]
     pub fn is_busy(&self, cluster_id: i64) -> bool {
         self.stage(cluster_id).is_some_and(LaunchStage::is_busy)
@@ -628,7 +682,7 @@ impl GameState {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::view::app::{launch_button_state, shared_dir_taken};
+    use crate::view::app::{FolderHolder, folder_in_use, launch_button_state, shared_dir_holder};
     use crate::view::onboarding::test_support::cluster;
 
     #[test]
@@ -832,10 +886,26 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_startup_sync_says_what_the_button_is_waiting_for() {
+        let game = GameState::default();
+        assert_eq!(
+            launch_button_state(&game, 1, true, false),
+            ("Syncing", false)
+        );
+
+        let mut running = GameState::default();
+        running.stages.insert(1, LaunchStage::Running);
+        assert_eq!(
+            launch_button_state(&running, 1, true, false),
+            ("Running", false)
+        );
+    }
+
     fn crash(cluster_id: i64, title: &str) -> oneclient_events::GameCrash {
         oneclient_events::GameCrash {
             cluster_id,
-            cluster_name: format!("Cluster {cluster_id}"),
+            cluster_name: format!("Instance {cluster_id}"),
             title: title.to_string(),
             exit: String::new(),
             played_secs: 0,
@@ -940,15 +1010,75 @@ mod tests {
         let clusters = [shared, dedicated, elsewhere];
 
         game.start_shared_sync(3, vec![DirTarget::Shared(None), DirTarget::Dedicated]);
-        assert!(shared_dir_taken(&game, &clusters, 1));
-        assert!(!shared_dir_taken(&game, &clusters, 2));
-        assert!(!shared_dir_taken(&game, &clusters, 4));
+        assert!(folder_in_use(&game, &clusters, 1).0);
+        assert!(!folder_in_use(&game, &clusters, 2).0);
+        assert!(!folder_in_use(&game, &clusters, 4).0);
         assert_eq!(
             launch_button_state(&game, 3, false, false),
             ("Syncing", false)
         );
 
         game.end_shared_sync(3);
-        assert!(!shared_dir_taken(&game, &clusters, 1));
+        assert!(!folder_in_use(&game, &clusters, 1).0);
+    }
+
+    #[test]
+    fn a_running_shared_cluster_is_named_as_the_folder_holder() {
+        let mut game = GameState::default();
+        let dedicated = Cluster {
+            kind: oneclient_db::models::ClusterKind::Vanilla,
+            dir_target: DirTarget::Dedicated,
+            ..cluster(3)
+        };
+        let clusters = [cluster(1), cluster(2), dedicated];
+
+        assert!(shared_dir_holder(&game, &clusters, 2).is_none());
+
+        game.stages.insert(1, LaunchStage::Running);
+        assert!(matches!(
+            shared_dir_holder(&game, &clusters, 2),
+            Some(FolderHolder::Game(c)) if c.id == 1
+        ));
+        assert!(folder_in_use(&game, &clusters, 2).0);
+        assert!(shared_dir_holder(&game, &clusters, 1).is_none());
+        assert!(shared_dir_holder(&game, &clusters, 3).is_none());
+
+        game.stages.insert(1, LaunchStage::Exited);
+        assert!(shared_dir_holder(&game, &clusters, 2).is_none());
+        assert!(!folder_in_use(&game, &clusters, 2).0);
+
+        game.start_shared_sync(1, vec![DirTarget::Shared(None)]);
+        assert!(matches!(
+            shared_dir_holder(&game, &clusters, 2),
+            Some(FolderHolder::Sync(Some(c))) if c.id == 1
+        ));
+        assert!(folder_in_use(&game, &clusters, 2).0);
+        assert!(folder_in_use(&game, &clusters, 2).1.is_some());
+        assert!(shared_dir_holder(&game, &clusters, 3).is_none());
+
+        game.end_shared_sync(1);
+        game.start_shared_sync(9, vec![DirTarget::Shared(None)]);
+        assert!(matches!(
+            shared_dir_holder(&game, &clusters, 2),
+            Some(FolderHolder::Sync(None))
+        ));
+        assert_eq!(folder_in_use(&game, &clusters, 2), (true, None));
+        game.start_shared_sync(4, vec![DirTarget::Shared(None)]);
+        assert_eq!(game.shared_sync_holding(&DirTarget::Shared(None)), Some(4));
+        game.end_shared_sync(4);
+        game.end_shared_sync(9);
+        assert!(!folder_in_use(&game, &clusters, 2).0);
+
+        game.start_shared_sync(2, vec![DirTarget::Shared(None)]);
+        assert_eq!(folder_in_use(&game, &clusters, 2), (true, None));
+        game.end_shared_sync(2);
+
+        game.stages.insert(1, LaunchStage::Downloading);
+        let launching = folder_in_use(&game, &clusters, 2).1;
+        game.stages.insert(1, LaunchStage::Running);
+        assert_ne!(launching, folder_in_use(&game, &clusters, 2).1);
+
+        game.pending.insert(2);
+        assert_eq!(folder_in_use(&game, &clusters, 2), (true, None));
     }
 }

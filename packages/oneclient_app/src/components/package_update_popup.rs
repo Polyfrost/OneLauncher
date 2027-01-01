@@ -175,14 +175,12 @@ fn dialog(
     choices: State<HashMap<RowKey, RowChoice>>,
     dont_show_again: State<bool>,
 ) -> impl IntoElement {
-    rect()
+    crate::theme::glass::popup_panel(rect(), 16., colors::card())
         .vertical()
         .width(Size::px(DIALOG_W))
         .height(Size::px(DIALOG_H))
         .max_width(Size::window_percent(95.))
         .overflow(Overflow::Clip)
-        .corner_radius(rounded(16.))
-        .background(colors::card())
         .border(border_all_color(1., colors::component_border()))
         .shadow(Shadow::from((
             0.,
@@ -521,6 +519,7 @@ impl Component for UpdateRow {
                             .font_size(text_size(12.5))
                             .font_weight(FontWeight::MEDIUM)
                             .max_lines(1)
+                            .text_overflow(TextOverflow::Ellipsis)
                             .width(Size::fill())
                             .color(colors::fg_primary()),
                     )

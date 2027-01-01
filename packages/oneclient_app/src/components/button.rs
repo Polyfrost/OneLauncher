@@ -6,7 +6,7 @@ use freya::prelude::*;
 use crate::{
     components::{Icon, IconTint, IconType, TooltipPlacement, tooltip::use_tooltip_anchor},
     i18n::t,
-    theme::{colors, rounded, text_size},
+    theme::{colors, glass::control_radius, text_size},
 };
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -51,6 +51,7 @@ pub struct Button {
 
     enabled: bool,
     focusable: bool,
+    a11y_id: Option<AccessibilityId>,
     foreground: Option<Color>,
     alt: Option<Box<str>>,
     tooltip: Option<Box<str>>,
@@ -113,6 +114,7 @@ impl Button {
             variant,
             enabled: true,
             focusable: true,
+            a11y_id: None,
             foreground: None,
             alt: None,
             tooltip: None,
@@ -200,6 +202,11 @@ impl Button {
         self
     }
 
+    pub fn a11y_id(mut self, id: AccessibilityId) -> Self {
+        self.a11y_id = Some(id);
+        self
+    }
+
     pub fn foreground(mut self, color: impl Into<Option<Color>>) -> Self {
         self.foreground = color.into();
         self
@@ -277,7 +284,8 @@ impl Component for Button {
         let mut hovering = use_state(|| false);
         let mut pressing = use_state(|| false);
 
-        let a11y_id = use_a11y();
+        let default_a11y_id = use_a11y();
+        let a11y_id = self.a11y_id.unwrap_or(default_a11y_id);
         let focus = use_focus(a11y_id);
 
         let tooltip = use_tooltip_anchor(self.tooltip.clone(), self.tooltip_placement);
@@ -312,12 +320,12 @@ impl Component for Button {
 
         let border_color = if !enabled() {
             palette.border
+        } else if crate::layout::own_keyboard_ring(focus()) {
+            palette.focus_border.or(Some(colors::fg_strong()))
         } else if pressing() {
             palette.pressed_border
         } else if hovering() {
             palette.hover_border
-        } else if focus().is_focused() {
-            palette.focus_border.or(Some(colors::fg_strong()))
         } else {
             palette.border
         };
@@ -402,15 +410,15 @@ fn variant_colors(variant: ButtonVariant) -> ButtonColors {
             border: Some(colors::component_border()),
             hover_border: Some(colors::component_border_hover()),
             pressed_border: Some(colors::component_border_pressed()),
-            focus_border: Some(colors::brand()),
+            focus_border: Some(colors::focus_ring()),
         },
         ButtonVariant::Danger => ButtonColors {
-            background: colors::danger(),
+            background: colors::danger_fill(),
             hover_background: colors::danger_hover(),
             pressed_background: colors::danger_pressed(),
-            disabled_background: colors::danger_disabled(),
-            foreground: colors::on_color(colors::danger()),
-            disabled_foreground: colors::on_color(colors::danger_disabled()),
+            disabled_background: colors::danger_fill(),
+            foreground: colors::on_danger(),
+            disabled_foreground: colors::on_danger(),
             border: None,
             hover_border: None,
             pressed_border: None,
@@ -435,28 +443,28 @@ fn size_layout(size: ButtonSize) -> (Gaps, CornerRadius, f32, Size, Size) {
     match size {
         ButtonSize::Small => (
             Gaps::new_symmetric(4., 8.),
-            rounded(6.),
+            control_radius(6.),
             12.,
             Size::auto(),
             Size::auto(),
         ),
         ButtonSize::Medium => (
             Gaps::new_symmetric(6., 12.),
-            rounded(8.),
+            control_radius(8.),
             14.,
             Size::auto(),
             Size::auto(),
         ),
         ButtonSize::Large => (
             Gaps::new_symmetric(8., 32.),
-            rounded(10.),
+            control_radius(10.),
             18.,
             Size::auto(),
             Size::auto(),
         ),
         ButtonSize::Icon => (
             Gaps::new_all(6.),
-            rounded(8.),
+            control_radius(8.),
             14.,
             Size::px(32.),
             Size::px(32.),
@@ -467,20 +475,11 @@ fn size_layout(size: ButtonSize) -> (Gaps, CornerRadius, f32, Size, Size) {
 pub fn link_button() -> Button {
     Button::new()
         .primary()
-        .child(
-            Icon::new(IconType::LinkExternal01)
-                .size(14.)
-                .color(colors::fg_primary()),
-        )
+        .child(Icon::new(IconType::LinkExternal01).size(14.))
         .child(label().text(t("oneclient.common.open")))
 }
 
 pub fn open_folder_button(folder: std::path::PathBuf) -> Button {
-    sized_open_folder_button(folder, 16.)
-}
-
-/// [`open_folder_button`] with a custom icon size, for buttons resized away from the icon default
-pub fn sized_open_folder_button(folder: std::path::PathBuf, icon_size: f32) -> Button {
     Button::new()
         .secondary()
         .icon()
@@ -489,7 +488,7 @@ pub fn sized_open_folder_button(folder: std::path::PathBuf, icon_size: f32) -> B
             std::fs::create_dir_all(&folder).ok();
             crate::platform::open_path(&folder.to_string_lossy());
         })
-        .child(Icon::new(IconType::Folder).size(icon_size))
+        .child(Icon::new(IconType::Folder).size(16.))
 }
 
 pub fn copy_button(text: String, copied_body: &'static str, dispatch: crate::Actions) -> Button {

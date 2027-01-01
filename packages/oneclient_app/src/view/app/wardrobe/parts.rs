@@ -118,7 +118,7 @@ impl Badge {
 
 fn badge_tab(badge: &Badge) -> Element {
     let (background, color) = match badge.style {
-        BadgeStyle::New => (colors::success(), colors::fg_primary()),
+        BadgeStyle::New => (colors::success(), colors::on_color(colors::success())),
         BadgeStyle::Sale => (colors::fg_primary(), colors::page()),
         BadgeStyle::Accent => (colors::brand(), colors::on_brand()),
     };
@@ -656,6 +656,7 @@ impl Component for WardrobeCard {
 
 fn shield(popup: impl IntoElement) -> Element {
     rect()
+        .a11y_focusable(false)
         .on_press(|event: Event<PressEventData>| event.stop_propagation())
         .child(popup)
         .into_element()
@@ -751,6 +752,26 @@ impl Component for RenamePopup {
     }
 }
 
+// Keep the tabs in the same place when switching sections hides the sort menu.
+// The three tabs and the widest action group each need about 310 logical pixels.
+pub(super) fn section_toolbar(width: f32, tabs: Rect, actions: Rect) -> Rect {
+    let toolbar = rect().width(Size::fill()).spacing(8.);
+    if width < 640. {
+        toolbar
+            .vertical()
+            .child(tabs.width(Size::fill()).content(Content::Wrap {
+                wrap_spacing: Some(8.),
+            }))
+            .child(actions)
+    } else {
+        toolbar
+            .horizontal()
+            .main_align(Alignment::SpaceBetween)
+            .child(tabs)
+            .child(actions)
+    }
+}
+
 #[derive(PartialEq)]
 pub(super) struct SectionChip {
     pub text: &'static str,
@@ -761,27 +782,40 @@ pub(super) struct SectionChip {
 
 impl Component for SectionChip {
     fn render(&self) -> impl IntoElement {
+        let id = use_a11y();
+        let focus = use_focus(id);
         let mut hovered = use_state(|| false);
         let color = if self.selected {
-            colors::on_brand()
+            colors::fg_primary()
         } else {
             colors::fg_secondary()
         };
         let on_press = self.on_press.clone();
 
         rect()
+            .a11y_id(id)
+            .a11y_focusable(true)
+            .a11y_role(AccessibilityRole::Button)
+            .a11y_alt(self.text)
+            .a11y_builder({
+                let selected = self.selected;
+                move |node| node.set_selected(selected)
+            })
             .horizontal()
             .height(Size::px(33.))
             .padding(Gaps::new_symmetric(0., 12.))
             .cross_align(Alignment::Center)
             .spacing(8.)
             .corner_radius(rounded(8.))
+            // The tint the side rails use, so only real actions are solid blue
             .background(if self.selected {
-                colors::brand()
+                colors::brand().with_a(if colors::is_light() { 62 } else { 67 })
             } else {
                 colors::component_bg()
             })
-            .border(hairline(if *hovered.read() && !self.selected {
+            .border(hairline(if crate::layout::own_keyboard_ring(focus()) {
+                colors::fg_strong()
+            } else if *hovered.read() && !self.selected {
                 colors::component_border_hover()
             } else {
                 colors::component_border()
@@ -1032,7 +1066,10 @@ impl Component for LookThumb {
             _ => None,
         };
         let plus_keys = match &self.cape {
-            Some(CapeSource::Plus(keys)) => Some(keys.clone()),
+            Some(CapeSource::Plus(keys)) => Some(CosmeticBundleKeys {
+                cape: true,
+                ..keys.clone()
+            }),
             _ => None,
         };
         let mojang_query = use_cached_image(mojang_url.clone(), 0);
@@ -1052,15 +1089,19 @@ impl Component for LookThumb {
                 .unwrap_or_else(|| default_skin(*slim));
             (bytes, *slim)
         });
-        let cape = match (&mojang_url, &plus_keys) {
-            (Some(url), _) => {
-                loaded_image(Some(url.as_str()), &mojang_query).map(|(_, bytes)| bytes)
-            }
-            (None, Some(keys)) => settled_or_loading(&plus_query).and_then(|bundle| {
-                let colors = keys.colors.clone();
-                CosmeticBundle { colors, ..bundle }.cape()
-            }),
-            (None, None) => None,
+        let (cape, cape_glow) = match (&mojang_url, &plus_keys) {
+            (Some(url), _) => (
+                loaded_image(Some(url.as_str()), &mojang_query).map(|(_, bytes)| bytes),
+                None,
+            ),
+            (None, Some(keys)) => settled_or_loading(&plus_query)
+                .map(|bundle| {
+                    let colors = keys.colors.clone();
+                    let bundle = CosmeticBundle { colors, ..bundle };
+                    (bundle.cape(), bundle.glow)
+                })
+                .unwrap_or_default(),
+            (None, None) => (None, None),
         };
         let cosmetics = COSMETIC_SLOTS
             .iter()
@@ -1084,6 +1125,7 @@ impl Component for LookThumb {
         PlayerModel::new(self.uuid.clone())
             .skin(skin)
             .cape(cape)
+            .cape_glow(cape_glow)
             .cosmetics(cosmetics)
             .emote(emote)
             .particle_color(self.particle_color)

@@ -1,11 +1,13 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use freya::prelude::*;
-use freya::winit::dpi::{PhysicalPosition, PhysicalSize};
+use freya::winit::dpi::{LogicalSize, PhysicalPosition, PhysicalSize};
 
 use crate::components::{TooltipHost, use_provide_tooltips};
 use crate::hooks::{use_dispatch, use_provide_station};
 use crate::i18n::t;
+use crate::layout::SharedFocusRing;
+use crate::motion::{AnimationClockDriver, use_provide_system_prefs};
 use crate::state::AppState;
 use crate::theme::{self, colors};
 use crate::view::single_window::{Claim, SingleWindow};
@@ -14,6 +16,7 @@ use super::panel::{PanelMode, SocialPanel};
 
 const WINDOW_WIDTH_PX: f64 = 940.;
 const WINDOW_HEIGHT_PX: f64 = 720.;
+const MIN_SIZE: LogicalSize<f64> = LogicalSize::new(360., 400.);
 const WINDOW_GAP_PX: f64 = 12.;
 const EXPANDED_MIN_WIDTH_PX: f32 = 640.;
 
@@ -124,9 +127,12 @@ fn window_config(position: Option<PhysicalPosition<i32>>) -> WindowConfig {
             "../../../icons/128x128.png"
         )))
         .with_size(WINDOW_WIDTH_PX, WINDOW_HEIGHT_PX)
-        .with_min_size(360., 400.)
+        .with_min_size(MIN_SIZE.width, MIN_SIZE.height)
         .with_background(colors::page())
-        .with_window_handle(|window| CHAT_WINDOW.opened(window.id()))
+        .with_window_handle(|window| {
+            CHAT_WINDOW.opened(window.id());
+            crate::platform::fit::fit_to_screen(window, MIN_SIZE);
+        })
         .with_on_close(|_, _| {
             CHAT_WINDOW.forget();
             CloseDecision::Close
@@ -165,6 +171,7 @@ struct ChatApp;
 impl App for ChatApp {
     fn render(&self) -> impl IntoElement {
         use_provide_station(AppState::default);
+        use_provide_system_prefs();
         use_provide_tooltips();
         let dispatch = use_dispatch();
 
@@ -190,6 +197,8 @@ impl App for ChatApp {
                 expanded,
             })
             .child(TooltipHost)
+            .child(AnimationClockDriver)
+            .child(SharedFocusRing)
     }
 }
 

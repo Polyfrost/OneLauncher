@@ -1,4 +1,5 @@
 use std::cell::RefCell;
+use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -13,8 +14,9 @@ use crate::hooks::{
 };
 use crate::i18n::t;
 use crate::layout::cluster_content;
-use crate::theme::{colors, text_size};
-use crate::view::app::cluster::logs::{Confirm, LevelFilter, confirm_overlay, viewer_controls};
+use crate::view::app::cluster::logs::{
+    Confirm, LevelFilter, ThreadDumpButton, confirm_overlay, viewer_controls,
+};
 
 use super::cluster_not_found;
 
@@ -31,7 +33,9 @@ impl Component for ProcessLogs {
 
         let mut search = use_state(String::new);
         let mut level = use_state(|| LevelFilter::All);
-        let confirm = use_state(|| None::<Confirm>);
+        let mut confirm = use_state(|| None::<Confirm>);
+        let mut dump_path = use_state(|| None::<PathBuf>);
+        use_forget_dump_on_close(confirm, dump_path);
         let search_id = use_a11y();
         let filter = use_hook(|| Rc::new(RefCell::new(LiveLogFilter::new())));
 
@@ -41,6 +45,7 @@ impl Component for ProcessLogs {
         };
 
         let active = game.stage(self.cluster_id).is_some();
+        let running = game.is_running(self.cluster_id);
 
         let output_path = try_cluster_logs(&logs_query)
             .unwrap_or_default()
@@ -61,6 +66,20 @@ impl Component for ProcessLogs {
                 })
             });
 
+            let dump_button = running.then(|| {
+                ThreadDumpButton::button(
+                    self.cluster_id,
+                    EventHandler::new(move |(path, too_long)| {
+                        dump_path.set(Some(path));
+                        confirm.set(Some(if too_long {
+                            Confirm::UploadTooLong
+                        } else {
+                            Confirm::Upload
+                        }));
+                    }),
+                )
+            });
+
             LogViewer::new(t("oneclient.cluster.process_logs.title"), visible)
                 .numbers(numbers)
                 .on_jump(on_jump)
@@ -72,6 +91,7 @@ impl Component for ProcessLogs {
                     has_log,
                     output_path.clone().filter(|_| has_log),
                     search_id,
+                    dump_button,
                 ))
                 .into_element()
         } else {
@@ -83,7 +103,7 @@ impl Component for ProcessLogs {
             .child(body)
             .maybe_child(
                 (*confirm.read())
-                    .zip(output_path)
+                    .zip(dump_path.read().clone().or(output_path))
                     .map(|(kind, path)| confirm_overlay(kind, confirm, action, upload, path)),
             )
             .into_element()
@@ -92,6 +112,17 @@ impl Component for ProcessLogs {
 
 /// Original line numbers of the visible lines, `None` when unfiltered
 type Numbers = Option<Arc<Vec<usize>>>;
+
+fn use_forget_dump_on_close(
+    confirm: State<Option<Confirm>>,
+    mut dump_path: State<Option<PathBuf>>,
+) {
+    use_side_effect(move || {
+        if confirm.read().is_none() && dump_path.peek().is_some() {
+            dump_path.set(None);
+        }
+    });
+}
 
 struct LiveLogFilter {
     search: String,
@@ -130,12 +161,16 @@ impl LiveLogFilter {
             return (lines.clone(), None);
         }
 
-        // A live log only appends. A new session replaces the buffer with fresh lines.
-        let replaced = self.last_line.as_ref().is_some_and(|last| {
-            !lines
-                .get(self.processed - 1)
-                .is_some_and(|line| Arc::ptr_eq(line, last))
+        // A live log only appends and trims its front. A new session replaces the buffer.
+        let seen = self.last_line.as_ref().map(|last| {
+            lines[..self.processed.min(lines.len())]
+                .iter()
+                .rposition(|line| Arc::ptr_eq(line, last))
         });
+        let replaced = matches!(seen, Some(None));
+        if let Some(Some(last)) = seen {
+            self.drop_front(self.processed - 1 - last);
+        }
         if replaced || search != self.search || level != self.level {
             *self = Self::new();
             self.search = search.to_owned();
@@ -164,11 +199,61 @@ impl LiveLogFilter {
         self.last_line = lines.last().cloned();
         (self.visible.clone(), Some(self.numbers.clone()))
     }
+
+    fn drop_front(&mut self, trimmed: usize) {
+        if trimmed == 0 {
+            return;
+        }
+        let gone = self.numbers.partition_point(|&number| number <= trimmed);
+        Arc::make_mut(&mut self.visible).drain(..gone);
+        let numbers = Arc::make_mut(&mut self.numbers);
+        numbers.drain(..gone);
+        for number in numbers {
+            *number -= trimmed;
+        }
+        self.processed -= trimmed;
+    }
 }
 
 #[cfg(test)]
 mod tests {
+    use freya_testing::TestingRunner;
+
     use super::*;
+
+    type DumpStates = (State<Option<Confirm>>, State<Option<PathBuf>>);
+
+    fn dump_app() -> impl IntoElement {
+        let (confirm, dump_path) = use_consume::<DumpStates>();
+        use_forget_dump_on_close(confirm, dump_path);
+        rect()
+    }
+
+    #[test]
+    fn closing_the_dialog_forgets_the_dump() {
+        let (mut test, (mut confirm, dump_path)) = TestingRunner::new(
+            dump_app,
+            Size2D::new(100., 100.),
+            |runner| {
+                runner.provide_root_context(|| {
+                    (
+                        State::create(Some(Confirm::Upload)),
+                        State::create(Some(PathBuf::from("thread-dump.log"))),
+                    )
+                })
+            },
+            1.,
+        );
+        test.sync_and_update();
+        assert_eq!(
+            test.run_in(|| dump_path.peek().clone()),
+            Some(PathBuf::from("thread-dump.log"))
+        );
+
+        test.run_in(|| confirm.set(None));
+        test.sync_and_update();
+        assert_eq!(test.run_in(|| dump_path.peek().clone()), None);
+    }
 
     #[test]
     fn appended_lines_inherit_the_previous_log_level() {
@@ -206,18 +291,33 @@ mod tests {
             &filter.update(&next, "", LevelFilter::All).0
         ));
     }
+
+    #[test]
+    fn a_trimmed_front_keeps_results_without_a_rebuild() {
+        let mut filter = LiveLogFilter::new();
+        let mut lines: Arc<Vec<Arc<str>>> = Arc::new(
+            ["[WARN] needle 1", "[INFO] a", "[WARN] needle 3"]
+                .map(Arc::from)
+                .to_vec(),
+        );
+        filter.update(&lines, "needle", LevelFilter::All);
+
+        let buffer = Arc::make_mut(&mut lines);
+        buffer.push(Arc::from("[WARN] needle 4"));
+        buffer.drain(..2);
+        let (visible, numbers) = filter.update(&lines, "needle", LevelFilter::All);
+
+        assert_eq!(&*visible[0], "[WARN] needle 3");
+        assert_eq!(&*visible[1], "[WARN] needle 4");
+        assert_eq!(*numbers.unwrap(), vec![1, 2]);
+    }
 }
 
 fn not_running() -> Element {
-    rect()
-        .width(Size::fill())
-        .height(Size::fill())
-        .center()
-        .child(
-            label()
-                .text(t("oneclient.cluster.process_logs.not_running"))
-                .font_size(text_size(14.))
-                .color(colors::fg_secondary()),
-        )
-        .into_element()
+    super::folder_list::content_empty(
+        crate::components::IconType::Terminal,
+        t("oneclient.cluster.process_logs.not_running"),
+        None,
+        Vec::new(),
+    )
 }

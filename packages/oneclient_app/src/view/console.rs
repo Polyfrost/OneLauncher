@@ -1,18 +1,25 @@
-//! Its own Freya window sharing no radio station or query storage with the main one all it needs is the process-wide channel in [`oneclient_core::logger::console`]
+//! Its own Freya window. The log lines come from the process-wide channel in
+//! [`oneclient_core::logger::console`]; the shared controls read settings from the app's station.
 
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use freya::prelude::*;
+use freya::winit::dpi::LogicalSize;
 use oneclient_core::logger;
 use oneclient_core::logger::console::{self, ConsoleLine};
 use tokio::sync::broadcast::error::RecvError;
 use tracing::Level;
 
 use crate::components::{Button, Icon, IconType, LogViewer, Segment, SegmentedControl, TextInput};
-use crate::hooks::{OverlayClaims, use_provide_search_targets, use_search_targets};
+use crate::hooks::{
+    OverlayClaims, use_provide_search_targets, use_provide_station, use_search_targets,
+};
 use crate::i18n::{t, tf};
 use crate::keyboard_shortcuts::{AppShortcut, app_shortcut};
+use crate::layout::SharedFocusRing;
+use crate::motion::{AnimationClockDriver, use_provide_system_prefs};
+use crate::state::AppState;
 use crate::theme::{colors, text_size};
 use crate::view::single_window::{Claim, SingleWindow};
 
@@ -43,6 +50,8 @@ pub fn open_log_console() {
 }
 
 fn window_config() -> WindowConfig {
+    const MIN_SIZE: LogicalSize<f64> = LogicalSize::new(520., 320.);
+
     WindowConfig::new_app(LogConsoleApp)
         .with_title(t("oneclient.console.window_title"))
         .with_renderer(crate::platform::renderer())
@@ -51,11 +60,14 @@ fn window_config() -> WindowConfig {
             "../../icons/128x128.png"
         )))
         .with_size(1000., 640.)
-        .with_min_size(520., 320.)
+        .with_min_size(MIN_SIZE.width, MIN_SIZE.height)
         .with_background(colors::page())
         // Native decorations a developer tool is not worth a second bespoke titlebar
         .with_decorations(true)
-        .with_window_handle(|window| CONSOLE_WINDOW.opened(window.id()))
+        .with_window_handle(|window| {
+            CONSOLE_WINDOW.opened(window.id());
+            crate::platform::fit::fit_to_screen(window, MIN_SIZE);
+        })
         .with_on_close(|_, _| {
             CONSOLE_WINDOW.forget();
             restore_directives();
@@ -95,7 +107,14 @@ struct LogConsoleApp;
 
 impl App for LogConsoleApp {
     fn render(&self) -> impl IntoElement {
-        LogConsole
+        use_provide_station(AppState::default);
+        use_provide_system_prefs();
+        rect()
+            .width(Size::fill())
+            .height(Size::fill())
+            .child(LogConsole)
+            .child(AnimationClockDriver)
+            .child(SharedFocusRing)
     }
 }
 

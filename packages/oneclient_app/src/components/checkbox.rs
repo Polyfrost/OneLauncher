@@ -41,7 +41,7 @@ impl Component for Check {
         let a11y_id = use_a11y();
         let focus = use_focus(a11y_id);
 
-        let box_border = if focus().is_focused() && !disabled {
+        let box_border = if crate::layout::own_focus_ring(focus()) && !disabled {
             colors::fg_primary()
         } else if checked && !disabled {
             colors::brand()
@@ -89,6 +89,7 @@ impl Component for Check {
             .a11y_id(a11y_id)
             .a11y_focusable(!disabled)
             .a11y_role(AccessibilityRole::CheckBox)
+            .a11y_builder(move |node| node.set_toggled(checked.into()))
             .maybe(!disabled, |el| {
                 el.cursor(CursorIcon::Pointer).on_press(move |_| {
                     on_press.call(());

@@ -4,10 +4,7 @@ use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use bytes::Bytes;
-use freya::query::{
-    Mutation, MutationCapability, QueriesStorage, Query, QueryCapability, UseMutation, UseQuery,
-    use_mutation, use_query,
-};
+use freya::query::{QueriesStorage, Query, QueryCapability, UseQuery, use_query};
 use notify::{Event, EventKind};
 use oneclient_core::{LauncherError, ScreenshotInfo};
 use tokio::sync::Semaphore;
@@ -42,6 +39,8 @@ impl QueryCapability for ClusterScreenshotsQuery {
 pub struct LocalImageKeys {
     pub path: PathBuf,
     pub max_edge: u32,
+    /// Tells a file from one saved later under the same name
+    pub revision: i64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -102,6 +101,7 @@ pub fn use_cluster_screenshots(cluster_id: i64) -> UseQuery<ClusterScreenshotsQu
 pub fn use_local_image(
     path: PathBuf,
     max_edge: u32,
+    revision: i64,
     picked: bool,
     retained: bool,
 ) -> UseQuery<LocalImageQuery> {
@@ -113,7 +113,11 @@ pub fn use_local_image(
 
     use_query(
         Query::new(
-            LocalImageKeys { path, max_edge },
+            LocalImageKeys {
+                path,
+                max_edge,
+                revision,
+            },
             LocalImageQuery { picked },
         )
         .stale_time(keep_for)
@@ -153,41 +157,26 @@ pub async fn invalidate_screenshots_queries() {
     QueriesStorage::<LocalImageQuery>::invalidate_matching(LocalImageKeys {
         path: PathBuf::new(),
         max_edge: 0,
+        revision: 0,
     })
     .await;
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub enum ScreenshotAction {
-    Delete { path: PathBuf },
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct ScreenshotActionMutation;
-
-impl MutationCapability for ScreenshotActionMutation {
-    type Ok = ();
-    type Err = LauncherError;
-    type Keys = ScreenshotAction;
-
-    async fn run(&self, keys: &Self::Keys) -> Result<Self::Ok, Self::Err> {
-        match keys {
-            ScreenshotAction::Delete { path } => {
-                let path = path.clone();
-                Ok(off_ui_blocking(move || oneclient_core::delete_screenshot(&path)).await?)
-            }
-        }
-    }
-
-    async fn on_settled(&self, _keys: &Self::Keys, result: &Result<Self::Ok, Self::Err>) {
-        if result.is_ok() {
-            invalidate_screenshots_queries().await;
-        }
-    }
-}
-
-pub type UseScreenshotAction = UseMutation<ScreenshotActionMutation>;
-
-pub fn use_screenshot_action() -> UseScreenshotAction {
-    use_mutation(Mutation::new(ScreenshotActionMutation))
+/// Moves screenshots to the trash and returns the ones that couldn't be
+pub async fn delete_screenshots(paths: Vec<PathBuf>) -> Vec<PathBuf> {
+    let failed = off_ui_blocking(move || {
+        paths
+            .into_iter()
+            .filter(|path| match oneclient_core::delete_screenshot(path) {
+                Ok(()) => false,
+                Err(error) => {
+                    tracing::warn!(%error, path = %path.display(), "could not delete screenshot");
+                    true
+                }
+            })
+            .collect()
+    })
+    .await;
+    QueriesStorage::<ClusterScreenshotsQuery>::invalidate_all().await;
+    failed
 }

@@ -38,8 +38,7 @@ impl FoundUpdate {
         let mut recent = [self.installed_published, self.declined_at]
             .into_iter()
             .flatten();
-        !self.unfinished
-            && recent.any(|at| now.signed_duration_since(at).abs() < QUIET_PERIOD)
+        !self.unfinished && recent.any(|at| now.signed_duration_since(at).abs() < QUIET_PERIOD)
     }
 }
 
@@ -136,7 +135,9 @@ async fn look_up(state: &LauncherState, cluster_id: i64) -> LauncherResult<Optio
     let previous = cached_update(state, cluster_id).await?;
     let found = match (newer, installed_hash) {
         (Some((current, latest)), Some(installed_hash)) => Some(FoundUpdate {
-            unfinished: previous.as_ref().is_some_and(|previous| previous.unfinished),
+            unfinished: previous
+                .as_ref()
+                .is_some_and(|previous| previous.unfinished),
             declined_at: previous.and_then(|previous| previous.declined_at),
             installed_hash,
             installed_published: current.published(),

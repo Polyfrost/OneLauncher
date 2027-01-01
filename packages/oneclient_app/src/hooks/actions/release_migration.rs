@@ -12,7 +12,7 @@ use oneclient_content::packages::{
 use oneclient_core::ReleaseTarget;
 use oneclient_core::clusters::{
     Cluster, MigrationOutcome, OfferLookup, ReleaseMigrationOffer, manual_migration_partners,
-    migrate_release_packages, record_new_versions, release_migration_offer,
+    migrate_release_packages_with, record_new_versions, release_migration_offer,
 };
 use oneclient_events::Level;
 
@@ -211,6 +211,7 @@ fn fake_plan(source_cluster_id: i64, target_cluster_id: i64) -> ReleaseMigration
     ReleaseMigrationPlan {
         source_cluster_id,
         target_cluster_id,
+        present: Default::default(),
         dependencies: vec![fake_dependency(
             "Fabric API",
             "P7dR8mSH",
@@ -367,6 +368,13 @@ impl Actions {
 
     pub fn set_migration_direction(&self, direction: MigrationDirection) {
         self.edit_migration_prompt(|prompt| prompt.direction = direction);
+    }
+
+    /// Works out the open dialog's plan again after its target instance lost something
+    pub(super) fn replan_migrations_into(&self, cluster_id: i64) {
+        self.edit_migration_prompt(|prompt| {
+            prompt.plans.retain(|(_, target), _| *target != cluster_id);
+        });
     }
 
     fn edit_migration_prompt(&self, edit: impl FnOnce(&mut ReleaseMigrationPrompt)) {
@@ -736,18 +744,16 @@ impl Actions {
         if self.refuse_during_update_check(target.id) {
             return;
         }
-        match prompt.origin {
+        let pending = match prompt.origin {
             PromptOrigin::Fake => {
                 self.notify(t("oneclient.actions.release_migration.fake.title"))
                     .body(t("oneclient.actions.release_migration.fake.body"))
                     .send();
                 return;
             }
-            PromptOrigin::Simulated => {}
-            PromptOrigin::NewRelease | PromptOrigin::Manual => {
-                self.remove_pending_release_migrations(vec![release_key(&target)]);
-            }
-        }
+            PromptOrigin::Simulated => Vec::new(),
+            PromptOrigin::NewRelease | PromptOrigin::Manual => vec![release_key(&target)],
+        };
 
         let plan = match prompt.plan() {
             Some(ReleasePlanState::Ready(plan)) => Some(plan.clone()),
@@ -759,15 +765,12 @@ impl Actions {
         spawn_global(async move {
             let _write = write;
             let Ok(state) = launcher::state() else { return };
+            let target_title = target.display_name();
             let title = tf(
                 "oneclient.actions.release_migration.migrating",
-                &[&target.name],
+                &[&target_title],
             );
-            let Some(MigrationOutcome {
-                migrated,
-                total,
-                session_id,
-            }) = migrate_release_packages(
+            let outcome = migrate_release_packages_with(
                 &state,
                 Some(&source),
                 &target,
@@ -775,27 +778,50 @@ impl Actions {
                 packages,
                 copy_configs_too,
                 title,
+                || actions.remove_pending_release_migrations(pending),
             )
-            .await
-            else {
-                return;
+            .await;
+            let MigrationOutcome {
+                migrated,
+                total,
+                session_id,
+            } = match outcome {
+                Ok(Some(outcome)) => outcome,
+                Ok(None) => return,
+                Err(err) => {
+                    tracing::warn!(target_cluster_id = target.id, %err, "could not migrate packages");
+                    let body = if state.games.is_active(target.id) {
+                        tf(
+                            "oneclient.components.release_migration.close_target",
+                            &[&target_title],
+                        )
+                    } else {
+                        t("oneclient.actions.release_migration.check_failed.body").to_string()
+                    };
+                    actions
+                        .notify(t("oneclient.actions.release_migration.check_failed.title"))
+                        .body(body)
+                        .error()
+                        .send();
+                    return;
+                }
             };
 
             let failed = total - migrated;
             let spec = Some(NotificationSpec {
                 title: tf(
                     "oneclient.actions.release_migration.migrated.title",
-                    &[&target.name],
+                    &[&target_title],
                 ),
                 body: if failed == 0 && migrated == 1 {
                     tf(
                         "oneclient.actions.release_migration.migrated.body.one",
-                        &[&migrated, &target.name],
+                        &[&migrated, &target_title],
                     )
                 } else if failed == 0 {
                     tf(
                         "oneclient.actions.release_migration.migrated.body.other",
-                        &[&migrated, &target.name],
+                        &[&migrated, &target_title],
                     )
                 } else {
                     tf(

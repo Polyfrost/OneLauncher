@@ -80,7 +80,7 @@ impl Component for BundleChoicesPopup {
                     .height(Size::window_percent(100.))
                     .center()
                     .child(
-                        rect()
+                        crate::theme::glass::popup_panel(rect(), 16., colors::card())
                             .vertical()
                             .width(Size::px(DIALOG_W))
                             .height(Size::Inner)
@@ -88,8 +88,6 @@ impl Component for BundleChoicesPopup {
                             .max_height(Size::window_percent(85.))
                             .padding(Gaps::new_all(22.))
                             .spacing(14.)
-                            .corner_radius(rounded(16.))
-                            .background(colors::card())
                             .border(border_all_color(1., colors::component_border()))
                             .child(
                                 label()

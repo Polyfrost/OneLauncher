@@ -315,8 +315,9 @@ fn range_request(original: &HttpRequest, from: u64, piece: Option<u64>) -> Optio
 /// Sends a GET whose body is then read with [`resumable_body`], which
 /// carries on from a partial answer to it. When the headers time out, or the
 /// host's connections were seen freezing, a small first piece is asked for on
-/// a fresh connection instead, and anything wrong with that one falls back to
-/// the plain request
+/// a fresh connection instead. A host that stays silent for both fails with
+/// the first timeout. Otherwise anything wrong with the piece falls back to the
+/// plain request
 pub(crate) async fn send_first(
     client: &RequestClient,
     request: HttpRequest,
@@ -334,18 +335,22 @@ pub(crate) async fn send_first(
         options: request.options.clone(),
     };
     let mut freezes = FreezeTracker::for_url(client, request.request.url());
+    let mut timed_out = None;
     if freezes.piece().is_none() {
         match client.send(request).await {
             Err(RequestError::ReqwestError(err)) if err.is_timeout() && !err.is_connect() => {
                 tracing::info!(url = %original.request.url(), "response headers timed out, asking for a small piece");
                 freezes.froze(0);
+                timed_out = Some(err);
             }
             sent => return sent,
         }
     }
-    if let Some(probe) = range_request(&original, 0, freezes.piece())
-        && let Ok(response) = client.send(probe).await
-    {
+    let probed = match range_request(&original, 0, freezes.piece()) {
+        Some(probe) => client.send(probe).await.ok(),
+        None => None,
+    };
+    if let Some(response) = probed {
         if response.status() != StatusCode::PARTIAL_CONTENT {
             return Ok(response);
         }
@@ -355,6 +360,8 @@ pub(crate) async fn send_first(
         {
             return Ok(response);
         }
+    } else if let Some(err) = timed_out {
+        return Err(err.into());
     }
     client.send(original).await
 }

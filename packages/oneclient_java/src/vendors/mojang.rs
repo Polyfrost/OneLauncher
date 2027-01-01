@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use futures_util::TryStreamExt;
 use oneclient_common::paths;
 use oneclient_events::{EventBus, GroupedProgressSession, TaskCategory};
-use oneclient_net::RequestClient;
+use oneclient_net::{RequestClient, fetch_verified};
 use polyio::Checksum;
 use reqwest::{Method, Request};
 use serde::Deserialize;
@@ -176,21 +176,20 @@ async fn install_files(
     events: &EventBus,
     progress: Option<&GroupedProgressSession>,
 ) -> JavaResult<()> {
-    let manifest_body = net
-        .send(Request::new(
-            Method::GET,
-            Url::parse(&package.download_url)?,
-        ))
-        .await?
-        .bytes()
-        .await
-        .map_err(oneclient_net::RequestError::from)?;
-
-    if let Some(expected) = &package.checksum
-        && !polyio::sha1_bytes(&manifest_body).eq_ignore_ascii_case(&expected.hex)
-    {
-        return Err(malformed(package));
-    }
+    let manifest_body = match &package.checksum {
+        Some(expected) => {
+            fetch_verified(net, events, &package.download_url, &expected.hex, None).await?
+        }
+        None => net
+            .send_resumable(Request::new(
+                Method::GET,
+                Url::parse(&package.download_url)?,
+            ))
+            .await?
+            .bytes()
+            .await?
+            .to_vec(),
+    };
 
     let manifest: RuntimeManifest =
         serde_json::from_slice(&manifest_body).map_err(|_| malformed(package))?;

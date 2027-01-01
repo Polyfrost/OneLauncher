@@ -1851,6 +1851,28 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_silent_host_is_not_asked_for_the_whole_file_again() {
+        let silent = Frozen {
+            head_delay: Duration::from_secs(3600),
+            range_head_delay: Duration::from_secs(3600),
+            ..Frozen::default()
+        };
+        let (url, hits) = serve_freezing(patterned(64 * 1024), silent).await;
+        let client = RequestClient::new(crate::config::NetConfig::default()).unwrap();
+
+        let result = client
+            .send_resumable(reqwest::Request::new(Method::GET, url.parse().unwrap()))
+            .await;
+
+        assert!(matches!(
+            result,
+            Err(RequestError::ReqwestError(err)) if err.is_timeout()
+        ));
+        assert_eq!(hits.whole.load(Ordering::Relaxed), 2);
+        assert_eq!(hits.ranged.load(Ordering::Relaxed), 1);
+    }
+
+    #[tokio::test]
     async fn one_early_stall_does_not_slow_the_host_down() {
         let body = patterned(64 * 1024);
         let frozen = Frozen {

@@ -525,9 +525,9 @@ async fn an_unreachable_modrinth_leaves_the_pack_as_it_is() {
     assert_eq!(setup.mods().await, mods);
 }
 
-fn served_file(name: &str, url: &str, sha1: &str) -> serde_json::Value {
+fn served_file(path: &str, url: &str, sha1: &str) -> serde_json::Value {
     serde_json::json!({
-        "path": format!("mods/{name}"),
+        "path": path,
         "hashes": { "sha1": sha1, "sha512": "" },
         "downloads": [url],
         "fileSize": 64,
@@ -542,7 +542,7 @@ async fn a_mod_that_fails_to_download_leaves_the_pack_as_it_is() {
     let url = common::serve(body.clone(), body.len()).await;
     let wrong = polyio::sha1_bytes(b"another file");
     setup
-        .publish_with("v2-broken", vec![served_file("broken.jar", &url, &wrong)])
+        .publish_with("v2-broken", vec![served_file("mods/broken.jar", &url, &wrong)])
         .await;
 
     setup.refresh().await;
@@ -564,7 +564,7 @@ async fn a_slow_download_can_be_left_for_the_next_launch() {
     let url = format!("http://{}/slow.jar", listener.local_addr().unwrap());
     let sha1 = polyio::sha1_bytes(b"never sent");
     setup
-        .publish_with("v2-slow", vec![served_file("slow.jar", &url, &sha1)])
+        .publish_with("v2-slow", vec![served_file("mods/slow.jar", &url, &sha1)])
         .await;
     setup.refresh().await;
 
@@ -600,13 +600,19 @@ async fn a_slow_download_can_be_left_for_the_next_launch() {
 #[tokio::test]
 async fn an_update_that_stops_partway_is_offered_again_until_it_is_done() {
     let mut setup = Setup::new(OUR_PACK).await;
-    let blocked = setup.game_dir.join("config/untouched.toml");
-    std::fs::remove_file(&blocked).unwrap();
+    let body = vec![b'x'; 64];
+    let url = common::serve(body.clone(), body.len()).await;
+    let file = served_file("config/extra.bin", &url, &polyio::sha1_bytes(&body));
+    setup.publish_with("v2", vec![file]).await;
+    let blocked = setup.game_dir.join("config/extra.bin");
     std::fs::create_dir_all(blocked.join("in-the-way")).unwrap();
 
     setup.refresh().await;
     let (offer, _) = setup.offer(false, Some("modpack.update")).await;
-    assert!(matches!(offer, ModpackUpdateOffer::Interrupted(_)));
+    let ModpackUpdateOffer::Updated { updated, .. } = offer else {
+        panic!("the rest of the pack was updated");
+    };
+    assert_eq!(updated.report.failed, ["config/extra.bin"]);
 
     setup.refresh().await;
     let (offer, asked) = setup.offer(false, Some("modpack.not_now")).await;
@@ -615,13 +621,16 @@ async fn an_update_that_stops_partway_is_offered_again_until_it_is_done() {
 
     std::fs::remove_dir_all(&blocked).unwrap();
     let (offer, asked) = setup.offer(false, Some("modpack.update")).await;
-    assert!(matches!(offer, ModpackUpdateOffer::Updated { .. }));
+    let ModpackUpdateOffer::Updated { updated, .. } = offer else {
+        panic!("the update can be finished");
+    };
+    assert!(updated.report.failed.is_empty());
     assert_eq!(asked, 1);
     assert_eq!(
         setup.asked_titles.last().unwrap(),
         "Modpack update did not finish"
     );
-    assert_eq!(setup.read("config/untouched.toml"), "v2");
+    assert_eq!(std::fs::read(&blocked).unwrap(), body);
 
     let (offer, asked) = setup.offer(false, None).await;
     assert!(matches!(offer, ModpackUpdateOffer::Nothing));

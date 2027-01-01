@@ -9,7 +9,8 @@ use oneclient_core::{LogFileInfo, LogKind, LogLevel, LogTrim};
 use crate::components::upload_mclogs::UploadToMclogs;
 use crate::components::{
     Button, Dropdown, Icon, IconType, LogViewer, OVERLAY_BASE_LEVEL, OVERLAY_MAX_LEVEL,
-    OverlayPopup, ScrollArea, Segment, SegmentedControl, TextInput, use_transient_escape,
+    OverlayPopup, ScrollArea, Segment, SegmentedControl, TextInput, reset_key_for,
+    use_transient_escape,
 };
 use crate::hooks::{
     LogAction, UploadLogKeys, UseLogAction, UseUploadLog, invalidate_logs_queries,

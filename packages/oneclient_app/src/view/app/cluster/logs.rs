@@ -1,4 +1,5 @@
 use std::path::PathBuf;
+use std::rc::Rc;
 use std::sync::Arc;
 
 use freya::prelude::*;
@@ -738,31 +739,19 @@ impl Component for LogPicker {
             .maybe_child(is_open.then(|| {
                 let query = SearchQuery::new(&filter.read());
                 let no_files = self.files.is_empty();
-                let rows: Vec<Element> = self
+                let files: Rc<[LogFileInfo]> = self
                     .files
                     .iter()
                     .filter(|f| query.matches(&f.name) || query.matches(kind_badge(f.kind)))
-                    .map(|file| {
-                        let on_select = self.on_select.clone();
-                        let path = file.path.clone();
-                        PickerRow {
-                            file: file.clone(),
-                            on_press: (move |_: Event<PressEventData>| {
-                                on_select.call(path.clone());
-                                open.set(false);
-                            })
-                            .into(),
-                        }
-                        .into_element()
-                    })
+                    .cloned()
                     .collect();
+                let count = files.len();
                 let window_height = Platform::get().current_window().root_size.read().height;
                 let available_list_height = trigger_bottom().map_or(PICKER_LIST_MAX_H, |bottom| {
                     // Leave room for the category tabs, search field and the window gutter.
                     (window_height - bottom - 104.).clamp(0., PICKER_LIST_MAX_H)
                 });
-                let list_h = ((rows.len() as f32 * (PICKER_ROW_H + PICKER_ROW_SPACING))
-                    - PICKER_ROW_SPACING)
+                let list_h = (count as f32 * (PICKER_ROW_H + PICKER_ROW_SPACING))
                     .clamp(0., available_list_height);
 
                 rect()
@@ -815,7 +804,7 @@ impl Component for LogPicker {
                                             .into_element(),
                                     ),
                             )
-                            .maybe_child(rows.is_empty().then(|| {
+                            .maybe_child((count == 0).then(|| {
                                 label()
                                     .text(if no_files {
                                         category.read().empty_label()
@@ -830,14 +819,40 @@ impl Component for LogPicker {
                                     .into_element()
                             }))
                             .child(
-                                ScrollArea::new()
+                                picker_list(files, self.on_select.clone(), open)
                                     .height(Size::px(list_h))
-                                    .spacing(PICKER_ROW_SPACING)
-                                    .children(rows),
+                                    .initial_viewport((0., list_h))
+                                    .reset_key(reset_key_for(&*filter.read())),
                             ),
                     )
             }))
     }
+}
+
+fn picker_list(
+    files: Rc<[LogFileInfo]>,
+    on_select: EventHandler<PathBuf>,
+    mut open: State<bool>,
+) -> ScrollArea {
+    ScrollArea::new().lazy(
+        files.len(),
+        PICKER_ROW_H,
+        PICKER_ROW_SPACING,
+        move |index| {
+            let file = files[index].clone();
+            let on_select = on_select.clone();
+            let path = file.path.clone();
+            PickerRow {
+                file,
+                on_press: (move |_: Event<PressEventData>| {
+                    on_select.call(path.clone());
+                    open.set(false);
+                })
+                .into(),
+            }
+            .into_element()
+        },
+    )
 }
 
 struct PickerRow {
@@ -1038,4 +1053,38 @@ pub fn confirm_overlay(
                 ),
         )
         .into_element()
+}
+
+#[cfg(test)]
+mod tests {
+    use freya_testing::prelude::*;
+
+    use super::*;
+
+    fn picker() -> impl IntoElement {
+        let open = use_state(|| true);
+        let files = (0..500)
+            .map(|index| LogFileInfo {
+                name: format!("log {index}"),
+                kind: LogKind::Minecraft,
+                size_bytes: 1024,
+                modified: chrono::DateTime::UNIX_EPOCH,
+                path: PathBuf::from(format!("{index}.log")),
+            })
+            .collect();
+
+        picker_list(files, (|_| {}).into(), open).height(Size::px(PICKER_LIST_MAX_H))
+    }
+
+    #[test]
+    fn only_visible_logs_are_mounted() {
+        let mut test = launch_test(picker);
+        test.sync_and_update();
+
+        let mounted = test.find_many(|_, element| {
+            Label::try_downcast(element).filter(|label| label.text.starts_with("log "))
+        });
+
+        assert!((6..30).contains(&mounted.len()), "{}", mounted.len());
+    }
 }

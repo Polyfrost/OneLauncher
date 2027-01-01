@@ -3,6 +3,7 @@
 use std::path::Path;
 
 use oneclient_common::domain::GameLoader;
+use oneclient_content::ContentError;
 use oneclient_content::modpacks::{SHARE_ENTRY, SettingsScan, replace_share_settings};
 
 async fn with_file_limit<T>(bytes: u64, work: impl Future<Output = T>) -> T {
@@ -75,9 +76,10 @@ async fn a_failed_last_write_keeps_the_old_file() {
         .unwrap();
     let whole = std::fs::metadata(&export).unwrap().len();
     std::fs::write(&export, b"old").unwrap();
-    with_file_limit(whole - 1, replace_share_settings(&source, &export, &scan))
+    let error = with_file_limit(whole - 1, replace_share_settings(&source, &export, &scan))
         .await
         .expect_err("the end of the zip does not fit");
+    assert!(matches!(error, ContentError::StdIo(_)), "{error:?}");
     assert_eq!(std::fs::read(&export).unwrap(), b"old");
     assert_eq!(
         files_in(scratch.path()),

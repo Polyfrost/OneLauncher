@@ -335,7 +335,7 @@ impl RequestClient {
         &self,
         request: impl Into<HttpRequest>,
     ) -> Result<T, RequestError> {
-        let (status, _, url, bytes) = self.send_and_read(request.into()).await?;
+        let (status, _, url, bytes) = Box::pin(self.send_and_read(request.into())).await?;
 
         if !status.is_success() {
             return Err(RequestError::HttpStatus {
@@ -361,7 +361,7 @@ impl RequestClient {
         &self,
         request: impl Into<HttpRequest>,
     ) -> Result<ResumableResponse, RequestError> {
-        self.send_reading(request.into(), true).await
+        Box::pin(self.send_reading(request.into(), true)).await
     }
 
     async fn send_reading(

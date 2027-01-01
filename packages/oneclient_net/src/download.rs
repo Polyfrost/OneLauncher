@@ -148,7 +148,7 @@ pub async fn download_verified_with_headers(
 
     let mut attempt = 1;
     loop {
-        match download_attempt(
+        match Box::pin(download_attempt(
             client,
             events,
             url,
@@ -158,7 +158,7 @@ pub async fn download_verified_with_headers(
             expected_size,
             notify.as_ref(),
             attempt < MAX_DOWNLOAD_ATTEMPTS,
-        )
+        ))
         .await
         {
             Ok(()) => break,
@@ -670,14 +670,14 @@ pub async fn fetch_verified(
 ) -> Result<Vec<u8>, RequestError> {
     let mut attempt = 1;
     let bytes = loop {
-        match fetch_attempt(
+        match Box::pin(fetch_attempt(
             client,
             events,
             url,
             expected_sha1,
             progress.as_ref(),
             attempt < MAX_DOWNLOAD_ATTEMPTS,
-        )
+        ))
         .await
         {
             Ok(bytes) => break bytes,

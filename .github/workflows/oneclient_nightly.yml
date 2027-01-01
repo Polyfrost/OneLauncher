@@ -89,7 +89,7 @@ jobs:
             build-essential cmake pkg-config clang python3 \
             libfontconfig-dev libfreetype-dev \
             libgl1-mesa-dev libx11-dev libxcursor-dev libxi-dev libxrandr-dev \
-            libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libdbus-1-dev \
+            libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libdbus-1-dev libudev-dev \
             libfuse2
 
       - name: Install cargo-packager

@@ -24,7 +24,7 @@ const DEFAULT_HEIGHT: f32 = 150.;
 const Y_AXIS_WIDTH: f32 = 44.;
 
 pub const SLICE_COLORS: [Color; 10] = [
-    Color::from_rgb(43, 75, 255),
+    Color::from_rgb(64, 93, 255),
     Color::from_rgb(27, 217, 106),
     Color::from_rgb(241, 100, 54),
     Color::from_rgb(198, 120, 221),
@@ -520,7 +520,7 @@ fn y_axis(max: i64, unit: ValueUnit, height: f32) -> Element {
             .max_lines(1)
             .width(Size::fill())
             .text_align(TextAlign::Right)
-            .color(colors::fg_secondary().with_a(160))
+            .color(crate::view::app::settings::readable_secondary())
     };
 
     rect()

@@ -105,7 +105,11 @@ impl Component for EmbedCard {
                     .center()
                     .border(
                         Border::new()
-                            .width(if focus() == Focus::Keyboard { 2. } else { 1. })
+                            .width(if crate::layout::own_keyboard_ring(focus()) {
+                                2.
+                            } else {
+                                1.
+                            })
                             .fill(if hot {
                                 colors::brand()
                             } else {

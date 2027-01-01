@@ -132,7 +132,7 @@ rfd = {version = "=0.17.2"}
 rust-embed = {version = "=8.12.0", features = ["include-exclude", "compression", "debug-embed"]}
 sanitize-filename = {version = "=0.6.0"}
 serde = {version = "=1.0.229"}
-serde_json = {version = "=1.0.151"}
+serde_json = {version = "=1.0.154"}
 serde_repr = {version = "=0.1.21"}
 sys-locale = {version = "=0.3.2"}
 sysinfo = {version = "=0.39.6"}
@@ -158,6 +158,7 @@ freya-core = "0.5.4"
 freya-testing = "0.5.4"
 freya-winit = "0.5.4"
 freya-skia-safe = "=0.104.0" # draws the plusrenderer player model
+polyfrost-design = {git = "https://github.com/Polyfrost/polyfrost-design-system", rev = "42d6174b573e005d00e13b2b12c2d4e7edfa0744", features = ["freya-0_5", "gilrs", "hid", "os-prefs", "share-codes"]}
 plusrenderer = {git = "https://github.com/Polyfrost/plusrenderer", tag = "v1.3.2"}
 image = {version = "=0.25.10", default-features = false, features = ["png", "jpeg", "ico"]}
 
@@ -230,3 +231,4 @@ freya-router-macro = { git = "https://github.com/Polyfrost/freya", rev = "f3226e
 freya-sdk = { git = "https://github.com/Polyfrost/freya", rev = "f3226e81115d31a3775293dda8b81b84ed0c3c9a" }
 freya-testing = { git = "https://github.com/Polyfrost/freya", rev = "f3226e81115d31a3775293dda8b81b84ed0c3c9a" }
 freya-winit = { git = "https://github.com/Polyfrost/freya", rev = "f3226e81115d31a3775293dda8b81b84ed0c3c9a" }
+torin = { git = "https://github.com/Polyfrost/freya", rev = "f3226e81115d31a3775293dda8b81b84ed0c3c9a" }

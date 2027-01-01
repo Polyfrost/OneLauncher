@@ -23,10 +23,10 @@ impl QueryCapability for DisableWarningsQuery {
 pub fn use_disable_warnings() -> UseQuery<DisableWarningsQuery> {
     let meta_url_base = super::use_meta_url_key();
 
-    use_query(Query::new(
-        DisableWarningsKeys { meta_url_base },
-        DisableWarningsQuery,
-    ))
+    use_query(
+        Query::new(DisableWarningsKeys { meta_url_base }, DisableWarningsQuery)
+            .stale_time(std::time::Duration::from_secs(5 * 60)),
+    )
 }
 
 pub fn disable_warnings(query: &UseQuery<DisableWarningsQuery>) -> Option<DisableWarnings> {

@@ -215,11 +215,16 @@ fn select_in_file_manager(path: &std::path::Path) -> std::io::Result<()> {
 
 #[cfg(target_os = "macos")]
 fn select_in_file_manager(path: &std::path::Path) -> std::io::Result<()> {
-    let status = std::process::Command::new("open").arg("-R").arg(path).status()?;
+    let status = std::process::Command::new("open")
+        .arg("-R")
+        .arg(path)
+        .status()?;
     if status.success() {
         Ok(())
     } else {
-        Err(std::io::Error::other(format!("open -R exited with {status}")))
+        Err(std::io::Error::other(format!(
+            "open -R exited with {status}"
+        )))
     }
 }
 
@@ -290,30 +295,39 @@ fn scheme_is_dark(value: &zbus::zvariant::Value<'_>) -> Option<bool> {
     }
 }
 
-pub fn copy_image_to_clipboard(path: std::path::PathBuf) {
-    std::thread::spawn(move || {
-        let img = match image::open(&path) {
-            Ok(img) => img.into_rgba8(),
-            Err(err) => {
-                tracing::warn!("failed to decode {} for clipboard: {err}", path.display());
-                return;
-            }
+pub async fn copy_image_to_clipboard(path: std::path::PathBuf) -> Result<(), String> {
+    crate::launcher::off_ui_blocking(move || write_clipboard_image(&path)).await
+}
+
+fn write_clipboard_image(path: &std::path::Path) -> Result<(), String> {
+    let img = image::open(path)
+        .map_err(|err| format!("could not decode screenshot: {err}"))?
+        .into_rgba8();
+    let data = arboard::ImageData {
+        width: img.width() as usize,
+        height: img.height() as usize,
+        bytes: std::borrow::Cow::Owned(img.into_raw()),
+    };
+
+    #[cfg(target_os = "linux")]
+    {
+        // X11 and Wayland can stop serving the image when the clipboard handle is dropped.
+        static CLIPBOARD: std::sync::Mutex<Option<arboard::Clipboard>> =
+            std::sync::Mutex::new(None);
+        let mut stored = CLIPBOARD.lock().map_err(|err| err.to_string())?;
+        let clipboard = match stored.as_mut() {
+            Some(clipboard) => clipboard,
+            None => stored.insert(arboard::Clipboard::new().map_err(|err| err.to_string())?),
         };
-        let (width, height) = (img.width() as usize, img.height() as usize);
-        let data = arboard::ImageData {
-            width,
-            height,
-            bytes: std::borrow::Cow::Owned(img.into_raw()),
-        };
-        match arboard::Clipboard::new() {
-            Ok(mut clip) => {
-                if let Err(err) = clip.set_image(data) {
-                    tracing::warn!("failed to copy image to clipboard: {err}");
-                }
-            }
-            Err(err) => tracing::warn!("failed to open clipboard: {err}"),
-        }
-    });
+        clipboard.set_image(data).map_err(|err| err.to_string())
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    {
+        arboard::Clipboard::new()
+            .and_then(|mut clipboard| clipboard.set_image(data))
+            .map_err(|err| err.to_string())
+    }
 }
 
 pub mod tray {
@@ -483,6 +497,77 @@ pub mod tray {
             }
         });
     }
+}
+
+/// Left alone, Windows opens each new window a step lower than the last, which runs off the bottom
+/// of a small screen. Opens in the middle instead, no larger than the screen has room for.
+#[cfg(not(target_os = "macos"))]
+pub fn centered_on_screen(
+    attrs: freya::winit::window::WindowAttributes,
+    event_loop: &freya::winit::event_loop::ActiveEventLoop,
+    size: (f64, f64),
+    min: (f64, f64),
+) -> freya::winit::window::WindowAttributes {
+    use freya::winit::dpi::{LogicalSize, PhysicalPosition};
+
+    let Some(monitor) = opening_monitor(event_loop) else {
+        return attrs;
+    };
+    let scale = monitor.scale_factor();
+    let (origin, room) = usable_area(&monitor);
+    let room = room.to_logical::<f64>(scale);
+    let (width, height, left, top) = placed_window((room.width, room.height), size, min);
+    attrs
+        .with_inner_size(LogicalSize::new(width, height))
+        .with_position(PhysicalPosition::new(
+            origin.x + (left * scale).round() as i32,
+            origin.y + (top * scale).round() as i32,
+        ))
+}
+
+/// The screen the user is working on. Only Windows needs the window placed
+#[cfg(not(target_os = "macos"))]
+fn opening_monitor(
+    event_loop: &freya::winit::event_loop::ActiveEventLoop,
+) -> Option<freya::winit::monitor::MonitorHandle> {
+    #[cfg(target_os = "windows")]
+    return event_loop
+        .available_monitors()
+        .find(frame::holds_pointer)
+        .or_else(|| event_loop.primary_monitor());
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = event_loop;
+        None
+    }
+}
+
+/// The screen without its taskbar, wherever that sits
+#[cfg(not(target_os = "macos"))]
+fn usable_area(
+    monitor: &freya::winit::monitor::MonitorHandle,
+) -> (
+    freya::winit::dpi::PhysicalPosition<i32>,
+    freya::winit::dpi::PhysicalSize<u32>,
+) {
+    #[cfg(target_os = "windows")]
+    if let Some(area) = frame::monitor_work_area(monitor) {
+        return area;
+    }
+    (monitor.position(), monitor.size())
+}
+
+/// Width, height, left and top of a window of `size` centered in `room`
+#[cfg(any(not(target_os = "macos"), test))]
+fn placed_window(room: (f64, f64), size: (f64, f64), min: (f64, f64)) -> (f64, f64, f64, f64) {
+    let width = size.0.min(room.0).max(min.0);
+    let height = size.1.min(room.1).max(min.1);
+    (
+        width,
+        height,
+        ((room.0 - width) / 2.).max(0.),
+        ((room.1 - height) / 2.).max(0.),
+    )
 }
 
 /// winit drops a maximize request made while the X11 window is still hidden
@@ -684,6 +769,7 @@ impl freya_winit::plugins::FreyaPlugin for MaximizeOnShowPlugin {
 pub mod frame {
     use std::sync::atomic::{AtomicBool, Ordering};
 
+    use freya::prelude::{Area, Platform, Size2D, State};
     use freya::winit::dpi::{PhysicalPosition, PhysicalSize};
     use freya::winit::platform::windows::{CornerPreference, WindowExtWindows};
     use freya::winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
@@ -692,22 +778,36 @@ pub mod frame {
     use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
     use windows::Win32::Graphics::Dwm::DwmExtendFrameIntoClientArea;
     use windows::Win32::Graphics::Gdi::{
-        GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow,
+        GetMonitorInfoW, HMONITOR, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint,
+        MonitorFromWindow, ScreenToClient,
     };
-    use windows::Win32::UI::Controls::MARGINS;
+    use windows::Win32::UI::Controls::{MARGINS, WM_MOUSELEAVE};
+    use windows::Win32::UI::Input::KeyboardAndMouse::{
+        TME_LEAVE, TME_NONCLIENT, TRACKMOUSEEVENT, TrackMouseEvent,
+    };
     use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
     use windows::Win32::UI::WindowsAndMessaging::{
-        DefWindowProcW, GWL_STYLE, GetClientRect, GetWindowLongPtrW, HTBOTTOMRIGHT, HTLEFT,
-        IsIconic, IsZoomed, MINMAXINFO, STYLESTRUCT, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE,
-        SWP_NOSIZE, SWP_NOZORDER, SetWindowLongPtrW, SetWindowPos, WINDOWPOS, WM_DPICHANGED,
-        WM_GETMINMAXINFO, WM_NCCALCSIZE, WM_NCDESTROY, WM_NCLBUTTONDOWN, WM_STYLECHANGING,
-        WM_WINDOWPOSCHANGING, WS_CAPTION, WS_THICKFRAME,
+        DefWindowProcW, GWL_STYLE, GetClientRect, GetCursorPos, GetWindowLongPtrW, HTBOTTOMRIGHT,
+        HTCAPTION, HTLEFT, HTMAXBUTTON, IsIconic, IsZoomed, MINMAXINFO, STYLESTRUCT,
+        SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetWindowLongPtrW,
+        SetWindowPos, WINDOWPOS, WM_DPICHANGED, WM_EXITSIZEMOVE, WM_GETMINMAXINFO, WM_LBUTTONDOWN,
+        WM_LBUTTONUP, WM_MOUSEMOVE, WM_NCCALCSIZE, WM_NCDESTROY, WM_NCHITTEST, WM_NCLBUTTONDBLCLK,
+        WM_NCLBUTTONDOWN, WM_NCLBUTTONUP, WM_NCMOUSELEAVE, WM_NCMOUSEMOVE, WM_SIZE,
+        WM_STYLECHANGING, WM_WINDOWPOSCHANGING, WS_CAPTION, WS_THICKFRAME,
     };
 
-    use super::fit::Area;
+    use super::fit::Area as ScreenArea;
 
-    static RESIZING: AtomicBool = AtomicBool::new(false);
+    /// The window is being dragged or resized
+    static ARRANGING: AtomicBool = AtomicBool::new(false);
     static MINIMIZED_DPI_CHANGE: AtomicBool = AtomicBool::new(false);
+    /// The pointer is on the maximize button, which Windows counts as outside the page
+    static OVER_MAXIMIZE: AtomicBool = AtomicBool::new(false);
+    /// The pointer went over the maximize button and hasn't come back to the page since. Leaving the
+    /// window doesn't end it: picking a snap layout happens outside, and needs the frame
+    static SNAPPING: AtomicBool = AtomicBool::new(false);
+    /// The main window runs without its frame styles, see `install`
+    static FRAMELESS: AtomicBool = AtomicBool::new(false);
 
     /// `Some` overrides the GPU detection, from `window_frame_fix` in settings.json
     pub struct FramePlugin(pub Option<bool>);
@@ -722,6 +822,7 @@ pub mod frame {
                 window,
                 graphics_driver,
                 gpu_name,
+                runner,
                 ..
             } = event
             else {
@@ -731,9 +832,18 @@ pub mod frame {
             let Some(hwnd) = hwnd(window) else {
                 return;
             };
-            keep_minimized_on_dpi_change(hwnd);
+            install_window_fixes(hwnd);
             if window.is_decorated() {
                 return;
+            }
+
+            if super::main_window() == Some(window.id()) {
+                let platform = runner.run_in(|| Platform::get().current_window());
+                if unsafe { SetWindowSubclass(hwnd, Some(resize), 1, 0) }.as_bool() {
+                    MAIN_SIZE.set(Some((hwnd, platform.root_size, platform.scale_factor)));
+                } else {
+                    tracing::warn!("failed to register the main window resize handler");
+                }
             }
 
             let gpu = gpu_name.unwrap_or("an unknown GPU");
@@ -751,6 +861,177 @@ pub mod frame {
         }
     }
 
+    type WindowSizeState = (HWND, State<Size2D>, State<f64>);
+
+    // Freya 0.5.4 normally publishes root_size after measuring the resized
+    // window. Notify the layout subscribers before winit queues the redraw so
+    // fixed-size panels and the new client area change on the same frame.
+    thread_local! {
+        static MAIN_SIZE: std::cell::Cell<Option<WindowSizeState>> = const { std::cell::Cell::new(None) };
+    }
+
+    thread_local! {
+        static MAXIMIZE: std::cell::Cell<Option<(u32, Area)>> = const { std::cell::Cell::new(None) };
+    }
+
+    /// Where the main window draws its maximize button. Windows has to know, to open its snap
+    /// layouts when the pointer rests there.
+    #[derive(Clone, Copy)]
+    pub struct MaximizeArea(u32);
+
+    impl MaximizeArea {
+        pub fn next() -> Self {
+            thread_local!(static NEXT: std::cell::Cell<u32> = const { std::cell::Cell::new(0) });
+            Self(NEXT.replace(NEXT.get().wrapping_add(1)))
+        }
+
+        pub fn set(self, area: Area) {
+            MAXIMIZE.set(Some((self.0, area)));
+        }
+
+        /// Leaves the area alone once another button has taken over
+        pub fn clear(self) {
+            if MAXIMIZE.get().is_some_and(|(owner, _)| owner == self.0) {
+                MAXIMIZE.set(None);
+            }
+        }
+    }
+
+    /// Whether a point of the window, in physical pixels, is on the maximize button
+    fn on_maximize(hwnd: HWND, at: POINT) -> bool {
+        let Some(((_, area), (owner, _, scale))) = MAXIMIZE.get().zip(MAIN_SIZE.get()) else {
+            return false;
+        };
+        let Some(scale) = scale.try_peek().map(|scale| *scale as f32) else {
+            return false;
+        };
+        let (x, y) = (at.x as f32 / scale, at.y as f32 / scale);
+        owner == hwnd
+            && (area.min_x()..area.max_x()).contains(&x)
+            && (area.min_y()..area.max_y()).contains(&y)
+    }
+
+    /// A screen position as the page's own messages carry it, when it is on the maximize button
+    fn over_maximize(hwnd: HWND, mut at: POINT) -> Option<LPARAM> {
+        (unsafe { ScreenToClient(hwnd, &mut at) }.as_bool() && on_maximize(hwnd, at))
+            .then_some(LPARAM(((at.y as isize) << 16) | (at.x as isize & 0xffff)))
+    }
+
+    fn message_point(lparam: LPARAM) -> POINT {
+        POINT {
+            x: i32::from(lparam.0 as i16),
+            y: i32::from((lparam.0 >> 16) as i16),
+        }
+    }
+
+    fn snapping(hwnd: HWND, on: bool) {
+        // Windows arranges only windows with a sizing frame
+        if SNAPPING.swap(on, Ordering::Relaxed) != on && FRAMELESS.load(Ordering::Relaxed) {
+            restyle(hwnd);
+        }
+    }
+
+    /// Answers for the maximize button, so Windows treats it as its own and shows snap layouts.
+    /// The pointer then counts as outside the page, so what it does there is passed on as if it
+    /// weren't, and the button keeps working like the ones beside it.
+    unsafe fn maximize_button(
+        hwnd: HWND,
+        msg: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> Option<LRESULT> {
+        let forward = |msg, keys, at| unsafe { DefSubclassProc(hwnd, msg, WPARAM(keys), at) };
+        let on_button = wparam.0 as u32 == HTMAXBUTTON;
+        match msg {
+            WM_NCHITTEST => {
+                over_maximize(hwnd, message_point(lparam))?;
+                // Windows looks for the frame as soon as it has this answer, before any move arrives
+                snapping(hwnd, true);
+                return Some(LRESULT(HTMAXBUTTON as isize));
+            }
+            WM_NCMOUSEMOVE if on_button => {
+                let at = over_maximize(hwnd, message_point(lparam))?;
+                OVER_MAXIMIZE.store(true, Ordering::Relaxed);
+                forward(WM_MOUSEMOVE, 0, at);
+                let mut track = TRACKMOUSEEVENT {
+                    cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
+                    dwFlags: TME_LEAVE | TME_NONCLIENT,
+                    hwndTrack: hwnd,
+                    dwHoverTime: 0,
+                };
+                let _ = unsafe { TrackMouseEvent(&mut track) };
+            }
+            // winit captures the pointer on a press, so the release arrives as an ordinary one
+            WM_NCLBUTTONDOWN | WM_NCLBUTTONDBLCLK if on_button => {
+                const MK_LBUTTON: usize = 1;
+                let at = over_maximize(hwnd, message_point(lparam))?;
+                forward(WM_MOUSEMOVE, 0, at);
+                forward(WM_LBUTTONDOWN, MK_LBUTTON, at);
+            }
+            WM_NCLBUTTONUP if on_button => {
+                let at = over_maximize(hwnd, message_point(lparam))?;
+                forward(WM_LBUTTONUP, 0, at);
+            }
+            // Sent when the pointer moves from the page onto the button
+            WM_MOUSELEAVE if OVER_MAXIMIZE.load(Ordering::Relaxed) => {}
+            WM_NCMOUSELEAVE => {
+                OVER_MAXIMIZE.store(false, Ordering::Relaxed);
+                forward(WM_MOUSELEAVE, 0, LPARAM(0));
+                return None;
+            }
+            WM_MOUSEMOVE => {
+                if !on_maximize(hwnd, message_point(lparam)) {
+                    OVER_MAXIMIZE.store(false, Ordering::Relaxed);
+                    snapping(hwnd, false);
+                }
+                return None;
+            }
+            _ => return None,
+        }
+        Some(LRESULT(0))
+    }
+
+    fn logical_size(packed: u32, scale: f32) -> Option<Size2D> {
+        let width = packed & 0xffff;
+        let height = packed >> 16;
+        (width != 0 && height != 0 && scale > 0. && scale.is_finite())
+            .then(|| Size2D::new(width as f32, height as f32) / scale)
+    }
+
+    unsafe extern "system" fn resize(
+        hwnd: HWND,
+        msg: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+        id: usize,
+        _data: usize,
+    ) -> LRESULT {
+        if let Some(result) = unsafe { maximize_button(hwnd, msg, wparam, lparam) } {
+            return result;
+        }
+        if msg == WM_SIZE {
+            if let Some((owner, mut size, scale)) = MAIN_SIZE.get()
+                && owner == hwnd
+                && let Some(scale) = scale.try_peek()
+                && let Some(next) = logical_size(lparam.0 as u32, *scale as f32)
+                && size.try_peek().is_some_and(|current| *current != next)
+                && let Some(mut current) = size.try_write()
+            {
+                *current = next;
+            }
+        } else if msg == WM_NCDESTROY {
+            if MAIN_SIZE.get().is_some_and(|(owner, ..)| owner == hwnd) {
+                MAIN_SIZE.set(None);
+                // The next main window starts without the pointer on its button
+                OVER_MAXIMIZE.store(false, Ordering::Relaxed);
+                SNAPPING.store(false, Ordering::Relaxed);
+                FRAMELESS.store(false, Ordering::Relaxed);
+            }
+            let _ = unsafe { RemoveWindowSubclass(hwnd, Some(resize), id) };
+        }
+        unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) }
+    }
+
     fn hwnd(window: &Window) -> Option<HWND> {
         match window.window_handle().ok()?.as_raw() {
             RawWindowHandle::Win32(handle) => Some(HWND(handle.hwnd.get() as _)),
@@ -764,7 +1045,8 @@ pub mod frame {
         let margins = MARGINS {
             cxLeftWidth: 1,
             cxRightWidth: 1,
-            cyTopHeight: 1,
+            // With any frame at the top, Windows never shows snap layouts for our maximize button
+            cyTopHeight: 0,
             cyBottomHeight: 1,
         };
         if let Err(err) = unsafe { DwmExtendFrameIntoClientArea(hwnd, &margins) } {
@@ -777,17 +1059,20 @@ pub mod frame {
             tracing::warn!("failed to subclass the window for the {gpu} frame fix");
             return;
         }
+        if MAIN_SIZE.get().is_some_and(|(owner, ..)| owner == hwnd) {
+            FRAMELESS.store(true, Ordering::Relaxed);
+        }
         restyle(hwnd);
         tracing::info!("dropped the window frame styles for {gpu} on OpenGL");
     }
 
-    fn keep_minimized_on_dpi_change(hwnd: HWND) {
-        if !unsafe { SetWindowSubclass(hwnd, Some(minimized_dpi_subclass), 2, 0) }.as_bool() {
-            tracing::warn!("failed to subclass the window to keep it minimized on DPI changes");
+    fn install_window_fixes(hwnd: HWND) {
+        if !unsafe { SetWindowSubclass(hwnd, Some(window_fixes), 2, 0) }.as_bool() {
+            tracing::warn!("failed to subclass the window for the DPI and drag fixes");
         }
     }
 
-    unsafe extern "system" fn minimized_dpi_subclass(
+    unsafe extern "system" fn window_fixes(
         hwnd: HWND,
         msg: u32,
         wparam: WPARAM,
@@ -810,8 +1095,15 @@ pub mod frame {
                     pos.flags |= SWP_NOMOVE | SWP_NOSIZE;
                     DefSubclassProc(hwnd, msg, wparam, lparam)
                 }
+                WM_NCLBUTTONDOWN => {
+                    let result = DefSubclassProc(hwnd, msg, wparam, lparam);
+                    // The drag is over by now. If the button was let go before Windows could start
+                    // it, winit never hears that and ignores every later drag
+                    DefSubclassProc(hwnd, WM_EXITSIZEMOVE, WPARAM(0), LPARAM(0));
+                    result
+                }
                 WM_NCDESTROY => {
-                    let _ = RemoveWindowSubclass(hwnd, Some(minimized_dpi_subclass), 2);
+                    let _ = RemoveWindowSubclass(hwnd, Some(window_fixes), 2);
                     DefSubclassProc(hwnd, msg, wparam, lparam)
                 }
                 _ => DefSubclassProc(hwnd, msg, wparam, lparam),
@@ -828,27 +1120,64 @@ pub mod frame {
             && (rect.right <= rect.left || rect.bottom <= rect.top)
     }
 
+    /// Whether Windows needs the sizing frame back for now
+    fn wants_frame() -> bool {
+        ARRANGING.load(Ordering::Relaxed) || SNAPPING.load(Ordering::Relaxed)
+    }
+
     fn frame_styles(style: u32) -> u32 {
-        if RESIZING.load(Ordering::Relaxed) {
+        if wants_frame() {
             (style & !WS_CAPTION.0) | WS_THICKFRAME.0
         } else {
             style & !(WS_CAPTION.0 | WS_THICKFRAME.0)
         }
     }
 
+    pub(super) fn holds_pointer(monitor: &freya::winit::monitor::MonitorHandle) -> bool {
+        use freya::winit::platform::windows::MonitorHandleExtWindows;
+
+        let mut at = POINT::default();
+        unsafe { GetCursorPos(&mut at) }.is_ok()
+            && unsafe { MonitorFromPoint(at, MONITOR_DEFAULTTONEAREST) }.0 as isize
+                == monitor.hmonitor()
+    }
+
+    pub(super) fn monitor_work_area(
+        monitor: &freya::winit::monitor::MonitorHandle,
+    ) -> Option<(
+        freya::winit::dpi::PhysicalPosition<i32>,
+        freya::winit::dpi::PhysicalSize<u32>,
+    )> {
+        use freya::winit::platform::windows::MonitorHandleExtWindows;
+
+        let work = info_of(HMONITOR(monitor.hmonitor() as *mut _))?.rcWork;
+        Some((
+            (work.left, work.top).into(),
+            (
+                (work.right - work.left).max(0) as u32,
+                (work.bottom - work.top).max(0) as u32,
+            )
+                .into(),
+        ))
+    }
+
     fn monitor_info(hwnd: HWND) -> Option<MONITORINFO> {
+        info_of(unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) })
+    }
+
+    fn info_of(monitor: HMONITOR) -> Option<MONITORINFO> {
         let mut info = MONITORINFO {
             cbSize: size_of::<MONITORINFO>() as u32,
             ..Default::default()
         };
-        unsafe { GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mut info) }
+        unsafe { GetMonitorInfoW(monitor, &mut info) }
             .as_bool()
             .then_some(info)
     }
 
-    pub(super) fn work_area(window: &Window) -> Option<Area> {
+    pub(super) fn work_area(window: &Window) -> Option<ScreenArea> {
         let work = monitor_info(hwnd(window)?)?.rcWork;
-        Some(Area {
+        Some(ScreenArea {
             position: PhysicalPosition::new(work.left, work.top),
             size: PhysicalSize::new(
                 (work.right - work.left) as u32,
@@ -897,14 +1226,17 @@ pub mod frame {
                     change.styleNew = frame_styles(change.styleNew);
                     DefSubclassProc(hwnd, msg, wparam, lparam)
                 }
-                WM_NCCALCSIZE if !RESIZING.load(Ordering::Relaxed) => {
-                    DefWindowProcW(hwnd, msg, wparam, lparam)
-                }
-                WM_NCLBUTTONDOWN if (HTLEFT..=HTBOTTOMRIGHT).contains(&(wparam.0 as u32)) => {
-                    RESIZING.store(true, Ordering::Relaxed);
+                WM_NCCALCSIZE if !wants_frame() => DefWindowProcW(hwnd, msg, wparam, lparam),
+                // Without a sizing frame Windows doesn't restore a maximized window that is dragged
+                // down, or snap one dragged to a screen edge
+                WM_NCLBUTTONDOWN
+                    if wparam.0 as u32 == HTCAPTION
+                        || (HTLEFT..=HTBOTTOMRIGHT).contains(&(wparam.0 as u32)) =>
+                {
+                    ARRANGING.store(true, Ordering::Relaxed);
                     restyle(hwnd);
                     let result = DefSubclassProc(hwnd, msg, wparam, lparam);
-                    RESIZING.store(false, Ordering::Relaxed);
+                    ARRANGING.store(false, Ordering::Relaxed);
                     restyle(hwnd);
                     result
                 }
@@ -984,7 +1316,9 @@ pub mod macos {
 
             let class = objc_getClass(c"WinitApplicationDelegate".as_ptr());
             if class.is_null() {
-                tracing::warn!("winit's app delegate is missing, the Dock icon won't reopen the window");
+                tracing::warn!(
+                    "winit's app delegate is missing, the Dock icon won't reopen the window"
+                );
                 return;
             }
             // Fails only if a future winit implements it itself, which is just as good
@@ -995,5 +1329,19 @@ pub mod macos {
                 c"c@:@c".as_ptr(),
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::placed_window;
+
+    #[test]
+    fn window_opens_centered_and_fits_the_screen() {
+        let place = |room| placed_window(room, (1200., 800.), (800., 600.));
+        assert_eq!(place((1920., 1032.)), (1200., 800., 360., 116.));
+        assert_eq!(place((1280., 672.)), (1200., 672., 40., 0.));
+        // Never smaller than the layout allows, and then from the corner so the controls show
+        assert_eq!(place((700., 500.)), (800., 600., 0., 0.));
     }
 }

@@ -66,6 +66,7 @@ image.workspace = true
 
 freya-skia-safe.workspace = true
 plusrenderer.workspace = true
+polyfrost-design.workspace = true
 freya.workspace = true
 freya-core.workspace = true
 freya-winit.workspace = true
@@ -74,6 +75,7 @@ pulldown-cmark.workspace = true
 base64.workspace = true
 
 [dev-dependencies]
+async_zip.workspace = true
 freya-testing.workspace = true
 
 [target.'cfg(target_os = "macos")'.dependencies]
@@ -89,6 +91,7 @@ windows = { version = "=0.62.2", features = [
   "Win32_Graphics_Gdi",
   "Win32_System_Registry",
   "Win32_UI_Controls",
+  "Win32_UI_Input_KeyboardAndMouse",
   "Win32_UI_Shell",
   "Win32_UI_WindowsAndMessaging",
 ] }
@@ -187,7 +190,7 @@ SectionEnd
 """
 
 [package.metadata.packager.deb]
-depends = ["libdecor-0-plugin-1-cairo"]
+depends = ["libdecor-0-plugin-1-cairo", "libudev1"]
 desktop-template = "distribution/linux/org.polyfrost.oneclient.template"
 
 [package.metadata.packager.appimage]

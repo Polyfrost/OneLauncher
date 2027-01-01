@@ -630,6 +630,94 @@ async fn swapping_builds_by_hand_leaves_one_card() {
     assert_eq!(files_in(&mods), vec!["polydium-fse5.jar"]);
 }
 
+#[cfg(unix)]
+async fn linked_build(state: &LauncherState, cluster: &Cluster, jar: &std::path::Path) -> String {
+    let name = jar.file_name().unwrap().to_str().unwrap();
+    versioned_jar(jar, "polydium", "old").await;
+    assert!(sync_cluster_mods(state, cluster.id).await);
+    let hash = linked(state, cluster.id, name).await.hash;
+    let ctx = state.services.content();
+    for enabled in [false, true] {
+        PackageStore::set_artifact_enabled_to(cluster.id, &hash, enabled, &ctx)
+            .await
+            .unwrap();
+    }
+    materialize_content(
+        &state.services,
+        &state.bundles,
+        cluster,
+        &cluster.game_dir().unwrap(),
+        true,
+        false,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        std::fs::read_link(jar).unwrap(),
+        cached_jar(state, &hash).await
+    );
+    hash
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_replaced_build_moved_out_of_the_folder_outlives_the_cache_cleanup() {
+    let _shared_dir = SHARED_DIR.lock().await;
+    let state = oneclient_core::dev::ephemeral_state().await.unwrap();
+    let (cluster, mods) = swap_cluster(&state, "Moved Out").await;
+    let old = linked_build(&state, &cluster, &mods.join("polydium-old.jar")).await;
+    let bytes = std::fs::read(mods.join("polydium-old.jar")).unwrap();
+
+    let moved = cluster.dir().unwrap().join("polydium-old.jar");
+    std::fs::rename(mods.join("polydium-old.jar"), &moved).unwrap();
+    versioned_jar(&mods.join("polydium-new.jar"), "polydium", "new").await;
+    assert!(sync_cluster_mods(&state, cluster.id).await);
+    assert_eq!(
+        cards(&state, cluster.id).await,
+        vec![card("polydium-new.jar", true)]
+    );
+
+    std::fs::File::options()
+        .write(true)
+        .open(cached_jar(&state, &old).await)
+        .unwrap()
+        .set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(7200))
+        .unwrap();
+    oneclient_content::packages::store::collect_unused_artifacts(&state.services.content())
+        .await
+        .unwrap();
+    assert_eq!(std::fs::read(&moved).unwrap(), bytes);
+
+    std::fs::remove_file(mods.join("polydium-new.jar")).unwrap();
+    std::fs::rename(&moved, mods.join("polydium-old.jar")).unwrap();
+    assert!(sync_cluster_mods(&state, cluster.id).await);
+    assert_eq!(
+        cards(&state, cluster.id).await,
+        vec![card("polydium-old.jar", true)]
+    );
+    assert_eq!(std::fs::read(mods.join("polydium-old.jar")).unwrap(), bytes);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn overwriting_a_linked_build_in_place_leaves_one_card() {
+    let _shared_dir = SHARED_DIR.lock().await;
+    let state = oneclient_core::dev::ephemeral_state().await.unwrap();
+    let (cluster, mods) = swap_cluster(&state, "Overwrite").await;
+    let jar = mods.join("polydium.jar");
+    let old = linked_build(&state, &cluster, &jar).await;
+
+    versioned_jar(&jar, "polydium", "overwritten").await;
+    let bytes = std::fs::read(&jar).unwrap();
+    assert!(sync_cluster_mods(&state, cluster.id).await);
+    assert_eq!(
+        cards(&state, cluster.id).await,
+        vec![card("polydium.jar", true)]
+    );
+    assert_ne!(linked(&state, cluster.id, "polydium.jar").await.hash, old);
+    assert_eq!(std::fs::read(&jar).unwrap(), bytes);
+}
+
 #[tokio::test]
 async fn copying_the_new_build_in_before_deleting_the_old_one_leaves_one_card() {
     let _shared_dir = SHARED_DIR.lock().await;
@@ -676,6 +764,28 @@ async fn a_build_switched_off_in_the_launcher_survives_a_new_build_added_by_hand
         vec![card("polydium-a.jar", false), card("polydium-b.jar", true)]
     );
     assert_eq!(files_in(&mods), vec!["polydium-b.jar"]);
+}
+
+#[tokio::test]
+async fn a_build_parked_by_hand_keeps_its_card_when_a_new_one_takes_its_name() {
+    let _shared_dir = SHARED_DIR.lock().await;
+    let state = oneclient_core::dev::ephemeral_state().await.unwrap();
+    let (cluster, mods) = swap_cluster(&state, "Parked By Hand").await;
+    let jar = mods.join("polydium.jar");
+
+    versioned_jar(&jar, "polydium", "a").await;
+    assert!(sync_cluster_mods(&state, cluster.id).await);
+    std::fs::rename(&jar, mods.join("polydium.jar.disabled")).unwrap();
+    versioned_jar(&jar, "polydium", "b").await;
+    assert!(sync_cluster_mods(&state, cluster.id).await);
+    assert_eq!(
+        cards(&state, cluster.id).await,
+        vec![card("polydium.jar", false), card("polydium.jar", true)]
+    );
+    assert_eq!(
+        files_in(&mods),
+        vec!["polydium.jar", "polydium.jar.disabled"]
+    );
 }
 
 #[tokio::test]

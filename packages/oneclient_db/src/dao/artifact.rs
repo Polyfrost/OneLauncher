@@ -246,6 +246,7 @@ pub async fn list_unused_artifacts(pool: &SqlitePool) -> Result<Vec<ArtifactRow>
 		FROM artifacts
 		WHERE hash NOT IN (SELECT hash FROM cluster_artifacts)
 		AND hash NOT IN (SELECT linked_modpack_hash FROM clusters WHERE linked_modpack_hash IS NOT NULL)
+		AND hash NOT IN (SELECT hash FROM kept_artifacts)
 		"#,
     )
     .fetch_all(pool)
@@ -758,24 +759,32 @@ pub async fn list_clusters_linking(pool: &SqlitePool, hash: &str) -> Result<Vec<
         .await
 }
 
-pub async fn is_launcher_owned(pool: &SqlitePool, hash: &str) -> Result<bool, sqlx::Error> {
+pub async fn is_launcher_owned(
+    pool: &SqlitePool,
+    cluster_id: i64,
+    hash: &str,
+) -> Result<bool, sqlx::Error> {
     let owned: i64 = sqlx::query_scalar(
         r#"
-		SELECT EXISTS (
-			SELECT 1 FROM artifacts a
-			WHERE a.hash = ?
+		WITH uses AS (
+			SELECT cluster_id FROM cluster_artifacts WHERE hash = ?1
+			UNION ALL
+			SELECT cluster_id FROM kept_artifacts WHERE hash = ?1
+		)
+		SELECT EXISTS (SELECT 1 FROM artifacts WHERE hash = ?1)
+			AND NOT EXISTS (SELECT 1 FROM kept_artifacts WHERE hash = ?1 AND cluster_id = ?2)
 			AND (
-				NOT EXISTS (SELECT 1 FROM cluster_artifacts ca WHERE ca.hash = a.hash)
+				NOT EXISTS (SELECT 1 FROM uses)
 				OR EXISTS (
-					SELECT 1 FROM cluster_artifacts ca
-					LEFT JOIN clusters c ON c.id = ca.cluster_id
-					WHERE ca.hash = a.hash AND (c.id IS NULL OR c.kind = ?)
+					SELECT 1 FROM uses
+					LEFT JOIN clusters c ON c.id = uses.cluster_id
+					WHERE c.id IS NULL OR c.kind = ?3
 				)
 			)
-		)
 		"#,
     )
     .bind(hash)
+    .bind(cluster_id)
     .bind(ClusterKind::OneClient.as_i64())
     .fetch_one(pool)
     .await?;
@@ -834,16 +843,32 @@ pub async fn forget_removed_by_hand(
     cluster_id: i64,
     hash: &str,
 ) -> Result<bool, sqlx::Error> {
+    let mut tx = pool.begin().await?;
     let result = sqlx::query(
         "DELETE FROM cluster_artifacts \
-         WHERE cluster_id = ? AND hash = ? AND enabled = 0 AND removed_by_hand_at IS NOT NULL AND bundle_name IS NULL",
+         WHERE cluster_id = ? AND hash = ? AND enabled = 0 AND removed_by_hand_at IS NOT NULL AND bundle_name IS NULL \
+         AND cluster_id NOT IN (SELECT cluster_id FROM cluster_bisect_sessions)",
     )
     .bind(cluster_id)
     .bind(hash)
-    .execute(pool)
+    .execute(&mut *tx)
     .await?;
+    let forgotten = result.rows_affected() > 0;
+    if forgotten {
+        for statement in [
+            "INSERT OR IGNORE INTO kept_artifacts (cluster_id, hash) VALUES (?, ?)",
+            "DELETE FROM browser_package_updates WHERE cluster_id = ? AND hash = ?",
+        ] {
+            sqlx::query(statement)
+                .bind(cluster_id)
+                .bind(hash)
+                .execute(&mut *tx)
+                .await?;
+        }
+    }
+    tx.commit().await?;
 
-    Ok(result.rows_affected() > 0)
+    Ok(forgotten)
 }
 
 /// One artifact can carry several `provider_releases` rows so the release
@@ -1278,5 +1303,78 @@ mod tests {
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].hash, "hash_pack");
         assert_eq!(rows[0].enabled, 1);
+    }
+
+    #[tokio::test]
+    async fn a_build_replaced_by_hand_stays_cached_until_it_is_put_back() {
+        let pool = pool().await;
+        let cluster_id = seed_cluster(&pool).await;
+        insert_artifact(&pool, "old", 0, "a/old.jar", "old.jar", None)
+            .await
+            .unwrap();
+        link_cluster_artifact(&pool, cluster_id, "old", "old.jar")
+            .await
+            .unwrap();
+        sqlx::query("UPDATE cluster_artifacts SET enabled = 0")
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert!(
+            !forget_removed_by_hand(&pool, cluster_id, "old")
+                .await
+                .unwrap(),
+            "a mod switched off in the launcher is not forgotten"
+        );
+        assert!(
+            mark_removed_by_hand(&pool, cluster_id, "old")
+                .await
+                .unwrap()
+        );
+        sqlx::query("INSERT INTO cluster_bisect_sessions (cluster_id) VALUES (?)")
+            .bind(cluster_id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert!(
+            !forget_removed_by_hand(&pool, cluster_id, "old")
+                .await
+                .unwrap(),
+            "a running search still has to restore it"
+        );
+        sqlx::query("DELETE FROM cluster_bisect_sessions")
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert!(
+            forget_removed_by_hand(&pool, cluster_id, "old")
+                .await
+                .unwrap()
+        );
+
+        assert!(list_unused_artifacts(&pool).await.unwrap().is_empty());
+        assert!(!delete_artifact_if_unused(&pool, "old").await.unwrap());
+        assert!(
+            !is_launcher_owned(&pool, cluster_id, "old").await.unwrap(),
+            "the player's own copy must not be discarded as stale"
+        );
+        sqlx::query("UPDATE clusters SET kind = ?")
+            .bind(ClusterKind::OneClient.as_i64())
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert!(
+            is_launcher_owned(&pool, cluster_id + 1, "old")
+                .await
+                .unwrap(),
+            "another instance still treats it like a linked launcher mod"
+        );
+
+        link_cluster_artifact(&pool, cluster_id, "old", "old.jar")
+            .await
+            .unwrap();
+        unlink_cluster_artifact(&pool, cluster_id, "old")
+            .await
+            .unwrap();
+        assert!(delete_artifact_if_unused(&pool, "old").await.unwrap());
     }
 }

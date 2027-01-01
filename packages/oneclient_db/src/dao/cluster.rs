@@ -363,6 +363,7 @@ pub async fn reset_content_state(
     .await?;
 
     for statement in [
+        "DELETE FROM kept_artifacts WHERE cluster_id = ?",
         "DELETE FROM cluster_bundle_overrides WHERE cluster_id = ?",
         "DELETE FROM cluster_optional_mods WHERE cluster_id = ?",
         "DELETE FROM cluster_bundle_choices WHERE cluster_id = ?",
@@ -379,8 +380,9 @@ pub async fn reset_content_state(
 pub async fn copy_content_state(pool: &SqlitePool, from: i64, to: i64) -> Result<(), sqlx::Error> {
     let mut tx = pool.begin().await?;
     for statement in [
-        r#"INSERT INTO cluster_artifacts (cluster_id, hash, cluster_file_name, enabled, bundle_name, bundle_version_id, package_id, installed_at, seen_status, added_at)
-        SELECT ?, hash, cluster_file_name, enabled, bundle_name, bundle_version_id, package_id, installed_at, seen_status, added_at FROM cluster_artifacts WHERE cluster_id = ?"#,
+        r#"INSERT INTO cluster_artifacts (cluster_id, hash, cluster_file_name, enabled, bundle_name, bundle_version_id, package_id, installed_at, seen_status, added_at, removed_by_hand_at)
+        SELECT ?, hash, cluster_file_name, enabled, bundle_name, bundle_version_id, package_id, installed_at, seen_status, added_at, removed_by_hand_at FROM cluster_artifacts WHERE cluster_id = ?"#,
+        "INSERT INTO kept_artifacts (cluster_id, hash) SELECT ?, hash FROM kept_artifacts WHERE cluster_id = ?",
         r#"INSERT INTO cluster_bundle_overrides (cluster_id, bundle_name, package_id, override_type)
         SELECT ?, bundle_name, package_id, override_type FROM cluster_bundle_overrides WHERE cluster_id = ?"#,
         r#"INSERT INTO cluster_optional_mods (cluster_id, bundle_name, package_id, bundle_version_id, seen_status, queued_at)
@@ -447,7 +449,8 @@ mod tests {
         let copy = seed(&pool, "1.21.1", "Copy").await;
         for statement in [
             "INSERT INTO artifacts (hash, content_type, path, file_name) VALUES ('h', 1, 'p', 'f.jar')",
-            "INSERT INTO cluster_artifacts (cluster_id, hash, cluster_file_name, enabled) VALUES (?, 'h', 'f.jar', 0)",
+            "INSERT INTO cluster_artifacts (cluster_id, hash, cluster_file_name, enabled, removed_by_hand_at) VALUES (?, 'h', 'f.jar', 0, 'r')",
+            "INSERT INTO kept_artifacts (cluster_id, hash) VALUES (?, 'h')",
             "INSERT INTO cluster_bundle_choices (cluster_id, bundle_name, accepted) VALUES (?, 'b', 1)",
             "INSERT INTO cluster_flags (cluster_id, key, value) VALUES (?, 'k', 'v')",
             "INSERT INTO release_migration_waitlist (target_cluster_id, provider, project_id, content_type, source_hash, added_at, expires_at) VALUES (?, 1, 'p', 1, 'h', 'a', 'e')",
@@ -462,7 +465,8 @@ mod tests {
         copy_content_state(&pool, source.id, copy.id).await.unwrap();
 
         for query in [
-            "SELECT COUNT(*) FROM cluster_artifacts WHERE cluster_id = ?",
+            "SELECT COUNT(*) FROM cluster_artifacts WHERE cluster_id = ? AND removed_by_hand_at = 'r'",
+            "SELECT COUNT(*) FROM kept_artifacts WHERE cluster_id = ?",
             "SELECT COUNT(*) FROM cluster_bundle_choices WHERE cluster_id = ?",
             "SELECT COUNT(*) FROM cluster_flags WHERE cluster_id = ?",
             "SELECT COUNT(*) FROM release_migration_waitlist WHERE target_cluster_id = ?",

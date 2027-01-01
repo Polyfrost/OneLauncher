@@ -488,8 +488,9 @@ async fn download_part(
             Some(response) => response,
             None => {
                 let mut request = file_request(url, headers, Some((start + got, start + until)))?;
-                request.options.fresh_connection = reconnects > 0 || drops > 0 || froze_before;
-                if (froze_before || freezes.piece().is_some()) && !freezes.exhausted() {
+                let freezing = froze_before || freezes.piece().is_some();
+                request.options.fresh_connection = reconnects > 0 || drops > 0 || freezing;
+                if freezing && !freezes.exhausted() {
                     request.options.header_timeout = Some(HEADER_TIMEOUT);
                 }
                 let response = match client.send(request).await {
@@ -1964,6 +1965,96 @@ mod tests {
             }
         });
         format!("http://localhost:{}/file", addr.port())
+    }
+
+    /// Serves ranges over connections that stay open and go silent for good
+    /// after `allowance` bytes, and counts requests on a used connection
+    async fn serve_with_allowance(
+        body: Arc<Vec<u8>>,
+        allowance: usize,
+    ) -> (String, Arc<AtomicU64>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let reused = Arc::new(AtomicU64::new(0));
+        let counted = reused.clone();
+        tokio::spawn(async move {
+            while let Ok((socket, _)) = listener.accept().await {
+                let body = body.clone();
+                let reused = counted.clone();
+                tokio::spawn(async move {
+                    let mut reader = BufReader::new(socket);
+                    let mut left = allowance;
+                    let mut range = None;
+                    let mut used = false;
+                    let mut line = String::new();
+                    while reader.read_line(&mut line).await.unwrap_or(0) > 0 {
+                        let header = line.trim_end().to_ascii_lowercase();
+                        line.clear();
+                        if let Some(spec) = header.strip_prefix("range: bytes=") {
+                            let (a, b) = spec.split_once('-').unwrap();
+                            let last = b.parse().unwrap_or(usize::MAX).min(body.len() - 1);
+                            range = Some((a.parse::<usize>().unwrap(), last));
+                        }
+                        if !header.is_empty() {
+                            continue;
+                        }
+                        if std::mem::replace(&mut used, true) {
+                            reused.fetch_add(1, Ordering::Relaxed);
+                        }
+                        let (status, slice) = match range.take() {
+                            Some((a, b)) => (
+                                format!(
+                                    "206 Partial Content\r\nContent-Range: bytes {a}-{b}/{}",
+                                    body.len()
+                                ),
+                                &body[a..=b],
+                            ),
+                            None => ("200 OK".to_string(), &body[..]),
+                        };
+                        let response = [
+                            format!(
+                                "HTTP/1.1 {status}\r\nETag: \"v1\"\r\nContent-Length: {}\r\n\r\n",
+                                slice.len()
+                            )
+                            .as_bytes(),
+                            slice,
+                        ]
+                        .concat();
+                        let sent = response.len().min(left);
+                        left -= sent;
+                        let _ = reader.get_mut().write_all(&response[..sent]).await;
+                    }
+                });
+            }
+        });
+        (format!("http://{addr}/file"), reused)
+    }
+
+    #[tokio::test]
+    async fn a_freezing_host_gets_a_new_connection_for_every_piece() {
+        let body = patterned(1200 * 1024);
+        let (url, reused) = serve_with_allowance(body.clone(), 300 * 1024).await;
+        let client = RequestClient::new(crate::config::NetConfig::default()).unwrap();
+        let expected = Checksum::sha1(polyio::sha1_bytes(&body));
+
+        for round in 0..2 {
+            reused.store(0, Ordering::Relaxed);
+            let dest = std::env::temp_dir().join(format!(
+                "oneclient-allowance-{round}-{}.jar",
+                std::process::id()
+            ));
+            let events = test_events();
+            let result = tokio::time::timeout(
+                Duration::from_secs(20),
+                download_verified(&client, &events, &url, &dest, Some(&expected), 0, None),
+            )
+            .await
+            .expect("the download hung");
+            let _ = tokio::fs::remove_file(&dest).await;
+            result.unwrap();
+        }
+
+        assert_eq!(reused.load(Ordering::Relaxed), 0);
     }
 
     #[tokio::test]

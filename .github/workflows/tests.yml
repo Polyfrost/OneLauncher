@@ -27,9 +27,9 @@ jobs:
       - name: Content and database tests
         run: cargo test --locked --no-fail-fast -p oneclient_content -p oneclient_db
 
-      - name: Bundle update tests
+      - name: Bundle update and full disk tests
         if: ${{ !cancelled() }}
-        run: cargo test --locked --no-fail-fast -p oneclient_core --test bundle_updates
+        run: cargo test --locked --no-fail-fast -p oneclient_core --test bundle_updates --test full_disk
 
       - name: Discord status tests
         if: ${{ !cancelled() }}

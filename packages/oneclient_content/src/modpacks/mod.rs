@@ -22,7 +22,7 @@ use oneclient_common::domain::{ContentType, GameLoader, ProviderId};
 
 pub use update::{
     ModpackRelease, ModpackUpdateStatus, check_modpack_update, cluster_modpack, identify_modpack,
-    latest_modpack_version,
+    latest_modpack_version, newer_oneclient_pack,
 };
 
 pub use share::{
@@ -41,8 +41,8 @@ pub use settings::{
 };
 
 pub use install::{
-    ModpackInstallReport, find_blocked_downloads, import_blocked_files, install_modpack,
-    store_modpack_archive,
+    ModpackInstallReport, download_modpack_files, find_blocked_downloads, import_blocked_files,
+    install_modpack, store_modpack_archive,
 };
 pub use duplicates::recheck_duplicates;
 pub(crate) use curseforge::download_page;

@@ -1,6 +1,6 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use freya::prelude::spawn_global;
 use oneclient_content::modpacks::{
@@ -13,17 +13,18 @@ use oneclient_core::busy::{
     Busy, JobSlot, claim_modpack_job, lock_modpack_job, modpack_change_block, modpack_job_cluster,
     modpack_job_idle, release_modpack_job, with_modpack_job,
 };
-use oneclient_core::LauncherError;
 use oneclient_core::clusters::{
-    ExistingPack, LoaderPlan, ModpackCluster, ModpackSource, PackChoices, PreparedImport,
-    PreparedModpack, create_modpack_instance, import_modpack_into_cluster,
-    install_modpack_instance, prepare_modpack, prepare_modpack_import, remove_imported_modpack,
-    repair_modpack_cluster, update_modpack_cluster,
+    ExistingPack, LoaderPlan, ModpackCluster, ModpackSource, ModpackUpdateOffer, ModpackUpdateText,
+    PackChoices, PreparedImport, PreparedModpack, create_modpack_instance,
+    import_modpack_into_cluster, install_modpack_instance, offer_modpack_update, prepare_modpack,
+    prepare_modpack_import, remove_imported_modpack, repair_modpack_cluster,
+    update_modpack_cluster,
 };
+use oneclient_core::{LauncherError, LauncherState};
 use oneclient_db::models::ClusterId;
 use oneclient_events::GroupedProgressSession;
 
-use super::Actions;
+use super::{Actions, UpdateCheck};
 use crate::i18n::{t, tf};
 use crate::launcher::{self, off_ui};
 use crate::notifications::{
@@ -32,6 +33,20 @@ use crate::notifications::{
 };
 use crate::state::AppChannel;
 use crate::utils::{count_label, listed};
+
+const UPDATE_TEXT: ModpackUpdateText = ModpackUpdateText {
+    title: || t("oneclient.modpack_update.title").to_string(),
+    body: |latest, current| tf("oneclient.modpack_update.body", &[&latest, &current]),
+    update: || t("oneclient.cluster.modpack_settings.update.button").to_string(),
+    not_now: || t("oneclient.components.update_prompt.not_now").to_string(),
+    progress: || t("oneclient.actions.modpacks.texts.update.progress").to_string(),
+    unfinished_title: || t("oneclient.modpack_update.unfinished.title").to_string(),
+    unfinished_body: |latest| tf("oneclient.modpack_update.unfinished.body", &[&latest]),
+    slow_title: || t("oneclient.actions.launch_updates_slow.title").to_string(),
+    slow_body: || t("oneclient.actions.launch_updates_slow.body").to_string(),
+    wait: || t("oneclient.actions.launch_updates_slow.wait").to_string(),
+    play: || t("oneclient.actions.launch_updates_slow.play").to_string(),
+};
 
 static WAITING: Mutex<VecDeque<(ModpackSource, PackChoices)>> = Mutex::new(VecDeque::new());
 
@@ -688,6 +703,56 @@ impl Actions {
             cluster_id,
             version_id,
         });
+    }
+
+    /// `None` stops the launch, the pack is only half updated
+    pub(super) async fn offer_modpack_update(
+        &self,
+        state: &Arc<LauncherState>,
+        cluster_id: ClusterId,
+        manual: bool,
+    ) -> Option<UpdateCheck> {
+        let offer = off_ui({
+            let state = Arc::clone(state);
+            async move { offer_modpack_update(&state, cluster_id, manual, &UPDATE_TEXT).await }
+        })
+        .await;
+        let mut check = UpdateCheck::default();
+        match offer {
+            ModpackUpdateOffer::Nothing => {}
+            ModpackUpdateOffer::Declined => check.found = true,
+            ModpackUpdateOffer::CheckFailed => check.failed = true,
+            ModpackUpdateOffer::NotApplied(err) => {
+                check.found = true;
+                self.notify(t("oneclient.actions.modpacks.texts.update.failed"))
+                    .body(err)
+                    .error()
+                    .send();
+            }
+            ModpackUpdateOffer::Interrupted(err) => {
+                self.notify(t("oneclient.modpack_update.unfinished.title"))
+                    .body(tf("oneclient.modpack_update.stopped.body", &[&err]))
+                    .error()
+                    .send();
+                return None;
+            }
+            ModpackUpdateOffer::Updated {
+                updated,
+                version_id,
+            } => {
+                check.found = true;
+                crate::hooks::invalidate_cluster_queries().await;
+                let job = ModpackJob::Update {
+                    cluster_id,
+                    version_id,
+                };
+                notify_outcome(self, &job, &updated.cluster.name, &updated.report);
+                if !updated.report.failed.is_empty() {
+                    return None;
+                }
+            }
+        }
+        Some(check)
     }
 
     pub fn repair_modpack(&self, cluster_id: ClusterId) {

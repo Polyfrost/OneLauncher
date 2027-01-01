@@ -59,6 +59,7 @@ pub use preflight::{
     plan_package_updates_for_launch, prefetch_bundle_updates_for_last_played, record_bundle_check,
     refresh_bad_lists, sync_bundle_catalog_for_launch,
 };
+pub(crate) use preflight::{UPDATE_CHECK_BUDGET, update_budget};
 pub use process::{
     DirBusy, GameProcess, GameProcessManager, SyncBlock, SyncGuard, force_kill, is_process_alive,
     process_start_time, request_close,

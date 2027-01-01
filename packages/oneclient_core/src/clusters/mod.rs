@@ -5,6 +5,7 @@ mod loader_update;
 mod migrate;
 pub(crate) mod modpack;
 mod modpack_import;
+mod modpack_update;
 pub(crate) mod prepare;
 mod provision;
 mod release_migration;
@@ -38,6 +39,9 @@ pub use modpack_import::{
     has_imported_modpacks, import_modpack_into_cluster, list_imported_modpacks,
     modpack_file_sources, prepare_modpack_import, release_imported_modpacks,
     remove_imported_modpack,
+};
+pub use modpack_update::{
+    ModpackUpdateOffer, ModpackUpdateText, offer_modpack_update, refresh_modpack_update,
 };
 pub(crate) use prepare::cluster_version_info;
 pub use prepare::{

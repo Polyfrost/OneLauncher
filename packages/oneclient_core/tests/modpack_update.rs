@@ -542,7 +542,10 @@ async fn a_mod_that_fails_to_download_leaves_the_pack_as_it_is() {
     let url = common::serve(body.clone(), body.len()).await;
     let wrong = polyio::sha1_bytes(b"another file");
     setup
-        .publish_with("v2-broken", vec![served_file("mods/broken.jar", &url, &wrong)])
+        .publish_with(
+            "v2-broken",
+            vec![served_file("mods/broken.jar", &url, &wrong)],
+        )
         .await;
 
     setup.refresh().await;

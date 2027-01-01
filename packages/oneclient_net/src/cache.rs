@@ -98,7 +98,7 @@ pub async fn fetch_cached(
         }
     };
 
-    match client.send_and_read(request.into()).await {
+    match Box::pin(client.send_and_read(request.into())).await {
         Ok((status, _, _, _)) if status == StatusCode::NOT_MODIFIED => {
             tracing::debug!("cache hit (304)");
             cached(false).await

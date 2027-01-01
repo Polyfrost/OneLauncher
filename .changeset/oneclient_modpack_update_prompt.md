@@ -1,5 +1,5 @@
 ---
-default: patch
+default: minor
 ---
 
 # Instances made from the OneClient modpack now offer the new version when you launch them

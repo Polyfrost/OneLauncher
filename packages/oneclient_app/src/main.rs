@@ -370,8 +370,11 @@ fn main() {
         launch_config = launch_config.with_plugin(platform::MaximizeOnShowPlugin);
     }
 
-    if show_tray_icon {
-        launch_config = launch_config.with_tray(platform::tray::build, platform::tray::handle);
+    if show_tray_icon || cfg!(target_os = "macos") {
+        launch_config = launch_config.with_tray(
+            move || platform::tray::build(show_tray_icon),
+            platform::tray::handle,
+        );
     }
 
     for (font, bytes) in theme::load_fonts() {

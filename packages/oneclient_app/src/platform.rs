@@ -374,7 +374,7 @@ pub mod tray {
         });
     }
 
-    pub fn build() -> TrayIcon {
+    pub fn build(visible: bool) -> TrayIcon {
         let live_on_linux = cfg!(target_os = "linux");
         let stop = MenuItem::with_id(STOP_ID, t("oneclient.tray.stop_game"), live_on_linux, None);
         let logs = MenuItem::with_id(LOGS_ID, t("oneclient.tray.show_logs"), live_on_linux, None);
@@ -404,7 +404,11 @@ pub mod tray {
         #[cfg(not(target_os = "macos"))]
         let builder = builder.with_icon(LaunchConfig::tray_icon(ICON));
 
-        builder.build().expect("failed to create the tray icon")
+        let tray = builder.build().expect("failed to create the tray icon");
+        if !visible && let Err(err) = tray.set_visible(false) {
+            tracing::warn!("failed to hide the tray icon: {err}");
+        }
+        tray
     }
 
     pub fn handle(event: TrayEvent, _ctx: RendererContext<'_>) {
@@ -453,6 +457,11 @@ pub mod tray {
                 &PredefinedMenuItem::quit(None),
             ],
         );
+        let view_menu = Submenu::with_items(
+            t("oneclient.tray.menu_bar.view"),
+            true,
+            &[&PredefinedMenuItem::fullscreen(None)],
+        );
         let help_menu = Submenu::with_items(
             t("oneclient.tray.menu_bar.help"),
             true,
@@ -466,12 +475,12 @@ pub mod tray {
                 ),
             ],
         );
-        let (Ok(app_menu), Ok(help_menu)) = (app_menu, help_menu) else {
+        let (Ok(app_menu), Ok(view_menu), Ok(help_menu)) = (app_menu, view_menu, help_menu) else {
             tracing::warn!("failed to build the menu bar");
             return;
         };
 
-        let Ok(menu) = Menu::with_items(&[&app_menu, &help_menu]) else {
+        let Ok(menu) = Menu::with_items(&[&app_menu, &view_menu, &help_menu]) else {
             tracing::warn!("failed to build the menu bar");
             return;
         };

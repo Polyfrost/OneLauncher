@@ -27,6 +27,7 @@ base64.workspace = true
 chrono.workspace = true
 # Offline UUIDs are MD5 of "OfflinePlayer:<name>", per Mojang.
 md-5.workspace = true
+p256.workspace = true
 rand.workspace = true
 serde.workspace = true
 serde_json.workspace = true

@@ -8,6 +8,7 @@ mod error;
 mod msa;
 mod offline;
 mod service;
+mod sisu;
 mod store;
 
 pub use data::{

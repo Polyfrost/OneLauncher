@@ -1177,6 +1177,7 @@ impl Component for AuthGuidancePreview {
                 "ABCD-EFGH".to_string(),
                 "https://www.microsoft.com/link".to_string(),
                 false,
+                false,
                 None,
                 error,
                 guidance,

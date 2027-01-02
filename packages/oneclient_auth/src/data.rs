@@ -53,6 +53,7 @@ pub struct DeviceCodeLogin {
     pub verification_uri: String,
     pub expires_in: u64,
     pub interval: u64,
+    #[serde(default)]
     pub message: String,
 }
 
@@ -67,6 +68,8 @@ pub struct BrowserLogin {
 pub struct MicrosoftLoginSession {
     pub browser: BrowserLogin,
     pub device: DeviceCodeLogin,
+    /// The second sign-in a child account needs
+    pub child_account: bool,
 }
 
 impl MicrosoftLoginSession {

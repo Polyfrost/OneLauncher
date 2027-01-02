@@ -1,4 +1,5 @@
-use std::sync::{Mutex, PoisonError};
+use std::collections::HashSet;
+use std::sync::{LazyLock, Mutex, PoisonError};
 
 use freya::query::{
     Mutation, MutationCapability, MutationStateData, QueriesStorage, Query, QueryCapability,
@@ -21,23 +22,20 @@ fn login_page_copy() -> LoginPageCopy {
     }
 }
 
-static HANDLED_LOGIN_CODE: Mutex<Option<String>> = Mutex::new(None);
+static HANDLED_LOGIN_CODES: LazyLock<Mutex<HashSet<String>>> = LazyLock::new(Mutex::default);
 
 pub fn login_code_already_handled(user_code: &str) -> bool {
-    let mut handled = HANDLED_LOGIN_CODE
+    !HANDLED_LOGIN_CODES
         .lock()
-        .unwrap_or_else(PoisonError::into_inner);
-    if handled.as_deref() == Some(user_code) {
-        return true;
-    }
-    *handled = Some(user_code.to_string());
-    false
+        .unwrap_or_else(PoisonError::into_inner)
+        .insert(user_code.to_string())
 }
 
 pub fn reset_login_code_dedup() {
-    *HANDLED_LOGIN_CODE
+    HANDLED_LOGIN_CODES
         .lock()
-        .unwrap_or_else(PoisonError::into_inner) = None;
+        .unwrap_or_else(PoisonError::into_inner)
+        .clear();
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]

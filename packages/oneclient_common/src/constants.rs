@@ -2,6 +2,9 @@ pub const DUMMY_REPLACE_NEWLINE: &str = "\n";
 
 pub const MICROSOFT_CLIENT_ID: &str = "9419b7ee-1448-4d1b-b52a-550d8f36ab56";
 pub const MINECRAFT_SCOPES: &str = "XboxLive.SignIn XboxLive.offline_access";
+/// The official Minecraft launcher's app. Xbox rejects child accounts from custom apps.
+pub const MINECRAFT_LAUNCHER_CLIENT_ID: &str = "00000000402b5328";
+pub const MINECRAFT_LAUNCHER_SCOPES: &str = "service::user.auth.xboxlive.com::MBI_SSL";
 pub const CURSEFORGE_API_KEY: &str = "$2a$10$6utA1UNSmFPrE/Lh7b7ndeeGmiOkjKNY8kpFB0fsmE/d42ZAfFgCe";
 pub const DISCORD_CLIENT_ID: &str = "1426999264633946334";
 

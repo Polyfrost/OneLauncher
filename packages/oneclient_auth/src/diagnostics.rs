@@ -164,25 +164,29 @@ fn guidance_for_step(step: MinecraftAuthStep) -> Option<AuthErrorGuidance> {
                 ],
             )
         }
-        MinecraftAuthStep::XblAuthenticate => AuthErrorGuidance::new(
-            "Xbox rejected the first sign-in step. This is most often caused by your system clock or time zone being out of sync, or by a temporary Xbox block.",
-            &[
-                "Open your system date and time settings",
-                "Turn on automatic time zone and automatic time, if available",
-                "Use the sync option in your settings to synchronise the clock",
-                "Restart OneClient and try signing in again",
-                "If it persists, check Xbox status (https://support.xbox.com/xbox-live-status)",
-            ],
-        ),
-        MinecraftAuthStep::XstsAuthorize => AuthErrorGuidance::new(
-            "Xbox rejected the request to authorize this account for Minecraft, but did not return a specific account restriction we recognise.",
-            &[
-                "Sign in with the official Minecraft Launcher (https://www.minecraft.net/en-us/download)",
-                "Complete any prompts shown by Microsoft, Xbox, or Minecraft",
-                "Try signing in to OneClient again",
-                "If the official launcher also fails, follow the error shown there or contact Xbox Support",
-            ],
-        ),
+        MinecraftAuthStep::XblAuthenticate | MinecraftAuthStep::DeviceToken => {
+            AuthErrorGuidance::new(
+                "Xbox rejected the first sign-in step. This is most often caused by your system clock or time zone being out of sync, or by a temporary Xbox block.",
+                &[
+                    "Open your system date and time settings",
+                    "Turn on automatic time zone and automatic time, if available",
+                    "Use the sync option in your settings to synchronise the clock",
+                    "Restart OneClient and try signing in again",
+                    "If it persists, check Xbox status (https://support.xbox.com/xbox-live-status)",
+                ],
+            )
+        }
+        MinecraftAuthStep::XstsAuthorize | MinecraftAuthStep::SisuAuthorize => {
+            AuthErrorGuidance::new(
+                "Xbox rejected the request to authorize this account for Minecraft, but did not return a specific account restriction we recognise.",
+                &[
+                    "Sign in with the official Minecraft Launcher (https://www.minecraft.net/en-us/download)",
+                    "Complete any prompts shown by Microsoft, Xbox, or Minecraft",
+                    "Try signing in to OneClient again",
+                    "If the official launcher also fails, follow the error shown there or contact Xbox Support",
+                ],
+            )
+        }
         MinecraftAuthStep::MinecraftProfile => AuthErrorGuidance::new(
             "Minecraft services could not return a Java Edition profile for this account. This usually means the game was purchased recently, the Java profile is not finished being created, or the wrong Microsoft account is being used.",
             &[

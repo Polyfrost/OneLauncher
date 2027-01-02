@@ -18,6 +18,13 @@ pub struct ManifestEntry {
     pub stamp: Option<FileStamp>,
 }
 
+impl ManifestEntry {
+    #[must_use]
+    pub fn is_same_file(&self, other: &Self) -> bool {
+        self.path == other.path && self.hash == other.hash
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FileStamp {
     pub size: u64,
@@ -39,6 +46,8 @@ pub struct MaterializedManifest {
     pub version: u32,
     pub cluster_id: i64,
     pub entries: Vec<ManifestEntry>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub vanished: Vec<ManifestEntry>,
 }
 
 impl MaterializedManifest {
@@ -48,6 +57,7 @@ impl MaterializedManifest {
             version: MANIFEST_VERSION,
             cluster_id,
             entries,
+            vanished: Vec::new(),
         }
     }
 
@@ -59,6 +69,11 @@ impl MaterializedManifest {
     #[must_use]
     pub fn contains(&self, relative_path: &str) -> bool {
         self.entries.iter().any(|e| e.path == relative_path)
+    }
+
+    #[must_use]
+    pub fn lists(&self, entry: &ManifestEntry) -> bool {
+        self.entries.iter().any(|e| e.is_same_file(entry))
     }
 
     /// The cluster check is what makes deleting out of the shared game directory safe

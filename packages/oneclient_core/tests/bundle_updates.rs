@@ -5,6 +5,8 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+mod common;
+
 use oneclient_common::domain::{ContentType, GameLoader, PackageUpdateMode, ProviderId};
 use oneclient_content::ContentCtx;
 use oneclient_content::bundles::{
@@ -13,6 +15,7 @@ use oneclient_content::bundles::{
     on_user_enable_artifact, on_user_remove_artifact, remove_artifact_from_cluster,
     set_bundle_package_enabled, set_bundle_package_removed, wanted_bundle_files,
 };
+use oneclient_content::packages::{PackageStore, reconcile_duplicate_activity};
 use oneclient_core::LauncherState;
 use oneclient_core::clusters::{
     ClusterUpdate, CreateClusterOptions, set_loader_update_policy, set_loader_version,
@@ -5468,4 +5471,134 @@ async fn launch_refills_a_retired_version_from_its_last_bundles() {
         .await
         .unwrap();
     assert!(check.removals_available.is_empty());
+}
+
+#[tokio::test]
+async fn a_newer_copy_for_another_minecraft_version_does_not_replace_the_bundled_mod() {
+    let state = oneclient_core::dev::ephemeral_state().await.unwrap();
+    let global = state.settings.read().global_game_settings.clone();
+    let cluster = state
+        .clusters
+        .create(
+            &global,
+            CreateClusterOptions::new("Two Fabric APIs", "1.21.11", GameLoader::Fabric),
+        )
+        .await
+        .unwrap();
+    let ctx = state.services.content();
+    let db = &state.services.db;
+    let dir = cluster.dir().unwrap();
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let import = async |version: &str, minecraft: &str| {
+        let source = dir.join(format!("fabric-api-{version}.jar"));
+        let json = format!(
+            r#"{{"schemaVersion":1,"id":"fabric-api","version":"{version}","depends":{{"minecraft":"{minecraft}"}}}}"#
+        );
+        common::write_archive(&source, vec![("fabric.mod.json", json.into_bytes())]).await;
+        PackageStore::import_local_file(&source, None, ContentType::Mod, cluster.id, &ctx)
+            .await
+            .unwrap()
+            .hash
+    };
+    let bundled = import("0.141.7+1.21.11", ">=1.21.11- <1.21.12-").await;
+    let added = import("0.155.5+26.1.2", "~26.1-").await;
+    bundle_dao::track_bundle_artifact(db, cluster.id, &bundled, BUNDLE, "fits", "fabric-api")
+        .await
+        .unwrap();
+
+    let duplicates = oneclient_core::game::shadowed_bundle_mods(&state, cluster.id).await;
+    assert!(duplicates.shadowed.is_empty());
+    assert_eq!(duplicates.outranked, HashSet::from([added.clone()]));
+
+    for (hash, version_id, published_at) in [
+        (&bundled, "fits", "2026-12-04T14:35:28Z"),
+        (&added, "other", "2026-12-13T11:56:02Z"),
+    ] {
+        artifact_dao::upsert_provider_release(
+            db,
+            ProviderId::Modrinth as i64,
+            "fabric-api",
+            version_id,
+            hash,
+            "Fabric API",
+            version_id,
+            Some(published_at),
+            "[]",
+            "[]",
+        )
+        .await
+        .unwrap();
+    }
+
+    let switched_off = reconcile_duplicate_activity(cluster.id, &ctx)
+        .await
+        .unwrap();
+    assert_eq!(switched_off, vec![added]);
+}
+
+#[tokio::test]
+async fn a_newer_copy_for_another_minecraft_version_gives_way_to_the_bundles_copy() {
+    let (mine, shipped) = install_over_a_copy_for_another_minecraft_version(28000, None).await;
+    assert_eq!(mine, None);
+    assert_eq!(shipped, Some(true));
+}
+
+#[tokio::test]
+async fn a_copy_with_its_minecraft_dependency_overridden_stays() {
+    let overrides = r#"{"version":1,"overrides":{"lithium":{"-depends":{"minecraft":"IGNORED"}}}}"#;
+    let (mine, shipped) =
+        install_over_a_copy_for_another_minecraft_version(29000, Some(overrides)).await;
+    assert_eq!(mine, Some(true));
+    assert_eq!(shipped, None);
+}
+
+async fn install_over_a_copy_for_another_minecraft_version(
+    first_cluster: i64,
+    overrides: Option<&str>,
+) -> (Option<bool>, Option<bool>) {
+    let state = oneclient_core::dev::ephemeral_state().await.unwrap();
+    let shipped = cache_lithium(&state, "oldlithium", "2020-01-01T00:00:00Z").await;
+    let file = lithium_file("oldlithium", &shipped);
+    seed_bundle_with_pack(&state, manifest(vec![managed_file(true), file])).await;
+    clusters_numbered_from(&state, first_cluster).await;
+    let cluster_id = cluster_with_tracked_mod(&state).await;
+    let cluster = state.clusters.get(cluster_id).await.unwrap();
+    let config = cluster.dir().unwrap().join("config");
+    std::fs::create_dir_all(&config).unwrap();
+    if let Some(overrides) = overrides {
+        std::fs::write(config.join("fabric_loader_dependencies.json"), overrides).unwrap();
+    }
+
+    let source = config.join(format!("lithium-{first_cluster}.jar"));
+    let json = format!(
+        r#"{{"schemaVersion":1,"id":"lithium","version":"{first_cluster}","depends":{{"minecraft":"~26.1-"}}}}"#
+    );
+    common::write_archive(&source, vec![("fabric.mod.json", json.into_bytes())]).await;
+    let ctx = state.services.content();
+    let mine = PackageStore::import_local_file(&source, None, ContentType::Mod, cluster_id, &ctx)
+        .await
+        .unwrap()
+        .hash;
+    artifact_dao::upsert_provider_release(
+        &state.services.db,
+        ProviderId::Modrinth as i64,
+        "lithium",
+        "newlithium",
+        &mine,
+        "Lithium",
+        "newlithium",
+        Some("2024-01-01T00:00:00Z"),
+        "[]",
+        "[]",
+    )
+    .await
+    .unwrap();
+
+    apply_and_install(&state, cluster_id).await;
+
+    (
+        enabled_link(&state, cluster_id, &mine).await,
+        enabled_link(&state, cluster_id, &shipped).await,
+    )
 }

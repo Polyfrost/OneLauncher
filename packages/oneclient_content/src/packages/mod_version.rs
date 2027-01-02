@@ -340,6 +340,24 @@ impl Term {
 }
 
 #[must_use]
+pub fn fabric_range(spec: &serde_json::Value) -> Vec<Predicate> {
+    let one = |range: &str| Predicate::parse(range).unwrap_or_else(Predicate::any);
+    let ranges: Vec<Predicate> = match spec {
+        serde_json::Value::String(range) => vec![one(range)],
+        serde_json::Value::Array(ranges) => ranges
+            .iter()
+            .filter_map(serde_json::Value::as_str)
+            .map(one)
+            .collect(),
+        _ => Vec::new(),
+    };
+    if ranges.is_empty() {
+        return vec![Predicate::any()];
+    }
+    ranges
+}
+
+#[must_use]
 pub fn maven_range(raw: &str) -> Vec<Predicate> {
     let raw = raw.trim();
     if raw.is_empty() || raw == "*" {

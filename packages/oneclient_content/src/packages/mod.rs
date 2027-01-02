@@ -7,6 +7,8 @@ pub mod error;
 pub mod fabric_version;
 pub mod local_manifest;
 pub mod metadata_cache;
+pub mod minecraft_fit;
+pub mod mod_version;
 pub mod provider;
 pub mod release_migration;
 pub mod store;

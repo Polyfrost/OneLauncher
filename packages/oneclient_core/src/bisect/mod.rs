@@ -1,7 +1,6 @@
 mod imcs;
 mod meta;
 mod resolve;
-mod version;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -9,6 +8,7 @@ use std::sync::{Arc, PoisonError};
 use std::time::SystemTime;
 
 use oneclient_common::domain::ContentType;
+use oneclient_content::packages::mod_version as version;
 use oneclient_content::packages::store::artifact_absolute_path;
 use oneclient_content::packages::types::DependencyKind;
 use oneclient_content::packages::{

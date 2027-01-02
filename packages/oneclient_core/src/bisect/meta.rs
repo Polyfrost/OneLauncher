@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
-use super::version::{Predicate, Version, maven_range, maven_version};
+use super::version::{Predicate, Version, fabric_range, maven_range, maven_version};
 
 pub type Ranges = BTreeMap<String, Vec<Predicate>>;
 
@@ -137,25 +137,7 @@ fn fabric_ranges(value: Option<&serde_json::Value>) -> Ranges {
         return Ranges::new();
     };
     map.iter()
-        .map(|(dep, spec)| {
-            let predicates: Vec<Predicate> = match spec {
-                serde_json::Value::String(s) => {
-                    vec![Predicate::parse(s).unwrap_or_else(Predicate::any)]
-                }
-                serde_json::Value::Array(items) => items
-                    .iter()
-                    .filter_map(|item| item.as_str())
-                    .map(|s| Predicate::parse(s).unwrap_or_else(Predicate::any))
-                    .collect(),
-                _ => vec![Predicate::any()],
-            };
-            let predicates = if predicates.is_empty() {
-                vec![Predicate::any()]
-            } else {
-                predicates
-            };
-            (id(dep), predicates)
-        })
+        .map(|(dep, spec)| (id(dep), fabric_range(spec)))
         .collect()
 }
 

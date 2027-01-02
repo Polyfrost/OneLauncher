@@ -136,8 +136,8 @@ async fn installing_a_newer_version_drops_the_disabled_old_one() {
     let _guard = SHARED_DIR.lock().await;
     let state = oneclient_core::dev::ephemeral_state().await.unwrap();
     let global = state.settings.read().global_game_settings.clone();
-    let mut options = CreateClusterOptions::new("Newer", "1.21.1", GameLoader::Fabric)
-        .kind(ClusterKind::Modded);
+    let mut options =
+        CreateClusterOptions::new("Newer", "1.21.1", GameLoader::Fabric).kind(ClusterKind::Modded);
     options.mc_loader_version = Some("0.16.5".into());
     let cluster = state.clusters.create(&global, options).await.unwrap();
     let ctx = state.services.content();

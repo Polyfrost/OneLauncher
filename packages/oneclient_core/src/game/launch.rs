@@ -793,7 +793,7 @@ async fn start(
         .as_ref()
         .and_then(SessionRecorder::started_at)
         .unwrap_or_else(Utc::now);
-    let crash_watch = CrashWatch::new();
+    let crash_watch = CrashWatch::for_main_class(main_class);
     let tail = spawn_log_tail(
         cluster_id,
         log_path,

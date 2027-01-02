@@ -69,6 +69,7 @@ pub struct TextSpan {
     pub bold: bool,
     pub italic: bool,
     pub code: bool,
+    pub strike: bool,
 }
 
 impl TextSpan {
@@ -78,6 +79,7 @@ impl TextSpan {
             bold: false,
             italic: false,
             code: false,
+            strike: false,
         }
     }
 }
@@ -85,6 +87,7 @@ impl TextSpan {
 pub fn parse(content: &str) -> Vec<Block> {
     let mut options = Options::empty();
     options.insert(Options::ENABLE_TABLES);
+    options.insert(Options::ENABLE_STRIKETHROUGH);
 
     Walker::default().walk(Parser::new_ext(content, options))
 }
@@ -131,6 +134,7 @@ struct Walker {
 
     bold: bool,
     italic: bool,
+    strike: bool,
 }
 
 impl Walker {
@@ -202,6 +206,7 @@ impl Walker {
             }),
             Tag::Strong => self.bold = true,
             Tag::Emphasis => self.italic = true,
+            Tag::Strikethrough => self.strike = true,
             Tag::BlockQuote(_) => {
                 self.in_blockquote = true;
                 self.blockquote.clear();
@@ -278,6 +283,7 @@ impl Walker {
             }
             TagEnd::Strong => self.bold = false,
             TagEnd::Emphasis => self.italic = false,
+            TagEnd::Strikethrough => self.strike = false,
             TagEnd::BlockQuote(_) => {
                 self.in_blockquote = false;
                 let content = std::mem::take(&mut self.blockquote);
@@ -382,6 +388,7 @@ impl Walker {
             text: text.to_string(),
             bold: self.bold || self.inline_heading,
             italic: self.italic,
+            strike: self.strike,
             code: false,
         });
     }
@@ -396,6 +403,7 @@ impl Walker {
             text: code.to_string(),
             bold: self.bold || self.inline_heading,
             italic: self.italic,
+            strike: self.strike,
             code: true,
         });
     }
@@ -544,6 +552,18 @@ mod tests {
                     .collect(),
             })
             .collect()
+    }
+
+    #[test]
+    fn struck_out_text_loses_its_tildes() {
+        let parsed = blocks("~~old~~ new");
+        assert_eq!(paragraph_text(&parsed[0]), "old new");
+
+        let Block::Paragraph { content } = &parsed[0] else {
+            panic!("expected a paragraph");
+        };
+        assert!(matches!(&content[0], Inline::Span(span) if span.strike));
+        assert!(matches!(content.last(), Some(Inline::Span(span)) if !span.strike));
     }
 
     #[test]

@@ -142,6 +142,13 @@ pub struct ExternalFileMeta {
 }
 
 impl BundleFileKind {
+    pub fn sha1(&self) -> &str {
+        match self {
+            Self::Managed { sha1, .. } => sha1,
+            Self::External { file, .. } => &file.sha1,
+        }
+    }
+
     pub fn package_id(&self) -> String {
         match self {
             Self::Managed { project_id, .. } => project_id.clone(),

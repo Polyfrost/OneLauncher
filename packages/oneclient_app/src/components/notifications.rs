@@ -6,10 +6,10 @@ use oneclient_events::Level;
 
 use crate::{
     components::{
-        Button, ButtonVariant, Icon, IconType, OverlayPopup, ScrollArea, popup_surface,
-        progress_track, use_popup_intro,
+        Button, ButtonVariant, Icon, IconType, OverlayPopup, Pressable, ScrollArea, popup_surface,
+        progress_track,
     },
-    hooks::{use_dispatch, use_link_confirm, use_notifications_snapshot},
+    hooks::{LinkConfirmState, use_dispatch, use_link_confirm, use_notifications_snapshot},
     i18n::{t, tf},
     notifications::{InboxEntry, NotificationActionKind},
     theme::{colors, rounded, text_size},
@@ -45,8 +45,6 @@ impl Component for NotificationPanel {
     fn render(&self) -> impl IntoElement {
         let inbox = use_notifications_snapshot().inbox;
 
-        let progress = use_popup_intro();
-
         let mut rows: Vec<Element> = Vec::new();
         // Toast-only notices are ephemeral: never surface them in the center
         let visible: Vec<InboxEntry> = inbox
@@ -76,7 +74,7 @@ impl Component for NotificationPanel {
             .scrollbar_gutter(true)
             .children(rows);
 
-        popup_surface(progress)
+        popup_surface()
             .content(Content::Flex)
             .width(Size::px(368.))
             .height(Size::px(480.))
@@ -99,6 +97,8 @@ impl Component for NotificationPanel {
 #[derive(PartialEq)]
 struct NotifEntryRow {
     entry: InboxEntry,
+    /// Kept apart from the entry, which looks the same while its Undo runs
+    undo_running: bool,
     show_divider: bool,
     key: DiffKey,
 }
@@ -112,6 +112,7 @@ impl KeyExt for NotifEntryRow {
 impl NotifEntryRow {
     fn new(entry: InboxEntry, show_divider: bool) -> Self {
         Self {
+            undo_running: entry.undo_running(),
             entry,
             show_divider,
             key: DiffKey::None,
@@ -133,37 +134,40 @@ impl Component for NotifEntryRow {
         let mut hovered = use_state(|| false);
         let expanded = use_state(|| false);
 
-        let content = rect()
-            .horizontal()
-            .width(Size::fill())
-            .spacing(13.)
-            .cross_align(Alignment::Start)
-            .padding(Gaps::new_all(8.))
-            .corner_radius(rounded(8.))
-            .maybe(*hovered.read() && !has_actions, |el| {
-                el.background(colors::ghost_overlay_hover())
-            })
-            .on_pointer_enter(move |_| {
-                hovered.set(true);
-                enter_dispatch.mark_notification_read(id);
-            })
-            .on_pointer_leave(move |_| hovered.set(false))
-            .maybe(click_dismissable, |el| {
-                el.on_press(move |_| dispatch.dismiss_notification(id))
-            })
-            .child(
-                rect()
-                    .width(Size::px(32.))
-                    .height(Size::px(32.))
-                    .corner_radius(rounded(6.))
-                    .center()
-                    .child(
-                        Icon::new(icon_for(&entry))
-                            .size(24.)
-                            .color(level_color(&entry.level)),
-                    ),
-            )
-            .child(row_body(&entry, body_dispatch, confirm_link));
+        let content = Pressable::new(
+            rect()
+                .horizontal()
+                .width(Size::fill())
+                .spacing(13.)
+                .cross_align(Alignment::Start)
+                .padding(Gaps::new_all(8.))
+                .corner_radius(rounded(8.))
+                .maybe(*hovered.read() && !has_actions, |el| {
+                    el.background(colors::ghost_overlay_hover())
+                })
+                .on_pointer_enter(move |_| {
+                    hovered.set(true);
+                    enter_dispatch.mark_notification_read(id);
+                })
+                .on_pointer_leave(move |_| hovered.set(false))
+                .maybe(click_dismissable, |el| {
+                    el.on_press(move |_| dispatch.dismiss_notification(id))
+                })
+                .child(
+                    rect()
+                        .width(Size::px(32.))
+                        .height(Size::px(32.))
+                        .corner_radius(rounded(6.))
+                        .center()
+                        .child(
+                            Icon::new(icon_for(&entry))
+                                .size(24.)
+                                .color(level_color(&entry.level)),
+                        ),
+                )
+                .child(row_body(&entry, body_dispatch, confirm_link)),
+        )
+        .enabled(click_dismissable);
 
         rect()
             .vertical()
@@ -188,11 +192,14 @@ fn tasks_section(entry: &InboxEntry, mut expanded: State<bool>) -> impl IntoElem
         .width(Size::fill())
         .spacing(6.)
         .margin(Gaps::new(2., 0., 0., 44.))
-        .child(
+        .child(Pressable::new(
             rect()
                 .horizontal()
                 .cross_align(Alignment::Center)
                 .spacing(6.)
+                .padding(Gaps::new_symmetric(2., 4.))
+                .margin(Gaps::new(-2., 0., -2., -4.))
+                .corner_radius(rounded(6.))
                 .cursor(CursorIcon::Pointer)
                 .on_press(move |_| {
                     let now = !*expanded.peek();
@@ -211,7 +218,7 @@ fn tasks_section(entry: &InboxEntry, mut expanded: State<bool>) -> impl IntoElem
                         .font_size(text_size(11.))
                         .color(colors::fg_secondary()),
                 ),
-        );
+        ));
 
     if is_expanded {
         let mut list = rect().vertical().width(Size::fill()).spacing(4.);
@@ -322,7 +329,7 @@ fn phase_badge(phase: &str) -> impl IntoElement {
 fn row_body(
     entry: &InboxEntry,
     dispatch: crate::Actions,
-    confirm_link: State<Option<String>>,
+    confirm_link: LinkConfirmState,
 ) -> impl IntoElement {
     rect()
         .vertical()
@@ -353,15 +360,13 @@ fn row_body(
                                 .font_size(text_size(10.))
                                 .color(colors::fg_secondary()),
                         )
-                        .maybe(!entry.read, |el| {
-                            el.child(
-                                rect()
-                                    .width(Size::px(6.))
-                                    .height(Size::px(6.))
-                                    .corner_radius(rounded(3.))
-                                    .background(colors::brand()),
-                            )
-                        }),
+                        .child(
+                            rect()
+                                .width(Size::px(6.))
+                                .height(Size::px(6.))
+                                .corner_radius(rounded(3.))
+                                .maybe(!entry.read, |dot| dot.background(colors::brand())),
+                        ),
                 ),
         )
         .child(
@@ -376,7 +381,7 @@ fn row_body(
 fn row_extra(
     entry: &InboxEntry,
     dispatch: crate::Actions,
-    confirm_link: State<Option<String>>,
+    confirm_link: LinkConfirmState,
 ) -> impl IntoElement {
     if let Some((current, total)) = entry.progress.filter(|_| entry.is_loading) {
         let frac = (current as f32 / total.max(1) as f32).clamp(0.0, 1.0);
@@ -399,6 +404,7 @@ fn row_extra(
 
     if !entry.actions.is_empty() {
         let id = entry.id;
+        let undo_running = entry.undo_running();
         let dismiss_dispatch = dispatch.clone();
 
         let mut row = rect()
@@ -413,6 +419,7 @@ fn row_extra(
                     .small()
                     .secondary()
                     .width(Size::flex(1.0))
+                    .enabled(!undo_running)
                     .text(t("oneclient.common.dismiss"))
                     .on_press(move |_| dismiss_dispatch.dismiss_notification(id)),
             );
@@ -424,13 +431,18 @@ fn row_extra(
                 Button::new()
                     .small()
                     .width(Size::flex(1.0))
-                    .text(action.label.clone())
+                    .enabled(!undo_running)
+                    .text(if undo_running {
+                        t("oneclient.actions.undo.running").to_string()
+                    } else {
+                        action.label.clone()
+                    })
                     .variant(if i == 0 {
                         ButtonVariant::Primary
                     } else {
                         ButtonVariant::Secondary
                     })
-                    .on_press(move |_| run_action(&action_dispatch, confirm_link, &kind)),
+                    .on_press(move |_| run_action(&action_dispatch, confirm_link, &kind, false)),
             );
         }
 
@@ -473,20 +485,24 @@ fn transfer_footer(stats: TransferStats) -> Element {
 
 pub(crate) fn run_action(
     dispatch: &crate::Actions,
-    mut confirm_link: State<Option<String>>,
+    mut confirm_link: LinkConfirmState,
     kind: &NotificationActionKind,
+    from_toast: bool,
 ) {
     match kind {
         NotificationActionKind::OpenClusterUpdate(summaries) => {
-            dispatch.open_cluster_update(summaries.clone());
+            dispatch.open_cluster_update(summaries.clone(), from_toast);
         }
         NotificationActionKind::OpenUrl(url) if url == crate::constants::RELEASES_URL => {
             crate::platform::open_url(url);
         }
-        NotificationActionKind::OpenUrl(url) => confirm_link.set(Some(url.clone())),
+        NotificationActionKind::OpenUrl(url) => confirm_link.open(url.clone(), from_toast),
         NotificationActionKind::OpenChat(group_id) => {
             dispatch.close_notification_center();
             dispatch.show_chat(*group_id);
+        }
+        NotificationActionKind::UndoInstall(undo, destination) => {
+            dispatch.undo_install(undo.clone(), destination.clone())
         }
     }
 }

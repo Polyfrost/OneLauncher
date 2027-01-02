@@ -102,7 +102,10 @@ impl Actions {
             let exported = off_ui({
                 let state = state.clone();
                 let dest = dest.clone();
-                let title = tf("oneclient.actions.share.exporting", &[&cluster.name]);
+                let title = tf(
+                    "oneclient.actions.share.exporting",
+                    &[&cluster.display_name()],
+                );
                 async move {
                     let session = GroupedProgressSession::start(&state.services.events, title);
                     let exported =
@@ -119,7 +122,7 @@ impl Actions {
             .await;
 
             match exported {
-                Ok(report) => actions.report_export(&cluster.name, &dest, &report),
+                Ok(report) => actions.report_export(&cluster.display_name(), &dest, &report),
                 Err(err) => actions.report_export_failure(&err.to_string()),
             }
         });
@@ -160,7 +163,10 @@ impl Actions {
 
             let shared = off_ui({
                 let state = state.clone();
-                let title = tf("oneclient.actions.share.sharing", &[&cluster.name]);
+                let title = tf(
+                    "oneclient.actions.share.sharing",
+                    &[&cluster.display_name()],
+                );
                 async move {
                     let session = GroupedProgressSession::start(&state.services.events, title);
                     let shared = async {
@@ -216,7 +222,7 @@ impl Actions {
             drop(slot);
 
             match shared {
-                Ok(shared) => actions.report_share(cluster_id, &cluster.name, &shared),
+                Ok(shared) => actions.report_share(cluster_id, &cluster.display_name(), &shared),
                 Err(err) => {
                     if matches!(err, LauncherError::SharingError(SharingError::ServiceOff)) {
                         actions.set_service_off(true);
@@ -390,7 +396,7 @@ impl Actions {
             .clusters
             .get(cluster_id)
             .await
-            .map(|cluster| cluster.name)
+            .map(|cluster| cluster.display_name())
             .unwrap_or_else(|_| t("oneclient.actions.share.this_instance").to_string());
 
         match update {

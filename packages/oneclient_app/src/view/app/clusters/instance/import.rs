@@ -7,7 +7,9 @@ use oneclient_core::{
 };
 
 use super::cards::{BUNDLE_CARD_H, BUNDLE_COLUMNS, CellCard, cell_card};
-use crate::components::{Button, GRID_GAP, Icon, IconType, ScrollArea, centered_spinner};
+use crate::components::{
+    Button, GRID_GAP, Icon, IconType, Pressable, ScrollArea, centered_spinner,
+};
 use crate::hooks::{Actions, external_launchers, use_dispatch, use_external_launchers};
 use crate::i18n::{t, tf};
 use crate::launcher::off_ui;
@@ -279,28 +281,34 @@ fn launcher_section(
         .cloned()
         .collect();
     let toggle_all = (!section_instances.is_empty()).then(|| {
-        label()
-            .text(if all_picked {
-                t("oneclient.clusters.instance.import.clear")
-            } else {
-                t("oneclient.clusters.instance.import.select_all")
-            })
-            .font_size(text_size(12.))
-            .color(colors::fg_secondary())
-            .a11y_role(AccessibilityRole::Button)
-            .cursor(CursorIcon::Pointer)
-            .on_press(move |_| {
-                let mut list = chosen.write();
-                if all_picked {
-                    list.retain(|c| !section_instances.iter().any(|i| i.game_dir == c.game_dir));
-                } else {
-                    for instance in &section_instances {
-                        if !list.iter().any(|c| c.game_dir == instance.game_dir) {
-                            list.push(instance.clone());
+        Pressable::new(
+            rect()
+                .cursor(CursorIcon::Pointer)
+                .on_press(move |_| {
+                    let mut list = chosen.write();
+                    if all_picked {
+                        list.retain(|c| {
+                            !section_instances.iter().any(|i| i.game_dir == c.game_dir)
+                        });
+                    } else {
+                        for instance in &section_instances {
+                            if !list.iter().any(|c| c.game_dir == instance.game_dir) {
+                                list.push(instance.clone());
+                            }
                         }
                     }
-                }
-            })
+                })
+                .child(
+                    label()
+                        .text(if all_picked {
+                            t("oneclient.clusters.instance.import.clear")
+                        } else {
+                            t("oneclient.clusters.instance.import.select_all")
+                        })
+                        .font_size(text_size(12.))
+                        .color(colors::fg_secondary()),
+                ),
+        )
     });
     let body = match &detection.problem {
         Some(problem) => label()

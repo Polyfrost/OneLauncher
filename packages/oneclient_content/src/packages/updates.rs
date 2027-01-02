@@ -418,6 +418,8 @@ pub async fn apply_browser_package_update(
     child: Option<&GroupedProgressChild>,
     ctx: &ContentCtx,
 ) -> ContentResult<String> {
+    // Keeps the mod from being removed between the check below and linking the new version
+    let _instance = crate::packages::instance_install_guard(update.cluster_id).await;
     let _mutation = crate::packages::package_mutation_guard().await;
     // Never touch anything a bundle owns however this was called
     if bundle_dao::get_bundle_tracked(&ctx.db, update.cluster_id, &update.hash)
@@ -432,16 +434,22 @@ pub async fn apply_browser_package_update(
         });
     }
 
+    // Removed or undone since the check, so installing would bring it back
+    let Some(link) =
+        artifact_dao::get_cluster_artifact(&ctx.db, update.cluster_id, &update.hash).await?
+    else {
+        update_dao::delete(&ctx.db, update.cluster_id, &update.hash).await?;
+        return Err(ContentError::InvalidData {
+            reason: format!("{} is no longer installed", update.display_name),
+        });
+    };
+    let was_enabled = link.enabled != 0;
+
     let provider = ctx.providers.get(update.provider)?;
     let project = provider.get_project(&update.project_id, ctx).await?;
     let version = provider
         .get_version(&update.project_id, &update.latest_version_id, ctx)
         .await?;
-
-    let enabled_before =
-        artifact_dao::get_cluster_artifact(&ctx.db, update.cluster_id, &update.hash)
-            .await?
-            .map(|link| link.enabled != 0);
 
     install_new_dependencies(update.provider, update.cluster_id, &project, &version, ctx).await;
 
@@ -469,7 +477,7 @@ pub async fn apply_browser_package_update(
 
     // A package switched off stays off
     // the fresh link starts enabled so this is a toggle rather than a set
-    if enabled_before == Some(false) {
+    if !was_enabled {
         PackageStore::set_artifact_enabled(update.cluster_id, &installed.hash, ctx).await?;
     }
 

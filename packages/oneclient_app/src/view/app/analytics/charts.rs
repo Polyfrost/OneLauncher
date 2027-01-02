@@ -265,10 +265,14 @@ impl Component for DailyChart {
             t("oneclient.analytics.daily.title"),
             subtitle,
             Some(nav),
-            BarChart::new(values, labels)
-                .unit(ValueUnit::Duration)
-                .gap(3.)
-                .into_element(),
+            if win_total == 0 {
+                crate::ui::centered_note(t("oneclient.analytics.daily.empty_range"))
+            } else {
+                BarChart::new(values, labels)
+                    .unit(ValueUnit::Duration)
+                    .gap(3.)
+                    .into_element()
+            },
         )
     }
 }
@@ -347,8 +351,8 @@ fn month_abbr(month0: u32) -> &'static str {
     }
 }
 
-pub(super) fn distribution_card(session_secs: &[i64], force: bool) -> Option<Element> {
-    if session_secs.len() < 2 && !force {
+pub(super) fn distribution_card(session_secs: &[i64]) -> Option<Element> {
+    if session_secs.len() < 2 {
         return None;
     }
 

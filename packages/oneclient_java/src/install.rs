@@ -164,6 +164,64 @@ pub fn is_launcher_managed(executable: &Path) -> bool {
     managed_install_root(executable).is_ok_and(|root| root.is_some())
 }
 
+/// The first file Java cannot start without that is gone from an install made
+/// by the launcher, found without running it since on Windows a missing DLL
+/// opens a system error window
+///
+/// Runtimes the user added are left out, theirs can be a shim with nothing
+/// next to it
+#[must_use]
+pub(crate) fn missing_runtime_file(executable: &Path, major: u32) -> Option<PathBuf> {
+    if !is_launcher_managed(executable) {
+        return None;
+    }
+    let home = executable.parent().and_then(Path::parent)?;
+
+    runtime_files(home, major)
+        .into_iter()
+        .find(|path| !path.is_file())
+}
+
+/// Only files every vendor ships at the same place, anything else would make
+/// the launcher download a healthy runtime over and over
+fn runtime_files(home: &Path, major: u32) -> Vec<PathBuf> {
+    // A Java 8 kit keeps its runtime in a nested `jre`
+    let nested = home.join("jre");
+    let jre = if major < 9 && nested.is_dir() {
+        nested
+    } else {
+        home.to_path_buf()
+    };
+
+    let mut files = Vec::new();
+    if cfg!(windows) {
+        files.push(home.join("bin").join("jli.dll"));
+        files.push(jre.join("bin").join("java.dll"));
+    }
+    if major < 9 {
+        files.push(jre.join("lib").join("rt.jar"));
+        return files;
+    }
+
+    files.push(home.join("lib").join("modules"));
+    files.push(home.join("lib").join("jvm.cfg"));
+    files.push(if cfg!(windows) {
+        home.join("bin").join("server").join("jvm.dll")
+    } else if cfg!(target_os = "macos") {
+        home.join("lib").join("server").join("libjvm.dylib")
+    } else {
+        home.join("lib").join("server").join("libjvm.so")
+    });
+    if major >= 17 && !cfg!(windows) {
+        files.push(home.join("lib").join(if cfg!(target_os = "macos") {
+            "libjli.dylib"
+        } else {
+            "libjli.so"
+        }));
+    }
+    files
+}
+
 #[must_use]
 pub(crate) fn installed_vendor(executable: &Path) -> Option<crate::vendors::JavaVendor> {
     let root = managed_install_root(executable).ok()??;
@@ -503,6 +561,92 @@ mod tests {
             installed_vendor(&graalvm),
             Some(crate::vendors::JavaVendor::GraalVm)
         );
+    }
+
+    /// Writes every file a healthy install of `major` has, returning its home
+    fn healthy_runtime(root: &Path, major: u32) -> (PathBuf, PathBuf) {
+        let (_, executable) = install_runtime(root);
+        let home = executable.parent().unwrap().parent().unwrap().to_path_buf();
+        if major < 9 {
+            std::fs::create_dir_all(home.join("jre")).unwrap();
+        }
+        for file in runtime_files(&home, major) {
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(&file, b"").unwrap();
+        }
+        (home, executable)
+    }
+
+    #[test]
+    fn each_file_java_needs_is_missed_when_it_is_deleted() {
+        let java_dir = java_dir();
+        for major in [8, 11, 25] {
+            let (home, executable) = healthy_runtime(&java_dir, major);
+            assert_eq!(missing_runtime_file(&executable, major), None);
+
+            for file in runtime_files(&home, major) {
+                std::fs::remove_file(&file).unwrap();
+                assert_eq!(missing_runtime_file(&executable, major), Some(file.clone()));
+                std::fs::write(&file, b"").unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn a_runtime_the_user_added_is_not_judged_by_its_layout() {
+        let java_dir = java_dir();
+        let elsewhere = java_dir.parent().unwrap().join("shim-jdk");
+        let (_, executable) = install_runtime(&elsewhere);
+
+        assert_eq!(missing_runtime_file(&executable, 25), None);
+
+        std::fs::remove_dir_all(&elsewhere).unwrap();
+    }
+
+    #[tokio::test]
+    async fn an_incomplete_install_is_forgotten_and_a_healthy_one_kept() {
+        use crate::store::JavaStore;
+
+        let java_dir = java_dir();
+        let (home, broken) = healthy_runtime(&java_dir, 25);
+        let (_, healthy) = healthy_runtime(&java_dir, 25);
+        std::fs::remove_file(runtime_files(&home, 25).remove(0)).unwrap();
+
+        let store = crate::store::MemoryJavaStore::new();
+        let record = async |executable: &Path| {
+            let absolute_path = executable.to_string_lossy().into_owned();
+            let runtime = crate::data::JavaRuntime {
+                absolute_path: absolute_path.clone(),
+                major: 25,
+                version: "25.0.5".into(),
+                vendor: crate::vendors::JavaVendor::Microsoft,
+                os_arch: "x64".into(),
+                is_jdk: true,
+                probe_version: crate::service::PROBE_VERSION,
+            };
+            store.upsert(&runtime).await.unwrap();
+            absolute_path
+        };
+        let broken = record(&broken).await;
+        let healthy = record(&healthy).await;
+
+        let net = RequestClient::new(oneclient_net::NetConfig::default()).unwrap();
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let service = crate::JavaService::new(store.clone(), net, EventBus::new(tx));
+
+        let pinned = service.runtime_for_profile(Some(&broken)).await.unwrap();
+        assert_eq!(pinned, None);
+        record(Path::new(&broken)).await;
+
+        let listed: Vec<String> = service
+            .list_runtimes()
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|runtime| runtime.absolute_path)
+            .collect();
+        assert_eq!(listed, [healthy]);
+        assert_eq!(store.list().await.unwrap().len(), 1);
     }
 
     #[test]

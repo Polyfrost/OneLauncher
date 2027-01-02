@@ -77,8 +77,7 @@ impl JavaService {
     pub async fn list_runtimes(&self) -> JavaResult<Vec<JavaRuntime>> {
         let mut runtimes = Vec::new();
         for runtime in self.store.list().await? {
-            if runtime.probe_version == PROBE_VERSION && Path::new(&runtime.absolute_path).is_file()
-            {
+            if runtime.probe_version == PROBE_VERSION && missing_file(&runtime).is_none() {
                 runtimes.push(runtime);
             } else if let Some(runtime) = self.revalidate(runtime).await? {
                 runtimes.push(runtime);
@@ -120,10 +119,11 @@ impl JavaService {
         #[cfg(unix)]
         crate::install::restore_executable_bits(Path::new(&runtime.absolute_path));
 
-        if !Path::new(&runtime.absolute_path).is_file() {
+        if let Some(missing) = missing_file(&runtime) {
             tracing::warn!(
                 path = %runtime.absolute_path,
-                "forgetting recorded Java runtime: the executable is gone"
+                missing = %missing.display(),
+                "forgetting recorded Java runtime: a file it needs is gone"
             );
             self.store.delete_by_path(&runtime.absolute_path).await?;
             self.events.signal(Signal::JavaChanged);
@@ -780,6 +780,14 @@ impl JavaService {
 
         Ok(self.store.upsert(&runtime).await?)
     }
+}
+
+fn missing_file(runtime: &JavaRuntime) -> Option<PathBuf> {
+    let executable = Path::new(&runtime.absolute_path);
+    if !executable.is_file() {
+        return Some(executable.to_path_buf());
+    }
+    crate::install::missing_runtime_file(executable, runtime.major)
 }
 
 fn asks_again_after(err: &JavaError) -> bool {

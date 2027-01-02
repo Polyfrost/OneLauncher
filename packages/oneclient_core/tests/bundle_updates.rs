@@ -4100,7 +4100,7 @@ async fn removal_from_a_declined_bundle_that_became_default_still_suppresses() {
 }
 
 #[tokio::test]
-async fn restoring_a_deleted_optional_mod_keeps_it_opted_in() {
+async fn restoring_a_switched_off_and_deleted_optional_mod_keeps_it_opted_in() {
     let state = oneclient_core::dev::ephemeral_state().await.unwrap();
     let cluster_id = cluster_with_tracked_mod(&state).await;
     let ctx = state.services.content();
@@ -4114,6 +4114,9 @@ async fn restoring_a_deleted_optional_mod_keeps_it_opted_in() {
     .await
     .unwrap();
 
+    on_user_disable_artifact(cluster_id, HASH, &ctx)
+        .await
+        .unwrap();
     on_user_remove_artifact(cluster_id, HASH, &ctx)
         .await
         .unwrap();
@@ -4613,6 +4616,184 @@ async fn turning_a_mod_back_on_does_not_opt_into_a_declined_bundle() {
         .into_iter()
         .any(|o| o.bundle_name == "Declined" && o.override_type == "enabled");
     assert!(!opted_in);
+}
+
+async fn override_types(state: &LauncherState, cluster_id: i64) -> Vec<String> {
+    bundle_dao::list_overrides(&state.services.db, cluster_id)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|row| row.override_type)
+        .collect()
+}
+
+#[tokio::test]
+async fn an_optional_mod_switched_off_and_back_on_is_kept() {
+    let state = oneclient_core::dev::ephemeral_state().await.unwrap();
+    oneclient_core::dev::seed_bundle_archive(&state, manifest(vec![managed_file(false)]))
+        .await
+        .unwrap();
+    let cluster_id = cluster_with_tracked_mod(&state).await;
+    let ctx = state.services.content();
+    set_bundle_package_enabled(cluster_id, BUNDLE, PROJECT_ID, true, false, &ctx)
+        .await
+        .unwrap();
+
+    for with_dependents in [false, true] {
+        if with_dependents {
+            oneclient_core::apply_disable(cluster_id, &[HASH.to_string()], &[], &ctx)
+                .await
+                .unwrap();
+        } else {
+            on_user_disable_artifact(cluster_id, HASH, &ctx)
+                .await
+                .unwrap();
+        }
+        assert_eq!(override_types(&state, cluster_id).await, ["disabled"]);
+
+        on_user_enable_artifact(cluster_id, HASH, &ctx)
+            .await
+            .unwrap();
+        let check = check_bundle_updates(cluster_id, state.bundles.as_ref(), &ctx)
+            .await
+            .unwrap();
+        assert!(
+            check.removals_available.is_empty(),
+            "with_dependents {with_dependents}: {:?}",
+            check.removals_available
+        );
+        assert_eq!(override_types(&state, cluster_id).await, ["enabled"]);
+    }
+}
+
+#[tokio::test]
+async fn an_optional_mod_unpicked_while_switched_off_is_removed() {
+    let state = oneclient_core::dev::ephemeral_state().await.unwrap();
+    oneclient_core::dev::seed_bundle_archive(&state, manifest(vec![managed_file(false)]))
+        .await
+        .unwrap();
+    let cluster_id = cluster_with_tracked_mod(&state).await;
+    let ctx = state.services.content();
+    set_bundle_package_enabled(cluster_id, BUNDLE, PROJECT_ID, true, false, &ctx)
+        .await
+        .unwrap();
+    on_user_disable_artifact(cluster_id, HASH, &ctx)
+        .await
+        .unwrap();
+
+    set_bundle_package_enabled(cluster_id, BUNDLE, PROJECT_ID, false, false, &ctx)
+        .await
+        .unwrap();
+    on_user_enable_artifact(cluster_id, HASH, &ctx)
+        .await
+        .unwrap();
+
+    let check = check_bundle_updates(cluster_id, state.bundles.as_ref(), &ctx)
+        .await
+        .unwrap();
+    assert_eq!(check.removals_available.len(), 1);
+}
+
+#[tokio::test]
+async fn switching_a_shared_pack_off_and_on_restores_only_real_opt_ins() {
+    let state = oneclient_core::dev::ephemeral_state().await.unwrap();
+    let db = &state.services.db;
+    let ctx = state.services.content();
+    let pack = cache_lithium_as(
+        &state,
+        ContentType::Shader,
+        "sharedshader",
+        "2024-01-01T00:00:00Z",
+    )
+    .await;
+    clusters_numbered_from(&state, 23000).await;
+    let cluster_id = cluster_with_tracked_mod(&state).await;
+    let global = state.settings.read().global_game_settings.clone();
+    let sibling = state
+        .clusters
+        .create(
+            &global,
+            CreateClusterOptions::new("Sibling", MC_VERSION, GameLoader::Fabric),
+        )
+        .await
+        .unwrap()
+        .id;
+    for id in [cluster_id, sibling] {
+        link_lithium(&state, id, &pack).await;
+        bundle_dao::track_bundle_artifact(db, id, &pack, BUNDLE, "sharedshader", "lithium")
+            .await
+            .unwrap();
+    }
+    bundle_dao::save_override(db, sibling, BUNDLE, "lithium", OverrideType::Enabled)
+        .await
+        .unwrap();
+
+    on_user_disable_artifact(cluster_id, &pack, &ctx)
+        .await
+        .unwrap();
+    assert_eq!(override_types(&state, sibling).await, ["disabled"]);
+    on_user_enable_artifact(cluster_id, &pack, &ctx)
+        .await
+        .unwrap();
+
+    assert_eq!(override_types(&state, sibling).await, ["enabled"]);
+    assert!(override_types(&state, cluster_id).await.is_empty());
+}
+
+#[tokio::test]
+async fn an_optional_mod_given_an_id_while_switched_off_keeps_its_opt_in() {
+    let state = oneclient_core::dev::ephemeral_state().await.unwrap();
+    let db = &state.services.db;
+    let ctx = state.services.content();
+    let mut file = github_mod_file();
+    file.enabled = false;
+    if let BundleFileKind::External { file, .. } = &mut file.kind {
+        file.sha1 = GITHUB_OLD_HASH.to_string();
+    }
+    oneclient_core::dev::seed_bundle_archive(&state, manifest(vec![file]))
+        .await
+        .unwrap();
+    let cluster_id = cluster_with_tracked_mod(&state).await;
+    track_old_github_mod(&state, cluster_id).await;
+    bundle_dao::track_bundle_artifact(
+        db,
+        cluster_id,
+        GITHUB_OLD_HASH,
+        BUNDLE,
+        GITHUB_OLD_HASH,
+        GITHUB_OLD_HASH,
+    )
+    .await
+    .unwrap();
+    bundle_dao::save_override(
+        db,
+        cluster_id,
+        BUNDLE,
+        GITHUB_OLD_HASH,
+        OverrideType::Enabled,
+    )
+    .await
+    .unwrap();
+    artifact_dao::update_cluster_artifact(db, cluster_id, GITHUB_OLD_HASH, "github-mod.jar", 0)
+        .await
+        .unwrap();
+    on_user_disable_artifact(cluster_id, GITHUB_OLD_HASH, &ctx)
+        .await
+        .unwrap();
+
+    heal(&state, cluster_id).await;
+    on_user_enable_artifact(cluster_id, GITHUB_OLD_HASH, &ctx)
+        .await
+        .unwrap();
+
+    assert_eq!(
+        sorted_overrides(&state, cluster_id).await,
+        [(
+            BUNDLE.to_string(),
+            GITHUB_MOD_ID.to_string(),
+            "enabled".to_string()
+        )]
+    );
 }
 
 async fn update_switched_off_github_mod(

@@ -1,5 +1,6 @@
 use sqlx::SqlitePool;
 
+use crate::dao::cluster_bundle::save_override;
 use crate::models::{
     ArtifactRow, ClusterArtifactRow, ClusterDependencyEdgeRow, ClusterKind, LinkedArtifactRow,
     OverrideType, ProviderReleaseRow, ReleaseDependencyRow, SeenStatus, UnsyncedReleaseRow,
@@ -568,40 +569,17 @@ pub async fn disable_cluster_artifacts(
 		);
 
 		if let (Some(bundle_name), Some(package_id)) = (row.bundle_name, row.package_id) {
-			save_override_tx(&mut tx, cluster_id, &bundle_name, &package_id).await?;
+			save_override(&mut *tx, cluster_id, &bundle_name, &package_id, OverrideType::Disabled)
+				.await?;
 		}
 	}
 
 	for (bundle_name, package_id) in overrides {
-		save_override_tx(&mut tx, cluster_id, bundle_name, package_id).await?;
+		save_override(&mut *tx, cluster_id, bundle_name, package_id, OverrideType::Disabled).await?;
 	}
 
 	tx.commit().await?;
 	Ok(updated)
-}
-
-async fn save_override_tx(
-	tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
-	cluster_id: i64,
-	bundle_name: &str,
-	package_id: &str,
-) -> Result<(), sqlx::Error> {
-	let override_type = OverrideType::Disabled.as_str();
-	sqlx::query!(
-		r#"
-		INSERT INTO cluster_bundle_overrides (cluster_id, bundle_name, package_id, override_type)
-		VALUES (?, ?, ?, ?)
-		ON CONFLICT(cluster_id, bundle_name, package_id) DO UPDATE SET
-			override_type = excluded.override_type
-		"#,
-		cluster_id,
-		bundle_name,
-		package_id,
-		override_type
-	)
-	.execute(&mut **tx)
-	.await?;
-	Ok(())
 }
 
 pub async fn link_cluster_artifact(

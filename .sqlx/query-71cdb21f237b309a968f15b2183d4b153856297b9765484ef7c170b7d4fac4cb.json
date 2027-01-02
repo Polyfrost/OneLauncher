@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "\n        UPDATE cluster_bundle_overrides\n        SET override_type = 'enabled'\n        WHERE cluster_id = ? AND package_id = ? AND override_type = 'disabled' AND opted_in\n        ",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 2
+    },
+    "nullable": []
+  },
+  "hash": "71cdb21f237b309a968f15b2183d4b153856297b9765484ef7c170b7d4fac4cb"
+}

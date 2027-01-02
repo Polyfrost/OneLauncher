@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "\n        UPDATE OR REPLACE cluster_bundle_overrides\n        SET package_id = ?\n        WHERE id = ?\n        ",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 2
+    },
+    "nullable": []
+  },
+  "hash": "a9b78122b1e7de674f3ae811f5b77579dfbd20a5087a5753a12dca6fe4774efe"
+}

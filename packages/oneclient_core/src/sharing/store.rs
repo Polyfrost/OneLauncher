@@ -49,7 +49,8 @@ pub enum SharingError {
 }
 
 fn megabytes(bytes: u64) -> String {
-    format!("{:.1} MB", bytes as f64 / (1024. * 1024.))
+    let tenths = (bytes as f64 * 10. / (1024. * 1024.)).ceil();
+    format!("{:.1} MB", tenths / 10.)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

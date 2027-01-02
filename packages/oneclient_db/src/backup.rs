@@ -187,8 +187,12 @@ pub fn reset(database_path: &Path) -> Result<Option<PathBuf>, DbError> {
 mod tests {
     use super::*;
     use async_tempfile::TempDir;
-    use sqlx::sqlite::{SqliteConnectOptions, SqliteConnection, SqliteJournalMode};
-    use sqlx::{Connection, SqlitePool};
+    use sqlx::SqlitePool;
+    #[cfg(unix)]
+    use sqlx::{
+        Connection,
+        sqlite::{SqliteConnectOptions, SqliteConnection, SqliteJournalMode},
+    };
 
     async fn pool_at(path: &Path) -> SqlitePool {
         SqlitePool::connect(&format!("sqlite://{}?mode=rwc", path.display()))
@@ -400,6 +404,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     async fn snapshot_with(conn: &mut SqliteConnection, database_path: &Path) -> PathBuf {
         let target = dir(database_path).join(format!("{}-20260101-000000.db", stem(database_path)));
         std::fs::create_dir_all(target.parent().expect("parent")).expect("mkdir");

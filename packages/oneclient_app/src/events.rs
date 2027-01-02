@@ -126,6 +126,10 @@ impl EventPump {
                             spawn_global(crate::hooks::start_invite_join(actions, invite_id));
                         }
                         PumpSignal::Reconcile => reconcile(&self.station, &mut armed, paused),
+                        PumpSignal::FollowGame => {
+                            playing =
+                                crate::platform::follow_game(&self.station, &launched, playing);
+                        }
                         PumpSignal::PauseToasts => {
                             paused = true;
                             for timer in armed.values_mut() {

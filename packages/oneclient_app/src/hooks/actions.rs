@@ -69,6 +69,7 @@ const LAUNCH_HOLD: Duration = Duration::from_secs(2);
 #[derive(Debug, Clone, PartialEq)]
 pub enum PumpSignal {
     Reconcile,
+    FollowGame,
     PauseToasts,
     ResumeToasts,
     Chat(super::chat::ChatJob),
@@ -1316,6 +1317,7 @@ impl Actions {
             .write_channel(AppChannel::Game)
             .game
             .error = None;
+        self.nudge(PumpSignal::FollowGame);
     }
 
     pub fn dismiss_game_crash(&self, cluster_id: ClusterId) {

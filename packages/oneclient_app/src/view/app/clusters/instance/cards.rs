@@ -42,7 +42,7 @@ impl Component for SelectCard {
         let focus = use_focus(a11y_id);
         let focused = focus().is_focused();
 
-        let ring = if focus() == Focus::Keyboard {
+        let ring = if crate::layout::own_keyboard_ring(focus()) {
             colors::fg_primary()
         } else if self.selected {
             colors::brand()

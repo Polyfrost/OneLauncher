@@ -576,6 +576,8 @@ pub(super) async fn run(
                 .into_iter()
                 .map(|file| (dunce::canonicalize(&file).unwrap_or(file), kind))
                 .collect();
+            // Keeps Undo from removing something these files need while they are added
+            let _mutation = oneclient_content::packages::package_mutation_guard().await;
             let report = PackageStore::import_local_files(&files, cluster.id, &ctx).await?;
             let mut deferred = false;
             for row in &report.imported {

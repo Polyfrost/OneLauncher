@@ -12,7 +12,6 @@ use crate::routes::Route;
 use crate::theme::{colors, rounded, text_size};
 
 const BAR_HEIGHT: f32 = 34.;
-const AMBER: Color = Color::from_rgb(191, 122, 26);
 
 /// `Layer::RelativeOverlay(n)` saturates at `n = 16` putting children on the same
 /// (unordered) layer as the bar background
@@ -69,8 +68,15 @@ impl Issue {
 
     fn background(self) -> Color {
         match self {
-            Self::NoInternet | Self::SignedOut => colors::danger(),
-            Self::McAuthDown | Self::PolyfrostDown => AMBER,
+            Self::NoInternet | Self::SignedOut => colors::danger_fill(),
+            Self::McAuthDown | Self::PolyfrostDown => colors::warning_fill(),
+        }
+    }
+
+    fn ink(self) -> Color {
+        match self {
+            Self::NoInternet | Self::SignedOut => colors::on_danger(),
+            Self::McAuthDown | Self::PolyfrostDown => colors::on_warning(),
         }
     }
 
@@ -170,6 +176,7 @@ impl Component for StatusBanner {
         });
         let p = intro.get().value();
 
+        let ink = issue.ink();
         let mut close_hover = use_state(|| false);
 
         let close = issue.closeable().then(|| {
@@ -179,7 +186,7 @@ impl Component for StatusBanner {
                 .height(Size::px(22.))
                 .corner_radius(rounded(6.))
                 .background(if *close_hover.read() {
-                    Color::WHITE.with_a(46)
+                    ink.with_a(46)
                 } else {
                     Color::TRANSPARENT
                 })
@@ -189,7 +196,7 @@ impl Component for StatusBanner {
                 .on_press(move |_| {
                     dismissed.write().insert(issue);
                 })
-                .child(Icon::new(IconType::XClose).size(14.).color(Color::WHITE))
+                .child(Icon::new(IconType::XClose).size(14.).color(ink))
                 .into_element()
         });
 
@@ -206,9 +213,9 @@ impl Component for StatusBanner {
                 .padding(Gaps::new_symmetric(0., 8.))
                 .corner_radius(rounded(6.))
                 .background(if *action_hover.read() {
-                    Color::WHITE.with_a(46)
+                    ink.with_a(46)
                 } else {
-                    Color::WHITE.with_a(26)
+                    ink.with_a(26)
                 })
                 .cursor(CursorIcon::Pointer)
                 .on_pointer_enter(move |_| action_hover.set(true))
@@ -221,7 +228,7 @@ impl Component for StatusBanner {
                         .text(t("oneclient.components.status_bar.sign_in"))
                         .font_size(text_size(12.))
                         .font_weight(FontWeight::SEMI_BOLD)
-                        .color(Color::WHITE),
+                        .color(ink),
                 )
                 .into_element()
         });
@@ -232,14 +239,14 @@ impl Component for StatusBanner {
             .cross_align(Alignment::Center)
             .spacing(8.)
             .layer(Layer::OverlayLevel(u8::MAX - 20))
-            .child(Icon::new(issue.icon()).size(15.).color(Color::WHITE))
+            .child(Icon::new(issue.icon()).size(15.).color(ink))
             .child(
                 label()
                     .text(self.text.clone())
                     .font_size(text_size(12.))
                     .font_weight(FontWeight::MEDIUM)
                     .max_lines(1)
-                    .color(Color::WHITE),
+                    .color(ink),
             )
             .maybe_child(action);
 

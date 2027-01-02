@@ -3,8 +3,7 @@ use freya::{prelude::*, router::RouterContext};
 use crate::{
     Route,
     components::{
-        Avatar, Button, Icon, IconType, OVERLAY_MAX_LEVEL, OverlayPopup, popup_surface,
-        use_popup_intro,
+        Avatar, Button, Icon, IconType, OVERLAY_MAX_LEVEL, OverlayPopup, Pressable, popup_surface,
     },
     hooks::{
         RemoveAccountKeys, query_error, query_is_loading, try_accounts, try_default_account,
@@ -43,7 +42,7 @@ struct ControlPanel;
 
 impl Component for ControlPanel {
     fn render(&self) -> impl IntoElement {
-        popup_surface(use_popup_intro())
+        popup_surface()
             .width(Size::px(PANEL_WIDTH))
             .padding(Gaps::new_all(12.))
             .spacing(10.)
@@ -174,7 +173,7 @@ impl Component for AccountHeader {
                             .color(subtitle_color),
                     ),
             )
-            .child(
+            .child(Pressable::new(
                 rect()
                     .horizontal()
                     .cross_align(Alignment::Center)
@@ -201,7 +200,7 @@ impl Component for AccountHeader {
                             .size(14.)
                             .color(colors::fg_secondary()),
                     ),
-            )
+            ))
     }
 }
 
@@ -223,37 +222,39 @@ impl Component for NavRow {
             let _ = RouterContext::get().push(target.clone());
         };
 
-        rect()
-            .horizontal()
-            .width(Size::fill())
-            .height(Size::px(42.))
-            .content(Content::Flex)
-            .cross_align(Alignment::Center)
-            .spacing(12.)
-            .padding(Gaps::new_symmetric(0., 8.))
-            .corner_radius(rounded(8.))
-            .background(Color::RED.with_a(0))
-            .maybe(*hovered.read(), |el| {
-                el.background(colors::ghost_overlay_hover())
-            })
-            .cursor(CursorIcon::Pointer)
-            .a11y_role(AccessibilityRole::Button)
-            .on_pointer_enter(move |_| hovered.set(true))
-            .on_pointer_leave(move |_| hovered.set(false))
-            .on_press(go)
-            .child(Icon::new(self.icon).size(20.).color(colors::fg_secondary()))
-            .child(
-                label()
-                    .text(self.row_label)
-                    .font_size(text_size(15.))
-                    .width(Size::flex(1.0))
-                    .color(colors::fg_primary()),
-            )
-            .child(
-                Icon::new(IconType::ArrowRight)
-                    .size(16.)
-                    .color(colors::fg_secondary()),
-            )
+        Pressable::new(
+            rect()
+                .horizontal()
+                .width(Size::fill())
+                .height(Size::px(42.))
+                .content(Content::Flex)
+                .cross_align(Alignment::Center)
+                .spacing(12.)
+                .padding(Gaps::new_symmetric(0., 8.))
+                .corner_radius(rounded(8.))
+                .background(Color::RED.with_a(0))
+                .maybe(*hovered.read(), |el| {
+                    el.background(colors::ghost_overlay_hover())
+                })
+                .cursor(CursorIcon::Pointer)
+                .a11y_role(AccessibilityRole::Button)
+                .on_pointer_enter(move |_| hovered.set(true))
+                .on_pointer_leave(move |_| hovered.set(false))
+                .on_press(go)
+                .child(Icon::new(self.icon).size(20.).color(colors::fg_secondary()))
+                .child(
+                    label()
+                        .text(self.row_label)
+                        .font_size(text_size(15.))
+                        .width(Size::flex(1.0))
+                        .color(colors::fg_primary()),
+                )
+                .child(
+                    Icon::new(IconType::ArrowRight)
+                        .size(16.)
+                        .color(colors::fg_secondary()),
+                ),
+        )
     }
 }
 
@@ -382,7 +383,7 @@ impl Component for QuickTile {
             colors::fg_secondary()
         };
 
-        rect()
+        let tile = rect()
             .horizontal()
             .width(Size::flex(1.0))
             .height(Size::px(64.))
@@ -431,7 +432,18 @@ impl Component for QuickTile {
                             .font_size(text_size(11.))
                             .color(sub_color),
                     ),
-            )
+            );
+        if enabled {
+            Pressable::new(tile)
+                .outline(if on {
+                    colors::on_brand()
+                } else {
+                    colors::brand()
+                })
+                .into_element()
+        } else {
+            tile.into_element()
+        }
     }
 }
 
@@ -617,29 +629,31 @@ impl Component for FooterAction {
         let mut hovered = use_state(|| false);
         let handler = self.on_press.clone();
 
-        rect()
-            .horizontal()
-            .cross_align(Alignment::Center)
-            .spacing(8.)
-            .height(Size::px(34.))
-            .padding(Gaps::new_symmetric(0., 8.))
-            .corner_radius(rounded(8.))
-            .background(Color::RED.with_a(0))
-            .maybe(*hovered.read(), |el| {
-                el.background(colors::ghost_overlay_hover())
-            })
-            .cursor(CursorIcon::Pointer)
-            .a11y_role(AccessibilityRole::Button)
-            .on_pointer_enter(move |_| hovered.set(true))
-            .on_pointer_leave(move |_| hovered.set(false))
-            .map(handler, |el, handler| el.on_press(move |e| handler.call(e)))
-            .child(Icon::new(self.icon).size(16.).color(self.color))
-            .child(
-                label()
-                    .text(self.text)
-                    .font_size(text_size(13.))
-                    .max_lines(1)
-                    .color(self.color),
-            )
+        Pressable::new(
+            rect()
+                .horizontal()
+                .cross_align(Alignment::Center)
+                .spacing(8.)
+                .height(Size::px(34.))
+                .padding(Gaps::new_symmetric(0., 8.))
+                .corner_radius(rounded(8.))
+                .background(Color::RED.with_a(0))
+                .maybe(*hovered.read(), |el| {
+                    el.background(colors::ghost_overlay_hover())
+                })
+                .cursor(CursorIcon::Pointer)
+                .a11y_role(AccessibilityRole::Button)
+                .on_pointer_enter(move |_| hovered.set(true))
+                .on_pointer_leave(move |_| hovered.set(false))
+                .map(handler, |el, handler| el.on_press(move |e| handler.call(e)))
+                .child(Icon::new(self.icon).size(16.).color(self.color))
+                .child(
+                    label()
+                        .text(self.text)
+                        .font_size(text_size(13.))
+                        .max_lines(1)
+                        .color(self.color),
+                ),
+        )
     }
 }

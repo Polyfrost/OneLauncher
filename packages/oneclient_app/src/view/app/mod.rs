@@ -48,6 +48,12 @@ pub enum FolderHolder<'a> {
     Sync(Option<&'a Cluster>),
 }
 
+/// Whether another shared cluster is starting or running in the shared game dir
+/// dedicated clusters never collide so any number of them may run alongside
+pub fn shared_dir_taken(game: &GameSnapshot, clusters: &[Cluster], cluster_id: i64) -> bool {
+    shared_dir_holder(game, clusters, cluster_id).is_some()
+}
+
 pub fn shared_dir_holder<'a>(
     game: &GameSnapshot,
     clusters: &'a [Cluster],
@@ -118,7 +124,7 @@ pub fn launch_syncing(launcher: &LauncherInit, uses_bundles: bool) -> bool {
     launcher.fetching || (uses_bundles && launcher.syncing_bundles)
 }
 
-pub(crate) use analytics::{analytics_body, analytics_placeholder};
+pub(crate) use analytics::{analytics_body, analytics_empty};
 pub use clusters::{Clusters, ExportInstanceModal};
 pub(crate) use clusters::{
     BUNDLE_CARD_H, BUNDLE_COLUMNS, CellCard, ClusterPickerButton, ClusterPickerModal,

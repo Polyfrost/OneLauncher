@@ -1,13 +1,9 @@
-use freya::{
-    animation::{AnimNum, Ease, OnCreation, use_animation},
-    prelude::*,
-    router::RouterContext,
-};
+use freya::{prelude::*, router::RouterContext};
 use oneclient_auth::MinecraftAccount;
 
 use crate::{
     Route,
-    components::{Avatar, Button, Icon, IconType, OverlayPopup},
+    components::{Avatar, Button, Icon, IconType, OverlayPopup, Pressable, popup_surface},
     hooks::{
         SetDefaultAccountKeys, try_accounts, try_default_account, use_account_switcher_open,
         use_accounts, use_current_account, use_dispatch, use_set_default_account,
@@ -49,12 +45,6 @@ impl Component for AccountPanel {
         let default_id = default_account.as_ref().map(|account| account.id);
         let accounts = try_accounts(&accounts_query).unwrap_or_default();
 
-        let intro = use_animation(|conf| {
-            conf.on_creation(OnCreation::Run);
-            AnimNum::new(0., 1.).time(200).ease(Ease::Out)
-        });
-        let progress = intro.read().value();
-
         let mut ordered: Vec<MinecraftAccount> = Vec::new();
         if let Some(account) = default_account.clone() {
             ordered.push(account);
@@ -84,29 +74,10 @@ impl Component for AccountPanel {
             }
         }
 
-        rect()
-            .vertical()
+        popup_surface()
             .width(Size::px(300.))
             .padding(Gaps::new_all(12.))
             .spacing(8.)
-            .opacity(progress)
-            .margin(Gaps::new((1.0 - progress) * -8.0, 0., 0., 0.))
-            .background(colors::page_elevated().with_a(220))
-            .backdrop_blur(12.)
-            .corner_radius(rounded(12.))
-            .border(
-                Border::new()
-                    .fill(colors::component_border())
-                    .width(1.)
-                    .alignment(BorderAlignment::Inner),
-            )
-            .shadow(Shadow::from((
-                0.,
-                8.,
-                32.,
-                0.,
-                Color::from_argb(120, 0, 0, 0),
-            )))
             .child(
                 rect()
                     .horizontal()
@@ -142,26 +113,28 @@ impl Component for BackToControlCenter {
             dispatch.open_control_center();
         };
 
-        rect()
-            .width(Size::px(28.))
-            .height(Size::px(28.))
-            .center()
-            .corner_radius(rounded(8.))
-            .background(Color::RED.with_a(0))
-            .maybe(*hovered.read(), |el| {
-                el.background(colors::ghost_overlay_hover())
-            })
-            .cursor(CursorIcon::Pointer)
-            .a11y_role(AccessibilityRole::Button)
-            .a11y_alt(t("oneclient.components.account_switcher.back"))
-            .on_pointer_enter(move |_| hovered.set(true))
-            .on_pointer_leave(move |_| hovered.set(false))
-            .on_press(back)
-            .child(
-                Icon::new(IconType::ArrowLeft)
-                    .size(18.)
-                    .color(colors::fg_secondary()),
-            )
+        Pressable::new(
+            rect()
+                .width(Size::px(28.))
+                .height(Size::px(28.))
+                .center()
+                .corner_radius(rounded(8.))
+                .background(Color::RED.with_a(0))
+                .maybe(*hovered.read(), |el| {
+                    el.background(colors::ghost_overlay_hover())
+                })
+                .cursor(CursorIcon::Pointer)
+                .a11y_role(AccessibilityRole::Button)
+                .a11y_alt(t("oneclient.components.account_switcher.back"))
+                .on_pointer_enter(move |_| hovered.set(true))
+                .on_pointer_leave(move |_| hovered.set(false))
+                .on_press(back)
+                .child(
+                    Icon::new(IconType::ArrowLeft)
+                        .size(18.)
+                        .color(colors::fg_secondary()),
+                ),
+        )
     }
 }
 
@@ -213,7 +186,7 @@ impl Component for AccountRow {
             dispatch.close_account_switcher();
         };
 
-        rect()
+        let row = rect()
             .horizontal()
             .width(Size::fill())
             .content(Content::Flex)
@@ -260,7 +233,12 @@ impl Component for AccountRow {
                         .size(18.)
                         .color(colors::success()),
                 )
-            })
+            });
+        if active {
+            row.into_element()
+        } else {
+            Pressable::new(row).into_element()
+        }
     }
 }
 

@@ -3,7 +3,8 @@ mod launcher;
 pub mod data_dir;
 
 pub use launcher::{
-    DEFAULT_LIVE_LOG_LINES, LaunchBehaviour, LauncherSettings, ViewLayout, ViewState,
+    DEFAULT_LIVE_LOG_LINES, INSTANCE_CONTENT_VIEW_KEY, LaunchBehaviour, LauncherSettings,
+    ViewLayout, ViewState,
 };
 pub use oneclient_cluster::{
     GameSettingsProfile, PackageUpdateMode, ProfileUpdate, SettingsOsExtra,

@@ -19,6 +19,7 @@ pub struct LocalImage {
     skeleton: bool,
     picked: bool,
     retained: bool,
+    revision: i64,
 }
 
 impl LocalImage {
@@ -30,6 +31,7 @@ impl LocalImage {
             skeleton: false,
             picked: false,
             retained: false,
+            revision: 0,
         }
     }
 
@@ -43,6 +45,11 @@ impl LocalImage {
         self
     }
 
+    pub fn revision(mut self, revision: i64) -> Self {
+        self.revision = revision;
+        self
+    }
+
     pub fn skeleton(mut self, skeleton: bool) -> Self {
         self.skeleton = skeleton;
         self
@@ -51,7 +58,13 @@ impl LocalImage {
 
 impl Component for LocalImage {
     fn render(&self) -> impl IntoElement {
-        let query = use_local_image(self.path.clone(), self.max_edge, self.picked, self.retained);
+        let query = use_local_image(
+            self.path.clone(),
+            self.max_edge,
+            self.revision,
+            self.picked,
+            self.retained,
+        );
         let bytes: Option<Bytes> =
             settled_or_loading(&query).filter(|bytes: &Bytes| !bytes.is_empty());
 

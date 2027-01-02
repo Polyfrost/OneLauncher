@@ -35,6 +35,6 @@ jobs:
         if: ${{ !cancelled() }}
         run: cargo test --locked --no-fail-fast -p oneclient_discord
 
-      - name: Java and file tests
+      - name: Launch argument, Java and file tests
         if: ${{ !cancelled() }}
-        run: cargo test --locked --no-fail-fast -p oneclient_java -p polyio
+        run: cargo test --locked --no-fail-fast -p oneclient_mc -p oneclient_java -p polyio

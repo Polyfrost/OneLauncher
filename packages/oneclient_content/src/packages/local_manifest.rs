@@ -584,6 +584,24 @@ pub struct JarDependencies {
 
 const NESTED_JAR_DIRS: [&str; 2] = ["META-INF/jars/", "META-INF/jarjar/"];
 
+const IMPLICIT: [&str; 10] = [
+    "java",
+    "minecraft",
+    "fabricloader",
+    "fabric-loader",
+    "quilt_loader",
+    "neoforge",
+    "forge",
+    "fml",
+    "javafml",
+    "mixinextras",
+];
+
+#[must_use]
+pub fn is_implicit_mod_id(id: &str) -> bool {
+    IMPLICIT.contains(&id)
+}
+
 fn is_nested_jar(name: &str) -> bool {
     name.ends_with(".jar") && NESTED_JAR_DIRS.iter().any(|dir| name.starts_with(dir))
 }
@@ -608,10 +626,10 @@ pub async fn read_jar_dependencies(jar: &Path) -> JarDependencies {
             out.bundled.extend(nested_provides(bytes).await);
             continue;
         }
-        let Ok(text) = std::str::from_utf8(bytes) else {
+        let Some(text) = lenient_manifest_text(name, bytes) else {
             continue;
         };
-        if let Some(parsed) = parse_dependencies(name, text) {
+        if let Some(parsed) = parse_dependencies(name, &text) {
             out.provides.extend(parsed.provides);
             out.requires.extend(parsed.requires);
         }
@@ -816,10 +834,10 @@ async fn nested_provides(bytes: &[u8]) -> Vec<String> {
         else {
             continue;
         };
-        let Ok(text) = std::str::from_utf8(&data) else {
+        let Some(text) = lenient_manifest_text(wanted, &data) else {
             continue;
         };
-        if let Some(parsed) = parse_dependencies(wanted, text) {
+        if let Some(parsed) = parse_dependencies(wanted, &text) {
             ids.extend(parsed.provides);
         }
     }
@@ -984,6 +1002,10 @@ mod tests {
         let verified = verified_jar_dependencies(&jar).await.unwrap();
         assert_eq!(verified.provides, ["etf"]);
         assert_eq!(verified.requires, ["fabric-api"]);
+
+        let read = read_jar_dependencies(&jar).await;
+        assert_eq!(read.provides, ["etf"]);
+        assert_eq!(read.requires, ["fabric-api"]);
     }
 
     #[test]

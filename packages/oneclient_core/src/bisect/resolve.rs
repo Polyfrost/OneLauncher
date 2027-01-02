@@ -1,27 +1,11 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
+use oneclient_content::packages::is_implicit_mod_id;
+
 use super::meta::{ClassIndex, ModMeta, Ranges};
 use super::version::{Predicate, Version};
 
 pub type Set = BTreeSet<String>;
-
-const IMPLICIT: [&str; 10] = [
-    "java",
-    "minecraft",
-    "fabricloader",
-    "fabric-loader",
-    "quilt_loader",
-    "neoforge",
-    "forge",
-    "fml",
-    "javafml",
-    "mixinextras",
-];
-
-#[must_use]
-pub fn is_implicit(id: &str) -> bool {
-    IMPLICIT.contains(&id)
-}
 
 #[derive(Debug, Clone)]
 struct Provider {
@@ -160,7 +144,7 @@ impl Catalog {
                 .depends
                 .iter()
                 .chain(meta.nested.iter().flat_map(|nested| &nested.depends))
-                .filter(|(dep, _)| !is_implicit(dep))
+                .filter(|(dep, _)| !is_implicit_mod_id(dep))
                 .filter(|(dep, predicates)| !self.satisfiable(dep, predicates, available))
                 .map(|(dep, _)| dep.clone())
                 .collect();
@@ -338,7 +322,7 @@ impl<'a> Session<'a> {
 
     fn dependencies(&mut self, requester: &str, deps: &Ranges) -> bool {
         for (dep, predicates) in deps {
-            if is_implicit(dep) {
+            if is_implicit_mod_id(dep) {
                 continue;
             }
             if !self.dependency(dep, predicates, requester) {

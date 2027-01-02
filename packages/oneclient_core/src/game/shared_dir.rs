@@ -64,6 +64,8 @@ impl Unrestored {
     }
 }
 
+/// Returns the enabled mods whose cached file could not be restored, each with
+/// the copy the instance still has in its mods folder, if any
 #[tracing::instrument(skip(services, bundles, cluster), fields(cluster_id = cluster.id, game_dir = %game_dir.display()), level = "debug")]
 pub async fn materialize_content(
     services: &LauncherServices,
@@ -72,7 +74,7 @@ pub async fn materialize_content(
     game_dir: &Path,
     mods_in_cluster: bool,
     copy_mod_files: bool,
-) -> LauncherResult<()> {
+) -> LauncherResult<HashMap<String, Option<PathBuf>>> {
     let _mutation = oneclient_content::packages::package_mutation_guard().await;
     let mods_sync = lock_mods_sync(cluster.id).await;
 
@@ -296,6 +298,18 @@ pub async fn materialize_content(
     } else {
         (Vec::new(), Vec::new())
     };
+    let uncached_mods = unrestored
+        .iter()
+        .filter(|item| item.content_type == ContentType::Mod)
+        .map(|item| {
+            let kept = held_mods
+                .iter()
+                .chain(&held_rest)
+                .any(|entry| entry.hash == item.hash)
+                .then(|| mods_root.join(item.relative_path()));
+            (item.hash.clone(), kept)
+        })
+        .collect();
     let held_packs = if own_packs {
         held_rest.retain(|entry| !held_edit_paths.contains(&entry.path));
         held_rest.extend(held_edits);
@@ -389,9 +403,11 @@ pub async fn materialize_content(
     )
     .await;
 
-    sync_fabric_dep_overrides(cluster, game_dir).await?;
+    if let Err(err) = sync_fabric_dep_overrides(cluster, game_dir).await {
+        tracing::warn!(cluster_id = cluster.id, error = %err, "failed to update the Fabric dependency overrides");
+    }
 
-    Ok(())
+    Ok(uncached_mods)
 }
 
 // every enabled pack across every cluster
@@ -1830,7 +1846,7 @@ async fn disable_globally(
 }
 
 // at most three names
-fn removal_summary(disabled: &[String]) -> String {
+pub(super) fn removal_summary(disabled: &[String]) -> String {
     const SHOWN: usize = 3;
 
     let names = disabled

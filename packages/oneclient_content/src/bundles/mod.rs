@@ -10,6 +10,7 @@ mod updates;
 
 pub use error::BundleError;
 pub use install::{
+    MissingBundleMods, ReadJars, bundle_content_missing, bundle_content_missing_after_sync,
     bundle_package_type, can_undo_artifact, clusters_sharing_artifact,
     clusters_sharing_global_folders, delete_artifact, detach_undo_artifacts, effective_enabled,
     enabled_bundle_bytes, enabled_bundle_projects, extract_bundle_overrides_for_cluster,

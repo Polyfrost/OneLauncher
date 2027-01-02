@@ -8,14 +8,16 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use oneclient_common::domain::{ContentType, GameLoader, PackageUpdateMode, ProviderId};
 use oneclient_content::ContentCtx;
 use oneclient_content::bundles::{
-    BundleFile, BundleFileKind, BundleFileType, BundleManifest, check_bundle_updates,
+    BundleFile, BundleFileKind, BundleFileType, BundleManifest, MissingBundleMods, ReadJars,
+    bundle_content_missing, bundle_content_missing_after_sync, check_bundle_updates,
     get_bundles_with_update_status, install_cluster_bundles, on_user_disable_artifact,
     on_user_enable_artifact, on_user_remove_artifact, remove_artifact_from_cluster,
     set_bundle_package_enabled, set_bundle_package_removed, wanted_bundle_files,
 };
 use oneclient_core::LauncherState;
 use oneclient_core::clusters::{
-    ClusterUpdate, CreateClusterOptions, set_loader_update_policy, set_loader_version,
+    ClusterKind, ClusterUpdate, CreateClusterOptions, DirTarget, set_loader_update_policy,
+    set_loader_version,
 };
 use oneclient_db::dao::cluster::ClusterMigration;
 use oneclient_db::dao::{
@@ -3621,6 +3623,863 @@ async fn first_launch_install_waits_past_the_deadline() {
         "an instance with no bundle content yet must not launch without it"
     );
     assert_eq!(connections.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn launch_install_waits_when_only_switched_off_bundle_content_is_tracked() {
+    let state = oneclient_core::dev::ephemeral_state().await.unwrap();
+    let body: Vec<u8> = (0..64 * 1024).map(|i| (i % 181) as u8).collect();
+    let sha1 = polyio::sha1_bytes(&body);
+    let size = body.len() as u64;
+    let (url, _) = serve_jar(body, Some(std::time::Duration::from_millis(1000))).await;
+    seed_bundle_with_pack(&state, manifest(vec![github_mod_served(&url, &sha1, size)])).await;
+    let cluster_id = cluster_with_tracked_mod(&state).await;
+    let ctx = state.services.content();
+    oneclient_content::bundles::set_artifact_enabled_to(cluster_id, HASH, false, &ctx)
+        .await
+        .unwrap();
+
+    let deadline = Some(std::time::Instant::now() + std::time::Duration::from_millis(300));
+    install_cluster_bundles(cluster_id, state.bundles.as_ref(), None, &ctx, deadline)
+        .await
+        .unwrap();
+
+    assert!(
+        linked(&state, cluster_id, &sha1).await,
+        "nothing live means the launch would start an empty mods folder"
+    );
+    assert!(
+        !bundle_content_missing(cluster_id, state.bundles.as_ref(), &ctx)
+            .await
+            .unwrap()
+            .blocks_launch
+    );
+}
+
+async fn untouched_cluster(state: &LauncherState) -> i64 {
+    named_cluster(state, "Untouched", ClusterKind::OneClient).await
+}
+
+async fn named_cluster(state: &LauncherState, name: &str, kind: ClusterKind) -> i64 {
+    let global = state.settings.read().global_game_settings.clone();
+    state
+        .clusters
+        .create(
+            &global,
+            CreateClusterOptions::new(name, MC_VERSION, GameLoader::Fabric).kind(kind),
+        )
+        .await
+        .unwrap()
+        .id
+}
+
+#[tokio::test]
+async fn a_first_install_that_downloads_nothing_leaves_bundle_content_missing() {
+    let state = oneclient_core::dev::ephemeral_state().await.unwrap();
+    let body: Vec<u8> = (0..64 * 1024).map(|i| (i % 151) as u8).collect();
+    let wrong_sha1 = polyio::sha1_bytes(b"cut off mid download");
+    let size = body.len() as u64;
+    let (url, _) = serve_jar(body, None).await;
+    seed_bundle_with_pack(
+        &state,
+        manifest(vec![github_mod_served(&url, &wrong_sha1, size)]),
+    )
+    .await;
+    let untouched = untouched_cluster(&state).await;
+    let ctx = state.services.content();
+
+    let deadline = Some(std::time::Instant::now() + std::time::Duration::from_secs(30));
+    install_cluster_bundles(untouched, state.bundles.as_ref(), None, &ctx, deadline)
+        .await
+        .unwrap();
+
+    assert!(!linked(&state, untouched, &wrong_sha1).await);
+    assert!(
+        bundle_content_missing(untouched, state.bundles.as_ref(), &ctx)
+            .await
+            .unwrap()
+            .blocks_launch,
+        "a launch now would start Fabric with an empty mods folder"
+    );
+}
+
+#[tokio::test]
+async fn a_mod_search_round_with_every_mod_off_can_launch() {
+    let state = oneclient_core::dev::ephemeral_state().await.unwrap();
+    let body: Vec<u8> = (0..64 * 1024).map(|i| (i % 157) as u8).collect();
+    let sha1 = polyio::sha1_bytes(&body);
+    let size = body.len() as u64;
+    let (url, _) = serve_jar(body, None).await;
+    seed_bundle_with_pack(&state, manifest(vec![github_mod_served(&url, &sha1, size)])).await;
+    let untouched = untouched_cluster(&state).await;
+    let ctx = state.services.content();
+    bisect_dao::start(
+        &state.services.db,
+        untouched,
+        &[("other".to_string(), "Other".to_string())],
+        "{}",
+    )
+    .await
+    .unwrap();
+
+    assert!(
+        !bundle_content_missing(untouched, state.bundles.as_ref(), &ctx)
+            .await
+            .unwrap()
+            .blocks_launch
+    );
+}
+
+#[tokio::test]
+async fn bundle_content_is_not_missing_once_installed() {
+    let state = oneclient_core::dev::ephemeral_state().await.unwrap();
+    let body: Vec<u8> = (0..64 * 1024).map(|i| (i % 163) as u8).collect();
+    let sha1 = polyio::sha1_bytes(&body);
+    let size = body.len() as u64;
+    let (url, _) = serve_jar(body, None).await;
+    seed_bundle_with_pack(&state, manifest(vec![github_mod_served(&url, &sha1, size)])).await;
+    let untouched = untouched_cluster(&state).await;
+    let ctx = state.services.content();
+
+    assert!(
+        bundle_content_missing(untouched, state.bundles.as_ref(), &ctx)
+            .await
+            .unwrap()
+            .blocks_launch
+    );
+    install_cluster_bundles(untouched, state.bundles.as_ref(), None, &ctx, None)
+        .await
+        .unwrap();
+
+    assert!(linked(&state, untouched, &sha1).await);
+    assert!(
+        !bundle_content_missing(untouched, state.bundles.as_ref(), &ctx)
+            .await
+            .unwrap()
+            .blocks_launch
+    );
+}
+
+#[tokio::test]
+async fn bundle_content_removed_by_the_user_is_not_missing() {
+    let state = oneclient_core::dev::ephemeral_state().await.unwrap();
+    let body: Vec<u8> = (0..64 * 1024).map(|i| (i % 167) as u8).collect();
+    let sha1 = polyio::sha1_bytes(&body);
+    let size = body.len() as u64;
+    let (url, _) = serve_jar(body, None).await;
+    seed_bundle_with_pack(&state, manifest(vec![github_mod_served(&url, &sha1, size)])).await;
+    let untouched = untouched_cluster(&state).await;
+    let ctx = state.services.content();
+
+    set_bundle_package_removed(untouched, BUNDLE, GITHUB_MOD_ID, None, true, &ctx)
+        .await
+        .unwrap();
+
+    assert!(
+        !bundle_content_missing(untouched, state.bundles.as_ref(), &ctx)
+            .await
+            .unwrap()
+            .blocks_launch
+    );
+}
+
+#[tokio::test]
+async fn an_installed_resource_pack_alone_leaves_bundle_mods_missing() {
+    let state = oneclient_core::dev::ephemeral_state().await.unwrap();
+    oneclient_core::dev::seed_bundle_archive(
+        &state,
+        manifest(vec![managed_file(true), resource_pack_file()]),
+    )
+    .await
+    .unwrap();
+    let cluster_id = untouched_cluster(&state).await;
+    let hash = "cccccccccccccccccccccccccccccccccccccccc";
+    artifact_dao::insert_artifact(
+        &state.services.db,
+        hash,
+        ContentType::ResourcePack as i64,
+        "artifacts/looks.zip",
+        "looks.zip",
+        Some(1),
+    )
+    .await
+    .unwrap();
+    artifact_dao::link_cluster_artifact(&state.services.db, cluster_id, hash, "looks.zip")
+        .await
+        .unwrap();
+    bundle_dao::track_bundle_artifact(&state.services.db, cluster_id, hash, BUNDLE, "v1", "looks")
+        .await
+        .unwrap();
+
+    assert!(
+        bundle_content_missing(
+            cluster_id,
+            state.bundles.as_ref(),
+            &state.services.content()
+        )
+        .await
+        .unwrap()
+        .blocks_launch
+    );
+}
+
+#[tokio::test]
+async fn a_plain_copy_of_a_bundle_mod_keeps_bundle_content_from_missing() {
+    let state = oneclient_core::dev::ephemeral_state().await.unwrap();
+    oneclient_core::dev::seed_bundle_archive(
+        &state,
+        manifest(vec![managed_file(true), newly_shipped_file()]),
+    )
+    .await
+    .unwrap();
+    let cluster_id = cluster_with_tracked_mod(&state).await;
+    bundle_dao::clear_bundle_tracking(&state.services.db, cluster_id, HASH)
+        .await
+        .unwrap();
+
+    assert!(
+        !bundle_content_missing(
+            cluster_id,
+            state.bundles.as_ref(),
+            &state.services.content()
+        )
+        .await
+        .unwrap()
+        .blocks_launch
+    );
+}
+
+async fn link_other_provider_copy(state: &LauncherState, cluster_id: i64) {
+    let hash = "dddddddddddddddddddddddddddddddddddddddd";
+    artifact_dao::insert_artifact(
+        &state.services.db,
+        hash,
+        ContentType::Mod as i64,
+        "artifacts/sodium-cf.jar",
+        "sodium-cf.jar",
+        Some(1),
+    )
+    .await
+    .unwrap();
+    artifact_dao::link_cluster_artifact(&state.services.db, cluster_id, hash, "sodium-cf.jar")
+        .await
+        .unwrap();
+    artifact_dao::upsert_provider_release(
+        &state.services.db,
+        ProviderId::CurseForge as i64,
+        "394468",
+        "1",
+        hash,
+        "Sodium",
+        "1.0.0",
+        None,
+        MC_VERSION,
+        "fabric",
+    )
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn a_copy_from_another_provider_keeps_bundle_content_from_missing() {
+    let state = oneclient_core::dev::ephemeral_state().await.unwrap();
+    oneclient_core::dev::seed_bundle_archive(&state, manifest(vec![managed_file(true)]))
+        .await
+        .unwrap();
+    let cluster_id = untouched_cluster(&state).await;
+    link_other_provider_copy(&state, cluster_id).await;
+
+    assert!(
+        !bundle_content_missing(
+            cluster_id,
+            state.bundles.as_ref(),
+            &state.services.content()
+        )
+        .await
+        .unwrap()
+        .blocks_launch
+    );
+}
+
+async fn fabric_jar(mod_id: &str, depends: &[&str]) -> Vec<u8> {
+    let depends: serde_json::Map<String, serde_json::Value> = depends
+        .iter()
+        .map(|id| (id.to_string(), serde_json::Value::from("*")))
+        .collect();
+    let metadata = serde_json::json!({
+        "schemaVersion": 1,
+        "id": mod_id,
+        "version": "1.0.0",
+        "depends": depends,
+    });
+    let scratch = polyio::testing::ScratchDir::new("bundle_fabric_jar");
+    let path = scratch.path().join(format!("{mod_id}.jar"));
+    let file = tokio::fs::File::create(&path).await.unwrap();
+    let mut writer = async_zip::tokio::write::ZipFileWriter::with_tokio(file);
+    let entry = async_zip::ZipEntryBuilder::new(
+        "fabric.mod.json".to_string().into(),
+        async_zip::Compression::Stored,
+    );
+    writer
+        .write_entry_whole(entry, &serde_json::to_vec(&metadata).unwrap())
+        .await
+        .unwrap();
+    writer.close().await.unwrap();
+    tokio::fs::read(&path).await.unwrap()
+}
+
+async fn served_mod(
+    mod_id: &str,
+    depends: &[&str],
+    stall: Option<std::time::Duration>,
+) -> (BundleFile, String) {
+    let body = fabric_jar(mod_id, depends).await;
+    let sha1 = polyio::sha1_bytes(&body);
+    let size = body.len() as u64;
+    let (url, _) = serve_jar(body, stall).await;
+    let mut file = github_mod_served(&url, &sha1, size);
+    file.path = format!("mods/{mod_id}.jar");
+    if let BundleFileKind::External { file: ext, id, .. } = &mut file.kind {
+        ext.name = format!("{mod_id}.jar");
+        *id = Some(mod_id.to_string());
+    }
+    (file, sha1)
+}
+
+fn library(mut file: BundleFile) -> BundleFile {
+    file.hidden = true;
+    file
+}
+
+fn failing(mut file: BundleFile) -> BundleFile {
+    if let BundleFileKind::External { file: ext, .. } = &mut file.kind {
+        ext.sha1 = polyio::sha1_bytes(b"cut off mid download");
+    }
+    file
+}
+
+async fn content_missing(state: &LauncherState, cluster_id: i64) -> bool {
+    bundle_content_missing(
+        cluster_id,
+        state.bundles.as_ref(),
+        &state.services.content(),
+    )
+    .await
+    .unwrap()
+    .blocks_launch
+}
+
+async fn launch_blocked(state: &LauncherState, cluster_id: i64, budget_ms: u64) -> bool {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(budget_ms);
+    install_cluster_bundles(
+        cluster_id,
+        state.bundles.as_ref(),
+        None,
+        &state.services.content(),
+        Some(deadline),
+    )
+    .await
+    .unwrap();
+    content_missing(state, cluster_id).await
+}
+
+async fn cluster_in_own_shared_folder(state: &LauncherState, name: &str) -> i64 {
+    let cluster_id = named_cluster(state, name, ClusterKind::OneClient).await;
+    let group = state.clusters.create_shared_group(name).await.unwrap();
+    state
+        .clusters
+        .set_dir_target(cluster_id, &DirTarget::Shared(Some(group)), false)
+        .await
+        .unwrap();
+    cluster_id
+}
+
+async fn sync_mods(
+    state: &LauncherState,
+    cluster_id: i64,
+    copy_mod_files: bool,
+) -> MissingBundleMods {
+    let cluster = state.clusters.get(cluster_id).await.unwrap();
+    let uncached = oneclient_core::game::materialize_content(
+        &state.services,
+        &state.bundles,
+        &cluster,
+        &cluster.game_dir().unwrap(),
+        true,
+        copy_mod_files,
+    )
+    .await
+    .unwrap();
+    bundle_content_missing_after_sync(
+        cluster_id,
+        state.bundles.as_ref(),
+        ReadJars::default(),
+        &uncached,
+        &state.services.content(),
+    )
+    .await
+    .unwrap()
+}
+
+async fn delete_cached_file(state: &LauncherState, hash: &str) {
+    let row = artifact_dao::get_artifact_by_hash(&state.services.db, hash)
+        .await
+        .unwrap()
+        .unwrap();
+    let path = oneclient_content::packages::store::artifact_absolute_path(&row.path).unwrap();
+    tokio::fs::remove_file(path).await.unwrap();
+}
+
+#[tokio::test]
+async fn a_failed_library_the_player_put_in_the_mods_folder_does_not_block_the_launch() {
+    let state = oneclient_core::dev::ephemeral_state().await.unwrap();
+    let (autotext, _) = served_mod("handtext", &["handlib"], None).await;
+    let (lib, _) = served_mod("handlib", &[], None).await;
+    seed_bundle_with_pack(&state, manifest(vec![autotext, failing(library(lib))])).await;
+    let cluster_id = cluster_in_own_shared_folder(&state, "Hand added library").await;
+    assert!(launch_blocked(&state, cluster_id, 30_000).await);
+    assert!(sync_mods(&state, cluster_id, false).await.blocks_launch);
+
+    let cluster = state.clusters.get(cluster_id).await.unwrap();
+    let mods = cluster.dir().unwrap().join("mods");
+    std::fs::write(mods.join("my-lib.jar"), fabric_jar("handlib", &[]).await).unwrap();
+
+    assert!(!sync_mods(&state, cluster_id, false).await.blocks_launch);
+}
+
+#[tokio::test]
+async fn an_installed_library_whose_cached_file_is_gone_blocks_the_launch() {
+    let state = oneclient_core::dev::ephemeral_state().await.unwrap();
+    let (autotext, _) = served_mod("losttext", &["lostlib"], None).await;
+    let (lib, lib_sha1) = served_mod("lostlib", &[], None).await;
+    seed_bundle_with_pack(&state, manifest(vec![autotext, library(lib)])).await;
+    let cluster_id = cluster_in_own_shared_folder(&state, "Lost library").await;
+    assert!(!launch_blocked(&state, cluster_id, 30_000).await);
+    assert!(!sync_mods(&state, cluster_id, false).await.blocks_launch);
+
+    delete_cached_file(&state, &lib_sha1).await;
+
+    let missing = sync_mods(&state, cluster_id, false).await;
+    assert!(missing.blocks_launch);
+    assert_eq!(missing.required, ["lostlib"]);
+    assert_eq!(missing.lost, ["lostlib.jar"]);
+    assert!(missing.names.is_empty());
+}
+
+#[tokio::test]
+async fn a_copy_still_in_the_mods_folder_stands_in_for_a_lost_cached_file() {
+    let state = oneclient_core::dev::ephemeral_state().await.unwrap();
+    let (autotext, _) = served_mod("kepttext", &["keptlib"], None).await;
+    let (lib, lib_sha1) = served_mod("keptlib", &[], None).await;
+    let (extra, _) = served_mod("keptextra", &[], None).await;
+    seed_bundle_with_pack(
+        &state,
+        manifest(vec![autotext, library(lib), failing(library(extra))]),
+    )
+    .await;
+    let cluster_id = named_cluster(&state, "Kept library", ClusterKind::Modded).await;
+    cluster_dao::set_takes_bundles(&state.services.db, cluster_id)
+        .await
+        .unwrap();
+    assert!(!launch_blocked(&state, cluster_id, 30_000).await);
+    assert!(!sync_mods(&state, cluster_id, true).await.blocks_launch);
+
+    delete_cached_file(&state, &lib_sha1).await;
+
+    let missing = sync_mods(&state, cluster_id, true).await;
+    assert!(!missing.blocks_launch);
+    assert!(missing.lost.is_empty());
+}
+
+#[tokio::test]
+async fn a_switched_off_duplicate_does_not_stand_in_for_a_lost_cached_file() {
+    let state = oneclient_core::dev::ephemeral_state().await.unwrap();
+    let (iris, _) = served_mod("iris", &["sodium"], None).await;
+    let (sodium, old_sha1) = served_mod("sodium", &[], None).await;
+    seed_bundle_with_pack(&state, manifest(vec![iris, sodium])).await;
+    let cluster_id = untouched_cluster(&state).await;
+    assert!(!launch_blocked(&state, cluster_id, 30_000).await);
+    let ctx = state.services.content();
+    let new_sha1 = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee";
+    artifact_dao::insert_artifact(
+        &state.services.db,
+        new_sha1,
+        ContentType::Mod as i64,
+        "artifacts/sodium-new.jar",
+        "sodium-new.jar",
+        Some(1),
+    )
+    .await
+    .unwrap();
+    artifact_dao::link_cluster_artifact(&state.services.db, cluster_id, new_sha1, "sodium-new.jar")
+        .await
+        .unwrap();
+    for (version, hash, published) in [
+        ("1", old_sha1.as_str(), "2026-01-01T00:00:00Z"),
+        ("2", new_sha1, "2026-02-01T00:00:00Z"),
+    ] {
+        artifact_dao::upsert_provider_release(
+            &state.services.db,
+            ProviderId::CurseForge as i64,
+            "394468",
+            version,
+            hash,
+            "Sodium",
+            version,
+            Some(published),
+            MC_VERSION,
+            "fabric",
+        )
+        .await
+        .unwrap();
+    }
+    let switched_off = oneclient_content::packages::reconcile_duplicate_activity(cluster_id, &ctx)
+        .await
+        .unwrap();
+    assert_eq!(switched_off, [old_sha1]);
+
+    let missing = bundle_content_missing_after_sync(
+        cluster_id,
+        state.bundles.as_ref(),
+        ReadJars::default(),
+        &std::collections::HashMap::from([(new_sha1.to_string(), None)]),
+        &ctx,
+    )
+    .await
+    .unwrap();
+
+    assert!(missing.blocks_launch);
+    assert_eq!(missing.required, ["sodium"]);
+}
+
+#[tokio::test]
+async fn a_switched_off_user_copy_does_not_stand_in_for_a_failed_download() {
+    let state = oneclient_core::dev::ephemeral_state().await.unwrap();
+    let (iris, _) = served_mod("iris", &["sodium"], None).await;
+    let (own_sodium, own_sha1) = served_mod("sodium", &[], None).await;
+    seed_bundle_with_pack(&state, manifest(vec![iris.clone(), own_sodium])).await;
+    let cluster_id = untouched_cluster(&state).await;
+    assert!(!launch_blocked(&state, cluster_id, 30_000).await);
+    let ctx = state.services.content();
+    bundle_dao::clear_bundle_tracking(&state.services.db, cluster_id, &own_sha1)
+        .await
+        .unwrap();
+    artifact_dao::upsert_provider_release(
+        &state.services.db,
+        ProviderId::Modrinth as i64,
+        PROJECT_ID,
+        "own",
+        &own_sha1,
+        "Sodium",
+        "1.0.0",
+        None,
+        MC_VERSION,
+        "fabric",
+    )
+    .await
+    .unwrap();
+    oneclient_content::bundles::set_artifact_enabled_to(cluster_id, &own_sha1, false, &ctx)
+        .await
+        .unwrap();
+    seed_bundle_with_pack(&state, manifest(vec![iris, managed_file(true)])).await;
+
+    let missing = bundle_content_missing(cluster_id, state.bundles.as_ref(), &ctx)
+        .await
+        .unwrap();
+
+    assert!(missing.blocks_launch);
+    assert_eq!(missing.required, ["sodium"]);
+}
+
+#[tokio::test]
+async fn a_switched_off_mod_does_not_excuse_losing_the_last_enabled_one() {
+    let state = oneclient_core::dev::ephemeral_state().await.unwrap();
+    let (iris, iris_sha1) = served_mod("iris", &[], None).await;
+    let (zoom, zoom_sha1) = served_mod("zoom", &[], None).await;
+    seed_bundle_with_pack(&state, manifest(vec![iris, zoom])).await;
+    let cluster_id = untouched_cluster(&state).await;
+    assert!(!launch_blocked(&state, cluster_id, 30_000).await);
+    let ctx = state.services.content();
+    oneclient_content::bundles::set_artifact_enabled_to(cluster_id, &zoom_sha1, false, &ctx)
+        .await
+        .unwrap();
+
+    let missing = bundle_content_missing_after_sync(
+        cluster_id,
+        state.bundles.as_ref(),
+        ReadJars::default(),
+        &HashMap::from([(iris_sha1, None)]),
+        &ctx,
+    )
+    .await
+    .unwrap();
+
+    assert!(missing.blocks_launch);
+    assert_eq!(missing.lost, ["iris.jar"]);
+}
+
+#[tokio::test]
+async fn a_bundle_mod_whose_dependency_failed_to_download_keeps_the_game_from_starting() {
+    let state = oneclient_core::dev::ephemeral_state().await.unwrap();
+    let (autotext, autotext_sha1) =
+        served_mod("autotext", &["oneconfigv1", "minecraft"], None).await;
+    let (oneconfig, _) = served_mod("oneconfigv1", &[], None).await;
+    seed_bundle_with_pack(
+        &state,
+        manifest(vec![autotext, failing(library(oneconfig))]),
+    )
+    .await;
+    let cluster_id = untouched_cluster(&state).await;
+
+    install_cluster_bundles(
+        cluster_id,
+        state.bundles.as_ref(),
+        None,
+        &state.services.content(),
+        None,
+    )
+    .await
+    .unwrap();
+
+    assert!(linked(&state, cluster_id, &autotext_sha1).await);
+    assert!(content_missing(&state, cluster_id).await);
+}
+
+#[tokio::test]
+async fn a_failed_download_no_installed_mod_needs_does_not_block_the_launch() {
+    let state = oneclient_core::dev::ephemeral_state().await.unwrap();
+    let (autotext, autotext_sha1) =
+        served_mod("autotext", &["minecraft", "fabricloader", "java"], None).await;
+    let (extra, _) = served_mod("extra", &[], None).await;
+    seed_bundle_with_pack(&state, manifest(vec![autotext, failing(library(extra))])).await;
+    let cluster_id = untouched_cluster(&state).await;
+
+    install_cluster_bundles(
+        cluster_id,
+        state.bundles.as_ref(),
+        None,
+        &state.services.content(),
+        None,
+    )
+    .await
+    .unwrap();
+
+    assert!(linked(&state, cluster_id, &autotext_sha1).await);
+    assert!(!content_missing(&state, cluster_id).await);
+}
+
+#[tokio::test]
+async fn launch_install_waits_for_a_dependency_an_installed_bundle_mod_needs() {
+    let state = oneclient_core::dev::ephemeral_state().await.unwrap();
+    let (autotext, _) = served_mod("autotext", &["oneconfigv1"], None).await;
+    let stall = Some(std::time::Duration::from_millis(1000));
+    let (oneconfig, oneconfig_sha1) = served_mod("oneconfigv1", &[], stall).await;
+    let ctx = state.services.content();
+    seed_bundle_with_pack(&state, manifest(vec![autotext.clone()])).await;
+    let cluster_id = untouched_cluster(&state).await;
+    install_cluster_bundles(cluster_id, state.bundles.as_ref(), None, &ctx, None)
+        .await
+        .unwrap();
+    seed_bundle_with_pack(&state, manifest(vec![autotext, library(oneconfig)])).await;
+    assert!(content_missing(&state, cluster_id).await);
+
+    let deadline = Some(std::time::Instant::now());
+    install_cluster_bundles(cluster_id, state.bundles.as_ref(), None, &ctx, deadline)
+        .await
+        .unwrap();
+
+    assert!(linked(&state, cluster_id, &oneconfig_sha1).await);
+    assert!(!content_missing(&state, cluster_id).await);
+}
+
+#[tokio::test]
+async fn a_dependency_the_user_switched_off_does_not_count_as_a_missing_download() {
+    let state = oneclient_core::dev::ephemeral_state().await.unwrap();
+    let (autotext, _) = served_mod("autotext", &["oneconfigv1"], None).await;
+    let (oneconfig, oneconfig_sha1) = served_mod("oneconfigv1", &[], None).await;
+    let (extra, _) = served_mod("extra", &[], None).await;
+    seed_bundle_with_pack(
+        &state,
+        manifest(vec![autotext, library(oneconfig), failing(library(extra))]),
+    )
+    .await;
+    let cluster_id = untouched_cluster(&state).await;
+    let ctx = state.services.content();
+    install_cluster_bundles(cluster_id, state.bundles.as_ref(), None, &ctx, None)
+        .await
+        .unwrap();
+    oneclient_content::bundles::set_artifact_enabled_to(cluster_id, &oneconfig_sha1, false, &ctx)
+        .await
+        .unwrap();
+
+    assert!(!content_missing(&state, cluster_id).await);
+}
+
+#[tokio::test]
+async fn a_first_install_beside_a_user_mod_waits_for_the_bundle() {
+    let state = oneclient_core::dev::ephemeral_state().await.unwrap();
+    let body: Vec<u8> = (0..64 * 1024).map(|i| (i % 223) as u8).collect();
+    let sha1 = polyio::sha1_bytes(&body);
+    let size = body.len() as u64;
+    let (url, _) = serve_jar(body, Some(std::time::Duration::from_millis(1000))).await;
+    seed_bundle_with_pack(&state, manifest(vec![github_mod_served(&url, &sha1, size)])).await;
+    let cluster_id = untouched_cluster(&state).await;
+    link_other_provider_copy(&state, cluster_id).await;
+    let ctx = state.services.content();
+
+    let deadline = Some(std::time::Instant::now() + std::time::Duration::from_millis(300));
+    install_cluster_bundles(cluster_id, state.bundles.as_ref(), None, &ctx, deadline)
+        .await
+        .unwrap();
+
+    assert!(linked(&state, cluster_id, &sha1).await);
+}
+
+#[tokio::test]
+async fn a_player_who_switched_every_mod_off_can_launch_despite_a_failed_download() {
+    let state = oneclient_core::dev::ephemeral_state().await.unwrap();
+    let (iris, iris_sha1) = served_mod("iris", &[], None).await;
+    let (extra, _) = served_mod("extra", &[], None).await;
+    seed_bundle_with_pack(&state, manifest(vec![iris, failing(extra)])).await;
+    let cluster_id = untouched_cluster(&state).await;
+    assert!(!launch_blocked(&state, cluster_id, 30_000).await);
+    let ctx = state.services.content();
+    on_user_disable_artifact(cluster_id, &iris_sha1, &ctx)
+        .await
+        .unwrap();
+    oneclient_content::bundles::set_artifact_enabled_to(cluster_id, &iris_sha1, false, &ctx)
+        .await
+        .unwrap();
+
+    assert_eq!(
+        enabled_link(&state, cluster_id, &iris_sha1).await,
+        Some(false)
+    );
+    assert!(!launch_blocked(&state, cluster_id, 30_000).await);
+}
+
+#[tokio::test]
+async fn a_failed_first_install_beside_a_user_mod_still_launches() {
+    let state = oneclient_core::dev::ephemeral_state().await.unwrap();
+    let (autotext, _) = served_mod("autotext", &["oneconfigv1"], None).await;
+    seed_bundle_with_pack(&state, manifest(vec![failing(autotext)])).await;
+    let cluster_id = untouched_cluster(&state).await;
+    link_other_provider_copy(&state, cluster_id).await;
+
+    assert!(!launch_blocked(&state, cluster_id, 30_000).await);
+}
+
+#[tokio::test]
+async fn a_visible_dependency_that_failed_to_download_keeps_the_game_from_starting() {
+    let state = oneclient_core::dev::ephemeral_state().await.unwrap();
+    let (iris, iris_sha1) = served_mod("iris", &["sodium"], None).await;
+    let (sodium, _) = served_mod("sodium", &[], None).await;
+    seed_bundle_with_pack(&state, manifest(vec![iris, failing(sodium)])).await;
+    let cluster_id = untouched_cluster(&state).await;
+
+    assert!(launch_blocked(&state, cluster_id, 30_000).await);
+    assert!(linked(&state, cluster_id, &iris_sha1).await);
+}
+
+#[tokio::test]
+async fn a_missing_mod_nothing_needs_keeps_the_launch_deadline() {
+    let state = oneclient_core::dev::ephemeral_state().await.unwrap();
+    let (iris, _) = served_mod("iris", &["minecraft"], None).await;
+    let stall = Some(std::time::Duration::from_millis(1000));
+    let (extra, extra_sha1) = served_mod("extra", &[], stall).await;
+    let ctx = state.services.content();
+    seed_bundle_with_pack(&state, manifest(vec![iris.clone()])).await;
+    let cluster_id = untouched_cluster(&state).await;
+    install_cluster_bundles(cluster_id, state.bundles.as_ref(), None, &ctx, None)
+        .await
+        .unwrap();
+    seed_bundle_with_pack(&state, manifest(vec![iris, extra])).await;
+
+    assert!(!launch_blocked(&state, cluster_id, 300).await);
+    assert!(!linked(&state, cluster_id, &extra_sha1).await);
+}
+
+#[tokio::test]
+async fn an_unrelated_removed_mod_does_not_hide_a_failed_hidden_library() {
+    let state = oneclient_core::dev::ephemeral_state().await.unwrap();
+    let (autotext, autotext_sha1) = served_mod("autotext", &["oneconfigv1"], None).await;
+    let (oneconfig, _) = served_mod("oneconfigv1", &[], None).await;
+    let (zoom, _) = served_mod("zoom", &[], None).await;
+    seed_bundle_with_pack(
+        &state,
+        manifest(vec![autotext, failing(library(oneconfig)), zoom]),
+    )
+    .await;
+    let cluster_id = untouched_cluster(&state).await;
+    let ctx = state.services.content();
+    set_bundle_package_removed(cluster_id, BUNDLE, "zoom", None, true, &ctx)
+        .await
+        .unwrap();
+
+    assert!(launch_blocked(&state, cluster_id, 30_000).await);
+    assert!(linked(&state, cluster_id, &autotext_sha1).await);
+    let missing = bundle_content_missing(cluster_id, state.bundles.as_ref(), &ctx)
+        .await
+        .unwrap();
+    assert_eq!(missing.names, ["oneconfigv1.jar"]);
+    assert_eq!(missing.required, ["oneconfigv1"]);
+}
+
+#[tokio::test]
+async fn a_user_mod_that_needs_a_failed_hidden_library_blocks_the_launch() {
+    let state = oneclient_core::dev::ephemeral_state().await.unwrap();
+    let (iris, _) = served_mod("iris", &[], None).await;
+    let (addon, addon_sha1) = served_mod("addon", &["oneconfigv1"], None).await;
+    let (oneconfig, _) = served_mod("oneconfigv1", &[], None).await;
+    let ctx = state.services.content();
+    seed_bundle_with_pack(&state, manifest(vec![iris.clone(), addon])).await;
+    let cluster_id = untouched_cluster(&state).await;
+    install_cluster_bundles(cluster_id, state.bundles.as_ref(), None, &ctx, None)
+        .await
+        .unwrap();
+    bundle_dao::clear_bundle_tracking(&state.services.db, cluster_id, &addon_sha1)
+        .await
+        .unwrap();
+    seed_bundle_with_pack(&state, manifest(vec![iris, failing(library(oneconfig))])).await;
+
+    assert!(launch_blocked(&state, cluster_id, 30_000).await);
+}
+
+#[tokio::test]
+async fn a_launch_without_a_failed_mod_reports_its_name() {
+    let state = oneclient_core::dev::ephemeral_state().await.unwrap();
+    let (iris, _) = served_mod("iris", &[], None).await;
+    let (extra, _) = served_mod("extra", &[], None).await;
+    seed_bundle_with_pack(&state, manifest(vec![iris, failing(extra)])).await;
+    let cluster_id = untouched_cluster(&state).await;
+
+    assert!(!launch_blocked(&state, cluster_id, 30_000).await);
+    let missing = bundle_content_missing(
+        cluster_id,
+        state.bundles.as_ref(),
+        &state.services.content(),
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(missing.names, ["extra.jar"]);
+}
+
+#[tokio::test]
+async fn a_dependency_the_user_removed_is_not_blamed_on_another_failed_download() {
+    let state = oneclient_core::dev::ephemeral_state().await.unwrap();
+    let (iris, iris_sha1) = served_mod("iris", &["sodium"], None).await;
+    let (sodium, _) = served_mod("sodium", &[], None).await;
+    let (extra, _) = served_mod("extra", &[], None).await;
+    seed_bundle_with_pack(&state, manifest(vec![iris, sodium, failing(extra)])).await;
+    let cluster_id = untouched_cluster(&state).await;
+    let ctx = state.services.content();
+    set_bundle_package_removed(cluster_id, BUNDLE, "sodium", None, true, &ctx)
+        .await
+        .unwrap();
+
+    assert!(!launch_blocked(&state, cluster_id, 30_000).await);
+    assert!(linked(&state, cluster_id, &iris_sha1).await);
 }
 
 #[tokio::test]

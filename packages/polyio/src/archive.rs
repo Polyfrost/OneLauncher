@@ -654,7 +654,8 @@ mod tests {
             async_zip::Compression::Deflate,
         );
         writer.write_entry_whole(builder, b"dll").await.unwrap();
-        writer.close().await.unwrap();
+        let mut file = writer.close().await.unwrap().into_inner();
+        tokio::io::AsyncWriteExt::flush(&mut file).await.unwrap();
 
         let err = extract_zip(&archive, dir.join("out")).await.unwrap_err();
         std::fs::remove_dir_all(&dir).ok();

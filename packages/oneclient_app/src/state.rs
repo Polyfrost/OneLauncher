@@ -665,8 +665,8 @@ impl GameState {
     }
 
     #[must_use]
-    pub fn any_launching(&self) -> bool {
-        self.stages.values().any(|stage| stage.is_busy())
+    pub fn holds_launcher_open(&self) -> bool {
+        self.error.is_some() || self.stages.values().any(|stage| stage.is_busy())
     }
 
     #[must_use]
@@ -739,14 +739,26 @@ mod tests {
         let mut game = GameState::default();
         game.stages.insert(1, LaunchStage::Running);
         game.stages.insert(2, LaunchStage::Waiting);
-        assert!(game.any_launching());
+        assert!(game.holds_launcher_open());
 
         game.stages.insert(2, LaunchStage::Running);
-        assert!(!game.any_launching());
+        assert!(!game.holds_launcher_open());
 
         game.stages.insert(3, LaunchStage::Checking);
         game.stages.insert(3, LaunchStage::Exited);
-        assert!(!game.any_launching());
+        assert!(!game.holds_launcher_open());
+    }
+
+    #[test]
+    fn a_failed_launch_holds_the_launcher_open_until_its_error_is_dismissed() {
+        let mut game = GameState::default();
+        game.stages.insert(1, LaunchStage::Running);
+        game.stages.insert(2, LaunchStage::Exited);
+        game.error = Some("launch failed".into());
+        assert!(game.holds_launcher_open());
+
+        game.error = None;
+        assert!(!game.holds_launcher_open());
     }
 
     #[test]

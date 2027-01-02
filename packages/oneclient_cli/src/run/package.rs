@@ -11,7 +11,9 @@ use oneclient_content::packages::{
     CachedPackageMeta, LinkedArtifactInfo, LiveSync, ModLookup, PackageStore, SearchFilters,
 };
 use oneclient_core::game::FolderPack;
+use oneclient_core::game::mod_problems::wanted_ranges;
 use oneclient_core::{BrowserPackageUpdate, Cluster, LauncherState};
+use oneclient_events::VersionRange;
 use serde::{Deserialize, Serialize};
 
 use super::{clusters_changed, find_cluster, writable_cluster};
@@ -109,6 +111,9 @@ pub enum PackageCommand {
         /// The id is a mod id from a crash report, find the Modrinth project that provides it
         #[arg(long, conflicts_with = "version_id")]
         mod_id: bool,
+        /// The versions the crash report asks for, like `>=1.4.29`, once for every mod that asks
+        #[arg(long, requires = "mod_id")]
+        range: Vec<String>,
     },
     /// Add package files from disk to a cluster
     Import {
@@ -496,10 +501,18 @@ pub(super) async fn run(
             world,
             force,
             mod_id,
+            range,
         } => {
             if ids.len() > 1 && version_id.is_some() {
                 bail!("--version picks one version, give each package its own with <id>@<version>");
             }
+            let wanted = range
+                .iter()
+                .map(|text| {
+                    wanted_ranges(text)
+                        .with_context(|| format!("cannot read the version range {text}"))
+                })
+                .collect::<anyhow::Result<Vec<_>>>()?;
             let mut failed = Vec::new();
             for raw in ids {
                 let target = PackageRef::parse(&raw, provider.into());
@@ -513,6 +526,7 @@ pub(super) async fn run(
                     world.clone(),
                     force,
                     mod_id,
+                    &wanted,
                     out,
                 )
                 .await;
@@ -1400,6 +1414,7 @@ async fn add_one(
     world: Option<String>,
     force: bool,
     mod_id: bool,
+    wanted: &[Vec<VersionRange>],
     out: &Output,
 ) -> anyhow::Result<()> {
     let (id, provider, version_id) = if mod_id {
@@ -1408,14 +1423,18 @@ async fn add_one(
             state.services.packages.get(ProviderId::Modrinth)?,
             &id,
             None,
-            None,
+            wanted,
             found.id,
             &state.services.content(),
         )
         .await?
         {
             ModLookup::Found(target) => target,
-            ModLookup::NoVersion { .. } => bail!(
+            ModLookup::NoVersion { ranged: true } => bail!(
+                "no version of {id} for {}'s Minecraft version and loader is in the wanted range on Modrinth",
+                found.name
+            ),
+            ModLookup::NoVersion { ranged: false } => bail!(
                 "no version of {id} for {}'s Minecraft version and loader is on Modrinth",
                 found.name
             ),

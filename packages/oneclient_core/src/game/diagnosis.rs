@@ -934,7 +934,8 @@ impl Watched {
                 return;
             }
 
-            if self.problems.iter().any(|known| known.same_as(&found)) {
+            if let Some(known) = self.problems.iter_mut().find(|known| known.same_as(&found)) {
+                known.wanted = known.wanted.take().or(found.wanted);
                 continue;
             }
 
@@ -2120,6 +2121,23 @@ mod tests {
                 },
             ]
         );
+    }
+
+    #[test]
+    fn legacy_forge_names_the_wanted_version_after_the_mod() {
+        let watch = CrashWatch::new();
+        for line in [
+            "[Client thread/ERROR] [FML]: The mod sba (SkyblockAddons) requires mods [oneconfig] to be available",
+            "net.minecraftforge.fml.common.MissingModsException: Mod sba (SkyblockAddons) requires [oneconfig@[1.0,)]",
+        ] {
+            watch.observe(line);
+        }
+
+        let Some(CrashDiagnosis::ModLoadFailure { problems }) = watch.take() else {
+            panic!("a mod load failure");
+        };
+        assert_eq!(problems.len(), 1);
+        assert_eq!(problems[0].wanted.as_deref(), Some("1.0 or later"));
     }
 
     #[test]

@@ -6,7 +6,7 @@ impl Actions {
         cluster_id: ClusterId,
         mod_id: String,
         name: String,
-        range: Option<oneclient_events::VersionRange>,
+        wanted: Vec<Vec<oneclient_events::VersionRange>>,
     ) {
         if self.refuse_during_update_check(cluster_id) {
             return;
@@ -39,14 +39,14 @@ impl Actions {
                 let state = state.clone();
                 let name = name.clone();
                 let mod_id = mod_id.clone();
-                let range = range.clone();
+                let wanted = wanted.clone();
                 async move {
                     let provider = state.services.packages.get(ProviderId::Modrinth)?;
                     oneclient_content::packages::find_mod_for_cluster(
                         provider,
                         &mod_id,
                         Some(&name),
-                        range.as_ref(),
+                        &wanted,
                         cluster_id,
                         &state.services.content(),
                     )

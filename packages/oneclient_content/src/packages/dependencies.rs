@@ -197,13 +197,13 @@ pub async fn find_mod_for_cluster(
     provider: &dyn PackageProvider,
     mod_id: &str,
     name: Option<&str>,
-    range: Option<&VersionRange>,
+    wanted: &[Vec<VersionRange>],
     cluster_id: i64,
     ctx: &ContentCtx,
 ) -> ContentResult<ModLookup> {
     let cluster = PackageStore::get_cluster(cluster_id, ctx).await?;
 
-    let mut range = range;
+    let mut wanted = wanted;
     let mut project = lookup_mod(provider, mod_id, name, &cluster, ctx).await?;
     if project.is_none()
         && let Some(alias) = published_alias(mod_id)
@@ -215,7 +215,7 @@ pub async fn find_mod_for_cluster(
         );
         project = lookup_mod(provider, alias, name, &cluster, ctx).await?;
         if alias == OSL_PROJECT {
-            range = None;
+            wanted = &[];
         }
     }
 
@@ -223,9 +223,10 @@ pub async fn find_mod_for_cluster(
         return Ok(ModLookup::NoVersion { ranged: false });
     };
 
-    let Some(version) = pick_mod_version(provider, &project_id, range, &cluster, ctx).await? else {
+    let Some(version) = pick_mod_version(provider, &project_id, wanted, &cluster, ctx).await?
+    else {
         return Ok(ModLookup::NoVersion {
-            ranged: range.is_some(),
+            ranged: !wanted.is_empty(),
         });
     };
 
@@ -239,7 +240,7 @@ pub async fn find_mod_for_cluster(
 async fn pick_mod_version(
     provider: &dyn PackageProvider,
     project_id: &str,
-    range: Option<&VersionRange>,
+    wanted: &[Vec<VersionRange>],
     cluster: &ClusterRow,
     ctx: &ContentCtx,
 ) -> ContentResult<Option<VersionSummary>> {
@@ -262,8 +263,7 @@ async fn pick_mod_version(
 
     candidates.retain(|version| {
         !version.loaders.is_empty()
-            && range
-                .is_none_or(|range| satisfies(range, &version.version_number, &cluster.mc_version))
+            && satisfies_all(wanted, &version.version_number, &cluster.mc_version)
     });
 
     Ok(choose_version(candidates, cluster, loader, None))
@@ -351,13 +351,23 @@ fn compare_releases(a: &Release, b: &Release) -> std::cmp::Ordering {
     })
 }
 
+fn satisfies_all(wanted: &[Vec<VersionRange>], version: &str, mc_version: &str) -> bool {
+    wanted.iter().all(|ranges| {
+        ranges
+            .iter()
+            .any(|range| satisfies(range, version, mc_version))
+    })
+}
+
 fn satisfies(range: &VersionRange, version: &str, mc_version: &str) -> bool {
     let Some(found) = release_number(version, mc_version) else {
         return false;
     };
 
-    let bound =
-        |bound: &Option<String>| bound.as_deref().and_then(|bound| release_number(bound, ""));
+    let bound = |bound: &Option<String>| {
+        let bound = bound.as_deref()?;
+        release_number(bound, mc_version).or_else(|| release_number(bound, ""))
+    };
 
     if let Some(min) = bound(&range.min) {
         let ordering = compare_releases(&found, &min);
@@ -878,6 +888,10 @@ mod tests {
         assert!(satisfies(&terrablender, "26.3.0.0.9", "26.3"));
         assert!(!satisfies(&terrablender, "26.3.0.0.5", "26.3"));
 
+        let tagged = VersionRange::at_least("1.21.1-0.5.4");
+        assert!(satisfies(&tagged, "1.21.1-0.6.0", "1.21.1"));
+        assert!(!satisfies(&tagged, "0.5.3", "1.21.1"));
+
         let older = VersionRange {
             max: Some("2.0".to_string()),
             ..VersionRange::default()
@@ -888,6 +902,32 @@ mod tests {
         let exact = VersionRange::exactly("1.2.0");
         assert!(satisfies(&exact, "1.2", "26.3"));
         assert!(!satisfies(&exact, "1.2.1", "26.3"));
+    }
+
+    #[test]
+    fn a_version_has_to_fit_every_mod_and_one_range_of_each() {
+        let series = |min: &str, max: &str| VersionRange {
+            max: Some(max.to_string()),
+            ..VersionRange::at_least(min)
+        };
+        let wanted = [
+            vec![series("1.4-", "1.5-"), series("1.5-", "1.6-")],
+            vec![VersionRange::at_least("1.4.29")],
+        ];
+
+        for (version, fits) in [
+            ("1.4.23", false),
+            ("1.4.29", true),
+            ("1.5.3", true),
+            ("1.6.0", false),
+        ] {
+            assert_eq!(
+                satisfies_all(&wanted, version, "1.21.11"),
+                fits,
+                "{version}"
+            );
+        }
+        assert!(satisfies_all(&[], "dev", "1.21.11"));
     }
 
     #[test]

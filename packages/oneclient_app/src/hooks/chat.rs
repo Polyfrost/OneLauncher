@@ -531,7 +531,7 @@ async fn add_polyplus(actions: &Actions, invite_id: i32) -> bool {
             provider,
             POLYPLUS.project_id,
             Some(POLYPLUS.name),
-            None,
+            &[],
             newest.id,
             &content,
         )

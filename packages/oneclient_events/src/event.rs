@@ -179,7 +179,7 @@ pub enum CrashModAction {
     },
     Install {
         mod_id: String,
-        range: Option<VersionRange>,
+        wanted: Vec<Vec<VersionRange>>,
     },
 }
 

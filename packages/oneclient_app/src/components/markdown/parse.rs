@@ -105,8 +105,11 @@ struct Walker {
     in_code_block: bool,
     code: String,
 
-    in_blockquote: bool,
+    quote_depth: usize,
     blockquote: Vec<Inline>,
+
+    /// The next thing placed in the open list item or quote starts a new line
+    new_line: bool,
 
     in_table_cell: bool,
     headers: Vec<Vec<TextSpan>>,
@@ -148,6 +151,24 @@ impl Walker {
         self.blocks
     }
 
+    /// The text of the innermost open quote or list item
+    fn container(&mut self) -> Option<&mut Vec<Inline>> {
+        if self.quote_depth > 0 {
+            return Some(&mut self.blockquote);
+        }
+        self.items.last_mut().map(|item| &mut item.content)
+    }
+
+    fn push_to_container(&mut self, inline: Inline) {
+        let new_line = std::mem::take(&mut self.new_line);
+        if let Some(content) = self.container() {
+            if new_line && !content.is_empty() {
+                content.push(Inline::Span(TextSpan::new("\n")));
+            }
+            content.push(inline);
+        }
+    }
+
     fn start(&mut self, tag: Tag<'_>) {
         match tag {
             Tag::Heading { level, .. } => {
@@ -155,7 +176,7 @@ impl Walker {
                 self.spans.clear();
             }
             Tag::Paragraph => {
-                if !self.in_blockquote && self.items.is_empty() {
+                if self.container().is_none() {
                     self.in_paragraph = true;
                     self.spans.clear();
                     self.content.clear();
@@ -176,8 +197,8 @@ impl Walker {
             Tag::Strong => self.bold = true,
             Tag::Emphasis => self.italic = true,
             Tag::BlockQuote(_) => {
-                self.in_blockquote = true;
-                self.blockquote.clear();
+                self.quote_depth += 1;
+                self.new_line = true;
             }
             Tag::Image {
                 dest_url, title, ..
@@ -218,14 +239,9 @@ impl Walker {
                 }
             }
             TagEnd::Paragraph => {
-                let spans: Vec<Inline> = self.spans.drain(..).map(Inline::Span).collect();
-                if self.in_blockquote {
-                    self.blockquote.extend(spans);
-                } else if let Some(item) = self.items.last_mut() {
-                    item.content.extend(spans);
-                } else if self.in_paragraph {
+                if self.in_paragraph {
                     self.in_paragraph = false;
-                    self.content.extend(spans);
+                    self.content.extend(self.spans.drain(..).map(Inline::Span));
                     let content = std::mem::take(&mut self.content);
                     self.blocks.push(paragraph_block(content));
                 }
@@ -253,7 +269,11 @@ impl Walker {
             TagEnd::Strong => self.bold = false,
             TagEnd::Emphasis => self.italic = false,
             TagEnd::BlockQuote(_) => {
-                self.in_blockquote = false;
+                self.quote_depth = self.quote_depth.saturating_sub(1);
+                if self.quote_depth > 0 {
+                    self.new_line = true;
+                    return;
+                }
                 let content = std::mem::take(&mut self.blockquote);
                 self.blocks.push(Block::Blockquote { content });
             }
@@ -304,10 +324,8 @@ impl Walker {
                     title: title.clone(),
                     content: content.clone(),
                 };
-                if self.in_blockquote {
-                    self.blockquote.push(inline);
-                } else if let Some(item) = self.items.last_mut() {
-                    item.content.push(inline);
+                if self.container().is_some() {
+                    self.push_to_container(inline);
                 } else if self.in_paragraph {
                     self.content.extend(self.spans.drain(..).map(Inline::Span));
                     self.content.push(inline);
@@ -332,10 +350,8 @@ impl Walker {
             flatten(inline, &mut self.cell);
         } else if self.in_link {
             self.link_content.push(inline);
-        } else if self.in_blockquote {
-            self.blockquote.push(inline);
-        } else if let Some(item) = self.items.last_mut() {
-            item.content.push(inline);
+        } else if self.container().is_some() {
+            self.push_to_container(inline);
         } else if self.in_paragraph {
             self.content.extend(self.spans.drain(..).map(Inline::Span));
             self.content.push(inline);
@@ -405,12 +421,8 @@ impl Walker {
             self.cell.push(span);
         } else if self.in_link {
             self.link_content.push(Inline::Span(span));
-        } else if self.in_blockquote && !self.in_paragraph {
-            self.blockquote.push(Inline::Span(span));
-        } else if let Some(item) = self.items.last_mut()
-            && !self.in_paragraph
-        {
-            item.content.push(Inline::Span(span));
+        } else if self.container().is_some() {
+            self.push_to_container(Inline::Span(span));
         } else {
             self.spans.push(span);
         }
@@ -787,5 +799,28 @@ after",
             blocks("[Docs](https://example.com)")[0],
             Block::Paragraph { .. }
         ));
+    }
+
+    fn text_of(content: &[Inline]) -> String {
+        paragraph_text(&Block::Paragraph {
+            content: content.to_vec(),
+        })
+    }
+
+    fn only_quote(markdown: &str) -> String {
+        let parsed = blocks(markdown);
+        assert_eq!(parsed.len(), 1, "expected nothing but the quote");
+        let Block::Blockquote { content } = &parsed[0] else {
+            panic!("expected a quote");
+        };
+        text_of(content)
+    }
+
+    #[test]
+    fn a_nested_quote_keeps_the_text_around_it() {
+        assert_eq!(
+            only_quote("> outer\n>\n> > inner\n>\n> after"),
+            "outer\ninner\nafter"
+        );
     }
 }

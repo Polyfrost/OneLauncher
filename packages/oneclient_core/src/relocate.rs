@@ -463,6 +463,8 @@ fn config_owned_names(dir: &Path) -> Vec<OsString> {
             paths::settings_file(),
             paths::damaged_settings_file(),
             paths::auth_file(),
+            #[cfg(windows)]
+            paths::legacy_auth_file(),
             paths::logs_dir(),
             paths::shader_cache_dir(),
             paths::ipc_socket(),

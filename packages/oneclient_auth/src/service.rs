@@ -79,8 +79,8 @@ impl RenewalFailure {
 }
 
 impl AuthService {
-    /// A missing or unreadable `auth.json` yields an empty store rather than
-    /// failing so a corrupt file means "sign in again" not "will not start"
+    /// A missing or unreadable account store can be recovered by signing in
+    /// again. Failure to complete a Windows migration is surfaced to the caller.
     pub async fn load(net: RequestClient, events: EventBus) -> AuthResult<Self> {
         Ok(Self::with_store(
             CredentialsStore::load().await?,

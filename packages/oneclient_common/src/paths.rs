@@ -105,6 +105,16 @@ pub fn damaged_settings_file() -> PathsResult<PathBuf> {
 }
 
 pub fn auth_file() -> PathsResult<PathBuf> {
+    let filename = if cfg!(windows) {
+        "auth.dpapi.json"
+    } else {
+        "auth.json"
+    };
+    Ok(config_dir()?.join(filename))
+}
+
+#[cfg(windows)]
+pub fn legacy_auth_file() -> PathsResult<PathBuf> {
     Ok(config_dir()?.join("auth.json"))
 }
 

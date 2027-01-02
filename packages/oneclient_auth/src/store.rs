@@ -26,6 +26,8 @@ impl CredentialsStore {
         let path = paths::auth_file()?;
         let disk_stamp = stamp(&path);
         let mut store = Self::read(&path).await.unwrap_or_default();
+        #[cfg(windows)]
+        store.migrate_legacy(&path, disk_stamp.is_none()).await?;
         store.disk_backed = true;
         store.disk_stamp = disk_stamp;
         Ok(store)
@@ -41,13 +43,49 @@ impl CredentialsStore {
             tracing::warn!("failed to restrict the auth file to its owner: {err}");
         }
 
-        match polyio::read_json(path).await {
+        #[cfg(windows)]
+        let result = crate::windows_storage::read(path).await;
+        #[cfg(not(windows))]
+        let result = polyio::read_json(path).await.map_err(AuthError::from);
+
+        match result {
             Ok(store) => Some(store),
             Err(err) => {
                 tracing::warn!("failed to read auth file: {err}");
                 None
             }
         }
+    }
+
+    #[cfg(windows)]
+    async fn migrate_legacy(&mut self, path: &Path, missing: bool) -> AuthResult<()> {
+        let legacy = paths::legacy_auth_file()?;
+        if !polyio::try_exists(&legacy).await? {
+            return Ok(());
+        }
+
+        if missing {
+            let old: Self = match polyio::read_json(&legacy).await {
+                Ok(store) => store,
+                Err(_) => {
+                    tracing::warn!("could not read legacy account storage for migration");
+                    return Ok(());
+                }
+            };
+            if crate::windows_storage::write_new(path, &old).await? {
+                *self = old;
+            } else {
+                // A different launcher created the file after our first read.
+                *self = Self::read(path).await.unwrap_or_default();
+            }
+        }
+
+        if !crate::windows_storage::remove_legacy_copy(&legacy, self).await? {
+            tracing::warn!(
+                "legacy account data differs from protected account data; left it in place"
+            );
+        }
+        Ok(())
     }
 
     pub async fn reload_if_changed(&mut self) {
@@ -74,6 +112,9 @@ impl CredentialsStore {
     pub async fn save(&mut self) -> AuthResult<()> {
         let path = paths::auth_file()?;
 
+        #[cfg(windows)]
+        crate::windows_storage::write(&path, self).await?;
+        #[cfg(not(windows))]
         polyio::write_json_atomic_private(&path, &*self).await?;
         self.disk_stamp = stamp(&path);
         Ok(())

@@ -4839,6 +4839,8 @@ dependencies = [
  "tracing",
  "url",
  "uuid 1.26.1",
+ "windows-sys 0.61.2",
+ "zeroize",
 ]
 
 [[package]]

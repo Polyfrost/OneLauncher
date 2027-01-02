@@ -19,6 +19,11 @@ fn env_overrides() -> Vec<(String, String)> {
     std::env::vars_os()
         .filter_map(|(key, value)| {
             let key = key.to_str()?.strip_prefix(ENV_PREFIX)?.to_ascii_lowercase();
+            // An explicit environment override remains an opt-in.
+            let key = match key.as_str() {
+                "crash_reporting" => "crash_reporting_opt_in".to_owned(),
+                _ => key,
+            };
             Some((key, value.into_string().ok()?))
         })
         .collect()
@@ -267,6 +272,29 @@ pub async fn save_global_profile(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn crash_reporting_requires_a_new_or_explicit_opt_in() {
+        assert!(!LauncherSettings::default().crash_reporting);
+        let legacy = salvaged_settings(serde_json::json!({
+            "crash_reporting": true,
+            "theme": "light",
+        }));
+        assert!(!legacy.crash_reporting);
+        assert_eq!(legacy.theme, "light");
+
+        let opted_in = LauncherSettings {
+            crash_reporting: true,
+            ..LauncherSettings::default()
+        };
+        let saved = serde_json::to_value(&opted_in).unwrap();
+        assert!(saved.get("crash_reporting").is_none());
+        assert!(salvaged_settings(saved).crash_reporting);
+        assert!(
+            with_overrides(legacy, [("crash_reporting_opt_in".into(), "true".into())])
+                .crash_reporting
+        );
+    }
 
     #[tokio::test]
     async fn delayed_save_cannot_overwrite_a_later_theme_selection() {

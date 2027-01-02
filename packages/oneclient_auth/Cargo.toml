@@ -36,5 +36,9 @@ tracing.workspace = true
 url.workspace = true
 uuid.workspace = true
 
+[target.'cfg(windows)'.dependencies]
+windows-sys = { workspace = true, features = ["Win32_Security_Cryptography"] }
+zeroize = "=1.9.0"
+
 [dev-dependencies]
 tokio = { workspace = true }

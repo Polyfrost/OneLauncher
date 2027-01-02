@@ -4,6 +4,8 @@ use std::path::{Path, PathBuf};
 
 use oneclient_common::domain::ContentType;
 
+use super::last_good::Restorer;
+
 const PROBE_LEN: usize = 4096;
 
 const MAX_PROBE_BYTES: u64 = 32 * 1024 * 1024;
@@ -27,7 +29,7 @@ pub async fn clear_zeroed_mods(cluster_dir: &Path) -> usize {
     let mods_dir = cluster_dir.join(ContentType::Mod.folder_name());
 
     tokio::task::spawn_blocking(move || {
-        let cleared = sweep_dir(&mods_dir, true);
+        let cleared = sweep_dir(&mods_dir, true, None).removed;
 
         if cleared > 0 {
             tracing::info!(
@@ -48,32 +50,93 @@ pub async fn clear_zeroed_files(game_dir: &Path) -> usize {
     let game_dir = game_dir.to_path_buf();
 
     tokio::task::spawn_blocking(move || {
-        let mut cleared = sweep_dir(&game_dir, false);
+        let mut restorer = Restorer::new(&game_dir);
+        let mut swept = sweep_dir(&game_dir, false, Some(&mut restorer));
 
         for dir in SWEPT_DIRS {
-            cleared += sweep_dir(&game_dir.join(dir), true);
+            swept += sweep_dir(&game_dir.join(dir), true, Some(&mut restorer));
         }
 
         for (content_type, recurse) in SWEPT_CONTENT {
-            cleared += sweep_dir(&game_dir.join(content_type.folder_name()), recurse);
+            swept += sweep_dir(&game_dir.join(content_type.folder_name()), recurse, None);
         }
 
-        if cleared > 0 {
+        if swept.restored > 0 {
             tracing::info!(
-                cleared,
+                restored = swept.restored,
+                game_dir = %game_dir.display(),
+                "restored zero-filled settings from their last good copies"
+            );
+        }
+
+        if swept.removed > 0 {
+            tracing::info!(
+                cleared = swept.removed,
                 game_dir = %game_dir.display(),
                 "cleared zero-filled files; affected mods will regenerate defaults"
             );
         }
 
-        cleared
+        swept.restored + swept.removed
     })
     .await
     .unwrap_or(0)
 }
 
-fn sweep_dir(root: &Path, recurse: bool) -> usize {
-    let mut cleared = 0usize;
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct Swept {
+    restored: usize,
+    removed: usize,
+}
+
+impl std::ops::AddAssign for Swept {
+    fn add_assign(&mut self, other: Self) {
+        self.restored += other.restored;
+        self.removed += other.removed;
+    }
+}
+
+fn sweep_dir(root: &Path, recurse: bool, mut restorer: Option<&mut Restorer>) -> Swept {
+    let mut swept = Swept::default();
+
+    for path in probed_files(root, recurse) {
+        if !is_zeroed(&path) {
+            continue;
+        }
+
+        if restorer
+            .as_deref_mut()
+            .is_some_and(|restorer| restorer.restore(&path))
+        {
+            swept.restored += 1;
+            tracing::warn!(
+                file = %path.display(),
+                "restored the last good copy of a file zero-filled by an unclean shutdown"
+            );
+            continue;
+        }
+
+        match fs::remove_file(&path) {
+            Ok(()) => {
+                swept.removed += 1;
+                tracing::warn!(
+                    file = %path.display(),
+                    "removed zero-filled file left by an unclean shutdown"
+                );
+            }
+            Err(err) => tracing::warn!(
+                file = %path.display(),
+                error = %err,
+                "failed to remove zero-filled file"
+            ),
+        }
+    }
+
+    swept
+}
+
+pub(super) fn probed_files(root: &Path, recurse: bool) -> Vec<PathBuf> {
+    let mut files = Vec::new();
     let mut stack: Vec<PathBuf> = vec![root.to_path_buf()];
 
     while let Some(dir) = stack.pop() {
@@ -92,31 +155,13 @@ fn sweep_dir(root: &Path, recurse: bool) -> usize {
                 if recurse && !names_bulk_data(&path) {
                     stack.push(path);
                 }
-                continue;
-            }
-
-            if !file_type.is_file() || !worth_probing(&path) || !is_zeroed(&path) {
-                continue;
-            }
-
-            match fs::remove_file(&path) {
-                Ok(()) => {
-                    cleared += 1;
-                    tracing::warn!(
-                        file = %path.display(),
-                        "removed zero-filled file left by an unclean shutdown"
-                    );
-                }
-                Err(err) => tracing::warn!(
-                    file = %path.display(),
-                    error = %err,
-                    "failed to remove zero-filled file"
-                ),
+            } else if file_type.is_file() && worth_probing(&path) {
+                files.push(path);
             }
         }
     }
 
-    cleared
+    files
 }
 
 fn names_bulk_data(path: &Path) -> bool {

@@ -1010,6 +1010,20 @@ pub(crate) async fn finalize_session(
             .send();
     }
 
+    if !matches!(end.outcome, Exit::Failed(_)) {
+        let state = Arc::clone(state);
+        let game_dir = cwd.to_path_buf();
+        tokio::spawn(async move {
+            crate::game::last_good::keep_copies(&game_dir, move |dir| {
+                !state.services.db.is_closed()
+                    && state.games.dir_in_use_by(dir, None).is_none()
+                    && !state.games.is_dir_syncing(dir)
+                    && !crate::clusters::is_resetting(cluster_id)
+            })
+            .await;
+        });
+    }
+
     if dedicated {
         // The folder stays materialized so it remains a real Minecraft directory
         // for external tools adopting drop-ins now keeps the UI right on close

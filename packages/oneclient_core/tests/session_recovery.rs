@@ -106,3 +106,30 @@ async fn relaunch_during_recovery_keeps_the_new_game() {
     assert_eq!(state.games.stage(cluster_id), Some(LaunchStage::Running));
     std::fs::remove_file(log).unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_recovered_session_keeps_copies_of_the_settings() {
+    let state = oneclient_core::dev::ephemeral_state().await.unwrap();
+    let (cluster_id, started_at, log) = session_with_big_log(&state, "Copies").await;
+    let game_dir = state
+        .clusters
+        .get(cluster_id)
+        .await
+        .unwrap()
+        .game_dir()
+        .unwrap();
+    std::fs::create_dir_all(&game_dir).unwrap();
+    std::fs::write(game_dir.join("hotbar.nbt"), b"bar").unwrap();
+
+    recover(&state).await;
+    wait_until_closed(&state, &started_at).await;
+
+    let copy = game_dir.join(".oneclient/last_good/hotbar.nbt");
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !copy.exists() {
+        assert!(Instant::now() < deadline, "no copy was kept");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(std::fs::read(copy).unwrap(), b"bar");
+    std::fs::remove_file(log).unwrap();
+}

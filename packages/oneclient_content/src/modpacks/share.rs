@@ -891,7 +891,14 @@ async fn write_zip(
         }
     }
 
-    writer.close().await.map_err(zip_error)?;
+    close_and_flush(writer).await
+}
+
+async fn close_and_flush(
+    writer: async_zip::tokio::write::ZipFileWriter<tokio::fs::File>,
+) -> ContentResult<()> {
+    let mut file = writer.close().await.map_err(zip_error)?.into_inner();
+    tokio::io::AsyncWriteExt::flush(&mut file).await?;
     Ok(())
 }
 
@@ -1310,7 +1317,7 @@ pub async fn replace_share_settings(
         for (entry, source) in &written {
             stream_entry(&mut writer, entry, source, &mut meter).await?;
         }
-        writer.close().await.map_err(zip_error)?;
+        close_and_flush(writer).await?;
         polyio::rename(&staging, dest).await?;
         ContentResult::Ok(())
     }

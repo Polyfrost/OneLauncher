@@ -11,7 +11,7 @@ use oneclient_db::models::UnfinishedSession;
 
 use crate::clusters::Cluster;
 use crate::game::launch::{Exit, GRACEFUL_STOP_TIMEOUT, SessionEnd, finalize_session};
-use crate::game::log_replay::{self, LogReplay, ServerSpan};
+use crate::game::log_replay::{self, LogReplay};
 use crate::game::process::{force_kill, is_process_alive, process_start_time, request_close};
 use crate::game::session::SessionRecorder;
 use crate::game::tail::spawn_log_tail;
@@ -174,13 +174,6 @@ async fn readopt(
 
     tracing::info!(cluster_id, pid, "re-adopting running game");
 
-    let open_server = open_server_of(state, &session.started_at).await;
-    let recorder = SessionRecorder::resume(
-        state.services.db.clone(),
-        session.started_at.clone(),
-        open_server,
-    );
-
     state.games.set_stage(cluster_id, LaunchStage::Running);
     state.games.set_pid(cluster_id, Some(pid));
     state.games.set_dir(cluster_id, cwd.clone());
@@ -218,7 +211,7 @@ async fn readopt(
         cluster_id,
         log_path,
         state.services.events.clone(),
-        Some(recorder.clone()),
+        None,
         crash_watch.clone(),
     );
 
@@ -244,6 +237,12 @@ async fn readopt(
         }
 
         tail.stop().await;
+
+        let replay = read_session_log(&cluster, started_at)
+            .await
+            .unwrap_or_default()
+            .replay;
+        let recorder = resume_recorder(&state, session.started_at, &replay).await;
 
         finalize_session(
             &state,
@@ -323,12 +322,7 @@ async fn reconcile(
         "recovered session that outlived the launcher"
     );
 
-    let open_server = apply_spans(state, &session.started_at, &replay.servers).await;
-    let recorder = SessionRecorder::resume(
-        state.services.db.clone(),
-        session.started_at.clone(),
-        open_server,
-    );
+    let recorder = resume_recorder(state, session.started_at, &replay).await;
 
     let Ok(cwd) = cluster.game_dir() else {
         recorder.finish_at(&ended_at.to_rfc3339(), None).await;
@@ -370,12 +364,22 @@ async fn reconcile(
     .await;
 }
 
+async fn resume_recorder(
+    state: &Arc<LauncherState>,
+    session_id: String,
+    replay: &LogReplay,
+) -> SessionRecorder {
+    let open_server = apply_spans(state, &session_id, replay).await;
+    SessionRecorder::resume(state.services.db.clone(), session_id, open_server)
+}
+
 /// Returns the `joined_at` of a span still left open for the caller to close
 async fn apply_spans(
     state: &Arc<LauncherState>,
     session_id: &str,
-    spans: &[ServerSpan],
+    replay: &LogReplay,
 ) -> Option<String> {
+    let spans = &replay.servers;
     let db = &state.services.db;
     let existing = session_dao::list_session_servers(db, session_id)
         .await
@@ -383,7 +387,7 @@ async fn apply_spans(
 
     // Fewer replayed spans than recorded means the log was rotated or truncated
     // so the live rows are the better record keep them
-    if spans.len() < existing.len() {
+    if spans.len() + replay.superseded_spans < existing.len() {
         tracing::debug!(
             session = %session_id,
             replayed = spans.len(),
@@ -430,15 +434,6 @@ async fn apply_spans(
     }
 
     open
-}
-
-async fn open_server_of(state: &Arc<LauncherState>, session_id: &str) -> Option<String> {
-    session_dao::list_session_servers(&state.services.db, session_id)
-        .await
-        .unwrap_or_default()
-        .into_iter()
-        .find(|row| row.disconnected_at.is_none())
-        .map(|row| row.joined_at)
 }
 
 #[derive(Default)]

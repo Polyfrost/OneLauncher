@@ -188,6 +188,7 @@ impl Actions {
         cluster_id: ClusterId,
         manual: bool,
     ) -> Option<UpdateCheck> {
+        let pack = self.offer_modpack_update(state, cluster_id, manual).await?;
         let loader = crate::loader_update::offer_before_launch(self, cluster_id, manual).await;
         self.resolve_bundle_choices_before_launch(state, cluster_id)
             .await;
@@ -198,8 +199,8 @@ impl Actions {
             .resolve_package_updates_before_launch(state, cluster_id, manual)
             .await;
         Some(UpdateCheck {
-            found: loader == Some(true) || bundles.found || packages == Some(true),
-            failed: loader.is_none() || bundles.failed || packages.is_none(),
+            found: pack.found || loader == Some(true) || bundles.found || packages == Some(true),
+            failed: pack.failed || loader.is_none() || bundles.failed || packages.is_none(),
             bundle_budget: bundles.bundle_budget,
         })
     }

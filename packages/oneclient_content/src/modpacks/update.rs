@@ -4,10 +4,13 @@ use oneclient_db::models::{ClusterRow, ProviderReleaseRow};
 use crate::ctx::ContentCtx;
 use crate::error::ContentResult;
 use crate::packages::store::{self, PackageStore};
-use crate::packages::types::{ReleaseType, VersionSummary};
-use oneclient_common::domain::{GameLoader, ProviderId};
+use crate::packages::types::{InstalledPackage, ReleaseType, VersionDetail, VersionSummary};
+use oneclient_common::domain::{ContentType, GameLoader, ProviderId};
 
 const VERSIONS_LIMIT: usize = 500;
+
+/// `oneclient-modpack` on Modrinth
+const ONECLIENT_PACK_PROJECT: &str = "QhX1nx34";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ModpackRelease {
@@ -27,6 +30,14 @@ pub enum ModpackUpdateStatus {
 }
 
 impl ModpackRelease {
+    #[must_use]
+    pub fn published(&self) -> Option<chrono::DateTime<chrono::Utc>> {
+        self.published_at
+            .as_deref()
+            .and_then(|at| chrono::DateTime::parse_from_rfc3339(at).ok())
+            .map(|at| at.with_timezone(&chrono::Utc))
+    }
+
     fn from_row(row: ProviderReleaseRow) -> Option<Self> {
         Some(Self {
             provider: ProviderId::from_repr(u8::try_from(row.provider).ok()?)?,
@@ -115,6 +126,55 @@ pub async fn check_modpack_update(
     })
 }
 
+/// The build to move a cluster to when it was installed from the OneClient modpack
+///
+/// Looks this one file up because [`check_modpack_update`] fetches every version.
+/// Clusters from any other pack never reach the network
+#[tracing::instrument(level = "debug", skip(ctx))]
+pub async fn newer_oneclient_pack(
+    cluster_id: i64,
+    ctx: &ContentCtx,
+) -> ContentResult<Option<(ModpackRelease, VersionDetail)>> {
+    let cluster = PackageStore::get_cluster(cluster_id, ctx).await?;
+    let Some(hash) = cluster.linked_modpack_hash else {
+        return Ok(None);
+    };
+    let Some(current) = artifact_dao::get_release_by_hash(&ctx.db, &hash)
+        .await?
+        .and_then(ModpackRelease::from_row)
+        .filter(|release| {
+            release.provider == ProviderId::Modrinth && release.project_id == ONECLIENT_PACK_PROJECT
+        })
+    else {
+        return Ok(None);
+    };
+    let Some(loader) = cluster_loader(cluster.mc_loader) else {
+        return Ok(None);
+    };
+
+    let package = InstalledPackage {
+        hash: hash.clone(),
+        project_id: current.project_id.clone(),
+        content_type: ContentType::Modpack,
+    };
+    let latest = ctx
+        .providers
+        .get(current.provider)?
+        .latest_for_game_version(&[package], &cluster.mc_version, loader, ctx)
+        .await?
+        .remove(&hash);
+
+    Ok(latest
+        .filter(|latest| {
+            latest.version_id != current.version_id
+                && (latest.loaders.is_empty() || latest.loaders.contains(&loader))
+                && current
+                    .published()
+                    .is_none_or(|published| latest.published > published)
+        })
+        .map(|latest| (current, latest)))
+}
+
 #[tracing::instrument(level = "debug", skip(ctx))]
 pub async fn latest_modpack_version(
     provider: ProviderId,
@@ -144,13 +204,7 @@ fn newest(versions: Vec<VersionSummary>, current: &ModpackRelease) -> Option<Ver
         .iter()
         .find(|version| version.version_id == current.version_id)
         .map(|version| version.published)
-        .or_else(|| {
-            current
-                .published_at
-                .as_deref()
-                .and_then(|at| chrono::DateTime::parse_from_rfc3339(at).ok())
-                .map(|at| at.with_timezone(&chrono::Utc))
-        });
+        .or_else(|| current.published());
 
     let newer = versions
         .into_iter()

@@ -1418,7 +1418,7 @@ pub(crate) async fn install_bundle_files(
     .await
 }
 
-fn file_child(
+pub(crate) fn file_child(
     file: &BundleFile,
     progress: Option<&GroupedProgressSession>,
 ) -> Option<GroupedProgressChild> {

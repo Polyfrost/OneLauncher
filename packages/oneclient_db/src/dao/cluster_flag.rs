@@ -10,6 +10,7 @@ pub enum ClusterFlag {
     LoaderPick,
     LastAccount,
     SkipAccountPrompt,
+    ModpackUpdate,
 }
 
 impl ClusterFlag {
@@ -22,6 +23,7 @@ impl ClusterFlag {
             Self::LoaderPick => "loader-pick",
             Self::LastAccount => "last-account",
             Self::SkipAccountPrompt => "skip-account-prompt",
+            Self::ModpackUpdate => "modpack-update",
         }
     }
 }

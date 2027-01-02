@@ -15,12 +15,13 @@ use super::{
     loose_lock_key, tracked_content_type,
 };
 use crate::bundles::install::{
-    PresentContent, effective_enabled, find_override, install_bundle_files, install_external,
-    remove_artifact_from_cluster,
+    PresentContent, effective_enabled, file_child, find_override, install_bundle_files,
+    install_external, remove_artifact_from_cluster,
 };
 use crate::bundles::overrides::{
     OverrideLayers, claimed_by_others, lock_entries, sync_file_lock, sync_layered_overrides_tracked,
 };
+use crate::bundles::updates::{lookup_bundle_versions, prefetch_until};
 use crate::bundles::{BundleFile, BundleFileKind};
 use crate::ctx::ContentCtx;
 use crate::error::{ContentError, ContentResult};
@@ -83,6 +84,99 @@ struct InstallContext<'a> {
     ctx: &'a ContentCtx,
 }
 
+type TrackedFiles = HashMap<String, (String, String)>;
+
+async fn tracked_files(
+    cluster_id: i64,
+    bundle_name: &str,
+    ctx: &ContentCtx,
+) -> ContentResult<TrackedFiles> {
+    Ok(bundle_dao::list_bundle_tracked(&ctx.db, cluster_id)
+        .await?
+        .into_iter()
+        .filter(|row| row.bundle_name.as_deref() == Some(bundle_name))
+        .filter_map(|row| Some((row.package_id?, (row.hash, row.bundle_version_id?))))
+        .collect())
+}
+
+fn files_to_install(
+    contents: &ModpackContents,
+    bundle_name: &str,
+    overrides: &[ClusterBundleOverrideRow],
+    tracked: &TrackedFiles,
+    present: &PresentContent,
+) -> Vec<BundleFile> {
+    contents
+        .files
+        .iter()
+        .filter(|file| {
+            let package_id = file.kind.package_id();
+            let user_choice = find_override(overrides, bundle_name, &package_id);
+            if user_choice == Some(OverrideType::Removed) {
+                return false;
+            }
+            match tracked.get(&package_id) {
+                Some((_, version)) => *version != file.kind.bundle_version_id(),
+                None => {
+                    effective_enabled(file, user_choice)
+                        && !present.contains(file)
+                        && !present.has_hash(file_sha1(file))
+                }
+            }
+        })
+        .cloned()
+        .collect()
+}
+
+/// Downloads what [`install_modpack`] would install without changing the
+/// instance, and returns the names of the files that failed
+#[tracing::instrument(skip(manifest, progress, ctx), fields(pack = %manifest.name))]
+pub async fn download_modpack_files(
+    pack_hash: Option<&str>,
+    manifest: &ModpackManifest,
+    cluster_id: i64,
+    bundle_name: &str,
+    progress: Option<&GroupedProgressSession>,
+    ctx: &ContentCtx,
+) -> ContentResult<Vec<String>> {
+    let cluster = PackageStore::get_cluster(cluster_id, ctx).await?;
+    let meta = &modpack_download_meta(&cluster, pack_hash, ctx).await;
+    let overrides = bundle_dao::list_overrides(&ctx.db, cluster_id).await?;
+    let present = PresentContent::load(cluster_id, ctx).await?;
+    let tracked = tracked_files(cluster_id, bundle_name, ctx).await?;
+    let files = files_to_install(
+        &manifest.contents,
+        bundle_name,
+        &overrides,
+        &tracked,
+        &present,
+    );
+    if let Some(progress) = progress {
+        progress.expect(
+            TaskCategory::Packages,
+            files.len() as u64,
+            files.iter().map(|file| file.size.max(1)).sum(),
+        );
+    }
+
+    let versions = &lookup_bundle_versions(&files, ctx);
+    let fetched = futures_util::future::join_all(files.iter().map(|file| async move {
+        let child = file_child(file, progress);
+        prefetch_until(file, Some(versions), Some(meta), child.as_ref(), None, ctx).await
+    }))
+    .await;
+    Ok(files
+        .iter()
+        .zip(fetched)
+        .filter_map(|(file, fetched)| {
+            let err = fetched?.err()?;
+            let name = file.display_name();
+            tracing::warn!(file = %name, error = %err, "failed to download modpack file");
+            Some(name)
+        })
+        .collect())
+}
+
 /// `pack_hash` is the archive's hash, which names the pack on Modrinth when it
 /// was downloaded from there
 #[tracing::instrument(skip(manifest, progress, ctx), fields(pack = %manifest.name))]
@@ -103,38 +197,16 @@ pub async fn install_modpack(
 
     let overrides = bundle_dao::list_overrides(&ctx.db, cluster_id).await?;
     let present = PresentContent::load(cluster_id, ctx).await?;
-    let tracked: HashMap<String, (String, String)> =
-        bundle_dao::list_bundle_tracked(&ctx.db, cluster_id)
-            .await?
-            .into_iter()
-            .filter(|row| row.bundle_name.as_deref() == Some(bundle_name))
-            .filter_map(|row| Some((row.package_id?, (row.hash, row.bundle_version_id?))))
-            .collect();
+    let tracked = tracked_files(cluster_id, bundle_name, ctx).await?;
 
-    let mut replaced: HashMap<String, String> = HashMap::new();
-    let to_install = contents
-        .files
+    let to_install = files_to_install(contents, bundle_name, &overrides, &tracked, &present);
+    let mut replaced: HashMap<String, String> = to_install
         .iter()
-        .filter(|file| {
+        .filter_map(|file| {
             let package_id = file.kind.package_id();
-            let user_choice = find_override(&overrides, bundle_name, &package_id);
-            if user_choice == Some(OverrideType::Removed) {
-                return false;
-            }
-            match tracked.get(&package_id) {
-                Some((_, version)) if *version == file.kind.bundle_version_id() => false,
-                Some((hash, _)) => {
-                    replaced.insert(package_id, hash.clone());
-                    true
-                }
-                None => {
-                    effective_enabled(file, user_choice)
-                        && !present.contains(file)
-                        && !present.has_hash(file_sha1(file))
-                }
-            }
+            let (hash, _) = tracked.get(&package_id)?;
+            Some((package_id, hash.clone()))
         })
-        .cloned()
         .collect();
 
     let mut report = ModpackInstallReport::default();

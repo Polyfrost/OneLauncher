@@ -329,6 +329,7 @@ async fn prepare(
         state.services.content(),
     ));
 
+    modpack_update(state, cluster, false, out).await?;
     loader_update(state, cluster, false, out).await;
 
     if cluster.uses_bundles() {
@@ -346,7 +347,47 @@ async fn prepare(
     if cluster.uses_bundles() {
         optional_mods(state, cluster).await;
     }
+    tokio::spawn(oneclient_core::clusters::refresh_modpack_update(
+        Arc::clone(state),
+        cluster.id,
+    ));
     Ok(())
+}
+
+async fn modpack_update(
+    state: &Arc<LauncherState>,
+    cluster: &Cluster,
+    manual: bool,
+    out: &Output,
+) -> anyhow::Result<bool> {
+    use oneclient_core::clusters::{ModpackUpdateOffer, ModpackUpdateText, offer_modpack_update};
+    match offer_modpack_update(state, cluster.id, manual, &ModpackUpdateText::ENGLISH).await {
+        ModpackUpdateOffer::Nothing => Ok(false),
+        ModpackUpdateOffer::Declined => Ok(true),
+        ModpackUpdateOffer::CheckFailed => {
+            out.error("Could not check for a newer modpack version");
+            Ok(true)
+        }
+        ModpackUpdateOffer::NotApplied(err) => {
+            out.error(format!("Could not update the modpack: {err}"));
+            Ok(true)
+        }
+        ModpackUpdateOffer::Interrupted(err) => {
+            bail!("The modpack update stopped partway, launch again to finish it: {err}")
+        }
+        ModpackUpdateOffer::Updated { updated, .. } => {
+            let failed = &updated.report.failed;
+            if !failed.is_empty() {
+                bail!("The modpack update could not add {}", failed.join(", "));
+            }
+            out.line(format!(
+                "{} {} is on the new version",
+                good("✓"),
+                updated.cluster.name
+            ));
+            Ok(true)
+        }
+    }
 }
 
 async fn loader_update(
@@ -513,6 +554,7 @@ pub(super) async fn check_updates(
     let _write = busy::ClusterWrite::take(cluster.id);
 
     out.line(format!("Checking {} for updates", bold(&cluster.name)));
+    let pack = modpack_update(state, cluster, true, out).await?;
     let loader = loader_update(state, cluster, true, out).await;
     if cluster.uses_bundles() {
         choose_bundles(state, cluster).await;
@@ -521,8 +563,8 @@ pub(super) async fn check_updates(
     }
     let packages = package_updates(state, cluster, true, out).await;
     clusters_changed(state);
-    if !loader && !packages {
-        out.line("No loader or package updates found");
+    if !pack && !loader && !packages {
+        out.line("No modpack, loader or package updates found");
     }
     Ok(())
 }

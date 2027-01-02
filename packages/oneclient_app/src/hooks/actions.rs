@@ -1604,6 +1604,11 @@ async fn launch(actions: &Actions, cluster_id: ClusterId, extra_jvm_arg: Option<
         return;
     }
 
+    tokio::spawn(oneclient_core::clusters::refresh_modpack_update(
+        Arc::clone(&state),
+        cluster_id,
+    ));
+
     off_ui(async move {
         if let Err(err) = oneclient_core::launch_cluster_or_repair(
             &state,

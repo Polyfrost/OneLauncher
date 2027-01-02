@@ -6,7 +6,7 @@ mod optional;
 pub(crate) mod overrides;
 pub(crate) mod polymrpack;
 mod types;
-mod updates;
+pub(crate) mod updates;
 
 pub use error::BundleError;
 pub use install::{

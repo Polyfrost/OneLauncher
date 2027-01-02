@@ -14,6 +14,7 @@ use oneclient_content::packages::{
 use oneclient_content::{ContentCtx, ContentError};
 use oneclient_db::dao::artifact::get_artifact_by_hash;
 use oneclient_db::dao::cluster_bundle as bundle_dao;
+use oneclient_db::dao::cluster_flag::{self as flag_dao, ClusterFlag};
 use oneclient_db::models::OverrideType;
 use oneclient_events::GroupedProgressSession;
 
@@ -418,6 +419,12 @@ pub(super) async fn link_project_details(
     }
 }
 
+pub(super) struct FetchedModpack {
+    hash: String,
+    archive_path: PathBuf,
+    manifest: ModpackManifest,
+}
+
 #[tracing::instrument(skip(state, progress))]
 pub async fn update_modpack_cluster(
     state: &Arc<LauncherState>,
@@ -425,6 +432,16 @@ pub async fn update_modpack_cluster(
     version_id: &str,
     progress: Option<&GroupedProgressSession>,
 ) -> LauncherResult<ModpackCluster> {
+    let fetched = fetch_modpack(state, cluster_id, version_id, progress).await?;
+    apply_modpack(state, cluster_id, &fetched, progress).await
+}
+
+pub(super) async fn fetch_modpack(
+    state: &Arc<LauncherState>,
+    cluster_id: i64,
+    version_id: &str,
+    progress: Option<&GroupedProgressSession>,
+) -> LauncherResult<FetchedModpack> {
     let content = state.services.content();
     let cluster = state.clusters.get(cluster_id).await?;
     let current = modpacks::cluster_modpack(cluster_id, &content)
@@ -458,10 +475,44 @@ pub async fn update_modpack_cluster(
         .into());
     }
 
+    Ok(FetchedModpack {
+        hash: artifact.hash,
+        archive_path,
+        manifest,
+    })
+}
+
+/// The names of the files that could not be downloaded, the instance stays as it is
+pub(super) async fn download_modpack(
+    state: &Arc<LauncherState>,
+    cluster_id: i64,
+    fetched: &FetchedModpack,
+    progress: Option<&GroupedProgressSession>,
+) -> LauncherResult<Vec<String>> {
+    Ok(modpacks::download_modpack_files(
+        Some(&fetched.hash),
+        &fetched.manifest,
+        cluster_id,
+        modpacks::MODPACK_BUNDLE_NAME,
+        progress,
+        &state.services.content(),
+    )
+    .await?)
+}
+
+pub(super) async fn apply_modpack(
+    state: &Arc<LauncherState>,
+    cluster_id: i64,
+    fetched: &FetchedModpack,
+    progress: Option<&GroupedProgressSession>,
+) -> LauncherResult<ModpackCluster> {
+    let content = state.services.content();
+    let cluster = state.clusters.get(cluster_id).await?;
+    let manifest = &fetched.manifest;
     let report = modpacks::install_modpack(
-        &archive_path,
-        Some(&artifact.hash),
-        &manifest,
+        &fetched.archive_path,
+        Some(&fetched.hash),
+        manifest,
         cluster_id,
         modpacks::MODPACK_BUNDLE_NAME,
         progress,
@@ -498,12 +549,15 @@ pub async fn update_modpack_cluster(
         .update(
             cluster_id,
             ClusterUpdate {
-                linked_modpack_hash: Patch::Set(artifact.hash.clone()),
+                linked_modpack_hash: Patch::Set(fetched.hash.clone()),
                 mc_loader_version: loader_version,
                 ..Default::default()
             },
         )
         .await?;
+    if report.failed.is_empty() {
+        flag_dao::clear(&state.services.db, cluster_id, ClusterFlag::ModpackUpdate).await?;
+    }
     restore_missing_icon(state, &cluster).await;
 
     Ok(ModpackCluster { cluster, report })
@@ -529,6 +583,9 @@ pub async fn repair_modpack_cluster(
         &content,
     )
     .await?;
+    if report.failed.is_empty() {
+        flag_dao::clear(&state.services.db, cluster_id, ClusterFlag::ModpackUpdate).await?;
+    }
     restore_missing_icon(state, &cluster).await;
 
     Ok(ModpackCluster { cluster, report })

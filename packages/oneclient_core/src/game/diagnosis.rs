@@ -525,6 +525,10 @@ fn legacy_forge_missing(line: &str) -> Option<Vec<MissingDependency>> {
 fn missing_class(line: &str) -> Option<MissingDependency> {
     let marker = "NoClassDefFoundError:";
     let after = &line[line.find(marker)? + marker.len()..];
+    // The class is there and failed to start, only the first failure says why
+    if after.trim_start().starts_with("Could not initialize class") {
+        return None;
+    }
     let class = after.split_whitespace().next()?.replace('.', "/");
     (!class.is_empty() && !class.starts_with("java/")).then_some(MissingDependency {
         requester: None,
@@ -2383,5 +2387,20 @@ mod tests {
     #[test]
     fn only_mod_load_failures_carry_mod_rows() {
         assert!(CrashDiagnosis::OutOfMemory.mod_issues().is_empty());
+    }
+
+    #[test]
+    fn a_class_that_failed_to_start_is_not_a_missing_one() {
+        assert!(
+            missing_class(
+                "java.lang.NoClassDefFoundError: Could not initialize class com.example.Foo"
+            )
+            .is_none()
+        );
+        assert_eq!(
+            missing_class("java.lang.NoClassDefFoundError: com/example/Foo")
+                .map(|found| found.missing),
+            Some(MissingTarget::Class("com/example/Foo".to_string()))
+        );
     }
 }

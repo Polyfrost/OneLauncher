@@ -42,7 +42,19 @@ enum JavaPromptAnswer {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AvailableJava {
     pub major: u32,
+    pub arch: HostArch,
     pub package: JavaPackage,
+}
+
+impl AvailableJava {
+    #[must_use]
+    pub fn is_installed(&self, runtimes: &[JavaRuntime]) -> bool {
+        runtimes.iter().any(|runtime| {
+            runtime.vendor == self.package.vendor
+                && runtime.major == self.major
+                && HostArch::from_os_arch(&runtime.os_arch).is_none_or(|arch| arch == self.arch)
+        })
+    }
 }
 
 pub struct JavaService {
@@ -93,10 +105,12 @@ impl JavaService {
         &self,
         vendor: &JavaVendor,
         major: Option<u32>,
+        native_ok: bool,
     ) -> JavaResult<bool> {
         Ok(self.list_runtimes().await?.iter().any(|runtime| {
             &runtime.vendor == vendor
                 && major.is_none_or(|major| runtime.major == major)
+                && (!native_ok || platform::runs_natively(&runtime.os_arch))
                 && Path::new(&runtime.absolute_path).is_file()
         }))
     }
@@ -163,23 +177,21 @@ impl JavaService {
             return Ok(Vec::new());
         };
 
-        let packages = provider.list_packages(None, &self.net).await?;
-
-        let mut by_major = BTreeMap::<u32, JavaPackage>::new();
-        for package in packages {
-            let Some(&major) = package.java_version.first() else {
-                continue;
-            };
-            by_major.entry(major).or_insert(package);
+        let mut by_major = BTreeMap::<u32, AvailableJava>::new();
+        for arch in HostTarget::runtime_arches() {
+            for package in provider.list_arch_packages(None, arch, &self.net).await? {
+                let Some(&major) = package.java_version.first() else {
+                    continue;
+                };
+                by_major.entry(major).or_insert(AvailableJava {
+                    major,
+                    arch,
+                    package,
+                });
+            }
         }
 
-        let mut available: Vec<AvailableJava> = by_major
-            .into_iter()
-            .map(|(major, package)| AvailableJava { major, package })
-            .collect();
-
-        available.sort_by_key(|entry| std::cmp::Reverse(entry.major));
-        Ok(available)
+        Ok(by_major.into_values().rev().collect())
     }
 
     /// `None` when the vendor publishes nothing for this major on this host
@@ -450,7 +462,7 @@ impl JavaService {
         // No vendor ships an ARM64 build that old for Windows
         let never_native = cfg!(windows) && major < 11;
         if never_native
-            || HostTarget::native().arch == HostTarget::fallback_arch()
+            || HostTarget::native().arch == HostTarget::emulated_arch()
             || UNAVAILABLE.lock().unwrap().contains(&major)
         {
             return None;
@@ -464,6 +476,10 @@ impl JavaService {
             }
         }
 
+        if !oneclient_net::status::current().online {
+            return None;
+        }
+
         match self
             .download_for_arches(major, &[HostTarget::native().arch], true, progress)
             .await
@@ -471,7 +487,9 @@ impl JavaService {
             Ok(runtime) => Some(runtime),
             Err(err) => {
                 tracing::info!(major, "keeping the emulated Java runtime: {err}");
-                UNAVAILABLE.lock().unwrap().insert(major);
+                if matches!(err, JavaError::PackageNotFound { .. }) {
+                    UNAVAILABLE.lock().unwrap().insert(major);
+                }
                 None
             }
         }
@@ -1210,6 +1228,50 @@ mod tests {
         assert!(displaces(&located("25.0.5", native, false), &recorded));
         assert!(!displaces(&located("25.0.4", native, true), &recorded));
         assert!(!displaces(&located("25.0.6", other, true), &recorded));
+    }
+
+    #[tokio::test]
+    async fn an_emulated_vendor_runtime_does_not_count_as_the_native_one() {
+        let native = HostTarget::native().arch;
+        let other = match native {
+            HostArch::X86_64 => HostArch::Aarch64,
+            _ => HostArch::X86_64,
+        };
+        let java = async_tempfile::TempFile::new().await.unwrap();
+        let mut runtime = runtime(JavaVendor::Microsoft, "25.0.5.1", true);
+        runtime.absolute_path = java.file_path().to_string_lossy().into_owned();
+        runtime.os_arch = other.os_arch().to_string();
+
+        let store = crate::store::MemoryJavaStore::new();
+        store.upsert(&runtime).await.unwrap();
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let net = RequestClient::new(oneclient_net::NetConfig::default()).unwrap();
+        let service = JavaService::new(store.clone(), net, EventBus::new(tx));
+        let has =
+            |native_ok| service.has_vendor_runtime(&JavaVendor::Microsoft, Some(25), native_ok);
+        let available = |arch| AvailableJava {
+            major: 25,
+            arch,
+            package: JavaPackage {
+                download_url: String::new(),
+                name: String::new(),
+                java_version: vec![25, 0, 5],
+                vendor: JavaVendor::Microsoft,
+                archive: crate::data::PackageArchive::TarGz,
+                checksum: None,
+                size: None,
+            },
+        };
+
+        assert!(!has(true).await.unwrap());
+        assert!(has(false).await.unwrap());
+        assert!(!available(native).is_installed(std::slice::from_ref(&runtime)));
+        assert!(available(other).is_installed(std::slice::from_ref(&runtime)));
+
+        runtime.os_arch = native.os_arch().to_string();
+        store.upsert(&runtime).await.unwrap();
+        assert!(has(true).await.unwrap());
+        assert!(available(native).is_installed(&[runtime]));
     }
 
     #[test]

@@ -208,7 +208,9 @@ pub fn natives_cover(libraries: &[Library], java_arch: &str, emulated_arch: &str
                 native_download(lib, java_arch).is_some()
             } else {
                 libraries.iter().any(|other| {
-                    natives_family(other) == family && has_active_native(other, java_arch)
+                    natives_family(other) == family
+                        && (has_active_native(other, java_arch)
+                            || replaces_natives_on(other, java_arch, emulated_arch))
                 })
             };
         let classifier_ok = classifier_arch(lib) != Some(emulated)
@@ -225,6 +227,10 @@ const OPTIONAL_NATIVES: &[&str] = &[
     "tv.twitch:twitch-platform",
     "tv.twitch:twitch-external-platform",
 ];
+
+fn replaces_natives_on(lib: &Library, java_arch: &str, emulated_arch: &str) -> bool {
+    lib.natives.is_none() && rules_allow(lib, java_arch) && !rules_allow(lib, emulated_arch)
+}
 
 fn has_active_native(lib: &Library, java_arch: &str) -> bool {
     native_download(lib, java_arch).is_some() && rules_allow(lib, java_arch)
@@ -2154,6 +2160,35 @@ mod tests {
 
         arm64.rules = Some(rule("disallow"));
         assert!(!natives_cover(&[x64, arm64], "aarch64", "amd64"));
+    }
+
+    #[test]
+    fn natives_cover_accepts_a_native_only_jar_without_a_natives_key() {
+        let os = oneclient_common::constants::TARGET_OS;
+        let arm = format!("{os}-arm64");
+        let only_on = |name: &str| {
+            serde_json::from_value(serde_json::json!([{ "action": "allow", "os": { "name": name } }]))
+                .unwrap()
+        };
+        let mut x64 = native_lib(&["windows", "osx", "linux"]);
+        x64.name = "ca.weblite:java-objc-bridge:1.0.0".into();
+        x64.rules = Some(only_on(os));
+        let mut arm64: Library = serde_json::from_value(serde_json::json!({
+            "name": "ca.weblite:java-objc-bridge:1.1.0-mmachina.1"
+        }))
+        .unwrap();
+        arm64.rules = Some(only_on(&arm));
+        let mut plain = arm64.clone();
+        plain.name.clone_from(&x64.name);
+
+        assert!(natives_cover(
+            &[arm64, x64.clone(), plain.clone()],
+            "aarch64",
+            "amd64"
+        ));
+
+        plain.rules = None;
+        assert!(!natives_cover(&[x64, plain], "aarch64", "amd64"));
     }
 
     #[test]

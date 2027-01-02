@@ -16,7 +16,9 @@ pub use bundle_setup::{
     UNCREATED_CLUSTER, bundle_plan, bundle_taken, is_default_bundle, is_default_file, pkg_key,
     set_archive_selected, set_up_bundles,
 };
-pub use java_override::{JavaInUse, apply_bundle_java_override, java_runtime_in_use};
+pub use java_override::{
+    JavaInUse, apply_bundle_java_override, java_runtime_in_use, native_java_fits,
+};
 pub use last_account::{
     account_prompt_skipped, last_account, set_account_prompt_skipped, set_last_account,
 };
@@ -42,6 +44,7 @@ pub use modpack_import::{
 pub(crate) use prepare::cluster_version_info;
 pub use prepare::{
     estimate_cluster_download, prepare_cluster, prepare_cluster_locked, required_java_major,
+    vendor_java_installed,
 };
 pub use provision::{ensure_from_bundles, ensure_from_versions};
 pub use release_migration::{

@@ -890,6 +890,9 @@ async fn apply_shared_java(
         .vendor
         .as_deref()
         .and_then(|vendor| JavaVendor::from_str(vendor).ok());
+    let native_ok = super::cluster_version_info(state, cluster_id)
+        .await
+        .is_ok_and(|info| crate::game::natives::native_java_ok(&info));
     let installed = state
         .java
         .list_runtimes()
@@ -898,7 +901,12 @@ async fn apply_shared_java(
         .filter(|runtime| {
             runtime.major == java.major && Path::new(&runtime.absolute_path).is_file()
         })
-        .max_by_key(|runtime| vendor.as_ref() == Some(&runtime.vendor));
+        .max_by_key(|runtime| {
+            (
+                !(native_ok && oneclient_java::is_emulated(&runtime.os_arch)),
+                vendor.as_ref() == Some(&runtime.vendor),
+            )
+        });
     let Some(runtime) = installed else {
         tracing::info!(
             cluster_id,

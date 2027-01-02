@@ -67,6 +67,11 @@ impl HostTarget {
     }
 
     #[must_use]
+    pub fn emulated_arch() -> HostArch {
+        emulated_arch(Self::CURRENT, Self::native().arch)
+    }
+
+    #[must_use]
     pub fn runtime_arches() -> Vec<HostArch> {
         runtime_arches(Self::native().arch, Self::fallback_arch())
     }
@@ -130,6 +135,12 @@ pub fn runs_natively(os_arch: &str) -> bool {
     HostArch::from_os_arch(os_arch).is_none_or(|arch| arch == HostTarget::native().arch)
 }
 
+#[must_use]
+pub fn is_emulated(os_arch: &str) -> bool {
+    let emulated = HostTarget::emulated_arch();
+    emulated != HostTarget::native().arch && HostArch::from_os_arch(os_arch) == Some(emulated)
+}
+
 /// A native-arch Java cannot load the game's emulated-only natives. Any other
 /// runtime runs it, so an explicit pin is honored and the native preference
 /// stays with auto selection
@@ -145,6 +156,13 @@ const fn fallback_arch(built_for: HostTarget) -> HostArch {
     match (built_for.os, built_for.arch) {
         (HostOs::Windows, HostArch::Aarch64) => HostArch::X86_64,
         (_, arch) => arch,
+    }
+}
+
+const fn emulated_arch(built_for: HostTarget, native: HostArch) -> HostArch {
+    match (built_for.os, native) {
+        (HostOs::MacOs, HostArch::Aarch64) => HostArch::X86_64,
+        _ => fallback_arch(built_for),
     }
 }
 
@@ -557,6 +575,18 @@ mod tests {
             runtime_arches(HostArch::X86_64, HostArch::X86_64),
             vec![HostArch::X86_64]
         );
+    }
+
+    #[test]
+    fn an_apple_silicon_mac_emulates_x64_from_either_launcher_build() {
+        let emulated = |os, arch, native| emulated_arch(HostTarget { arch, os }, native);
+        let (x64, arm64) = (HostArch::X86_64, HostArch::Aarch64);
+
+        assert_eq!(emulated(HostOs::MacOs, arm64, arm64), x64);
+        assert_eq!(emulated(HostOs::MacOs, x64, arm64), x64);
+        assert_eq!(emulated(HostOs::MacOs, x64, x64), x64);
+        assert_eq!(emulated(HostOs::Windows, arm64, arm64), x64);
+        assert_eq!(emulated(HostOs::Linux { musl: false }, arm64, arm64), arm64);
     }
 
     #[test]

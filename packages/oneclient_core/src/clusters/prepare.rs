@@ -15,7 +15,7 @@ use oneclient_cluster::ClusterError;
 use oneclient_cluster::ClusterStage;
 use oneclient_common::paths;
 use oneclient_events::GroupedProgressSession;
-use oneclient_java::JavaRuntime;
+use oneclient_java::{JavaRuntime, JavaVendor};
 use oneclient_mc::MetadataStore;
 
 #[tracing::instrument(skip(state, shared_progress))]
@@ -178,6 +178,21 @@ pub async fn required_java_major(
     let cluster = state.clusters.get(cluster_id).await?;
     let info = cluster_version_info(state, cluster_id).await?;
     Ok(super::java_override::effective_java_major(state, &cluster, &info).await)
+}
+
+#[tracing::instrument(level = "debug", skip(state))]
+pub async fn vendor_java_installed(
+    state: &Arc<LauncherState>,
+    cluster_id: i64,
+    vendor: &JavaVendor,
+    major: u32,
+) -> LauncherResult<bool> {
+    let info = cluster_version_info(state, cluster_id).await?;
+    let native_ok = crate::game::natives::native_java_ok(&info);
+    Ok(state
+        .java
+        .has_vendor_runtime(vendor, Some(major), native_ok)
+        .await?)
 }
 
 pub(crate) async fn cluster_version_info(

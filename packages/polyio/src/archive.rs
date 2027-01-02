@@ -241,7 +241,8 @@ async fn extract_entries<R: AsyncBufRead + AsyncSeek + Unpin>(
 
         let path = dest_path.join(crate::sanitize_path(name));
 
-        if old_name.ends_with('/') {
+        // Archives made by some Windows tools separate folders with a backslash
+        if old_name.ends_with(['/', '\\']) {
             crate::create_dir_all(&path).await?;
         } else {
             if let Some(parent) = path.parent() {
@@ -802,6 +803,34 @@ mod limit_tests {
         assert!(!has_zip_end(&cut).await);
 
         assert!(!has_zip_end(dir.join("missing.jar")).await);
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn a_folder_entry_ending_in_a_backslash_unpacks_as_a_folder() {
+        let dir = std::env::temp_dir().join(format!("polyio-backslash-{}", std::process::id()));
+        let mut bytes = Vec::new();
+        let mut writer = async_zip::base::write::ZipFileWriter::new(&mut bytes);
+        for (name, body) in [
+            ("config\\", b"".as_slice()),
+            ("config\\mod.json", b"{}".as_slice()),
+        ] {
+            let builder = async_zip::ZipEntryBuilder::new(
+                name.to_string().into(),
+                async_zip::Compression::Stored,
+            );
+            writer.write_entry_whole(builder, body).await.unwrap();
+        }
+        writer.close().await.unwrap();
+
+        unzip_bytes(bytes, &dir).await.unwrap();
+
+        assert!(dir.join("config").is_dir());
+        assert_eq!(
+            std::fs::read(dir.join("config").join("mod.json")).unwrap(),
+            b"{}"
+        );
 
         std::fs::remove_dir_all(&dir).ok();
     }

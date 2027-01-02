@@ -239,6 +239,11 @@ pub fn sync_discord_strings() {
     state.discord.set_strings(oneclient_core::RpcStrings {
         idle_details: i18n::t("oneclient.discord.presence.idle_details").to_owned(),
         playing_details: i18n::t("oneclient.discord.presence.playing_details").to_owned(),
+        server_details: i18n::format_placeholders(
+            i18n::t("oneclient.discord.presence.server_details"),
+            &[&"%s"],
+        ),
+        multiplayer_details: i18n::t("oneclient.discord.presence.multiplayer_details").to_owned(),
         idle_state: i18n::t("oneclient.discord.presence.idle_state").to_owned(),
         website_button: i18n::t("oneclient.discord.presence.website_button").to_owned(),
     });

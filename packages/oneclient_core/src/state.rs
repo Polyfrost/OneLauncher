@@ -93,6 +93,7 @@ impl LauncherState {
             services.events.clone(),
         );
         let discord = DiscordRpc::spawn(settings.discord_enabled);
+        discord.set_show_server(settings.discord_show_server);
 
         let clusters = ClusterManager::new(services.db.clone());
 

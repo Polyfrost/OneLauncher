@@ -2719,6 +2719,7 @@
   "oneclient.tray.menu_bar.get_help": "Get Help",
   "oneclient.tray.menu_bar.help": "Help",
   "oneclient.tray.menu_bar.report_issue": "Report an Issue...",
+  "oneclient.tray.menu_bar.view": "View",
   "oneclient.tray.open": "Open OneClient",
   "oneclient.tray.play_last": "Play last version",
   "oneclient.tray.quit": "Quit OneClient",

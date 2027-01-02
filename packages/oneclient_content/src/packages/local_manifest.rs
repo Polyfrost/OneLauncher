@@ -8,7 +8,7 @@ use oneclient_cluster::pack_meta::PACK_META;
 use oneclient_common::domain::{ContentType, GameLoader};
 use serde::Deserialize;
 
-use crate::packages::mod_version::{Predicate, Version};
+use crate::packages::mod_version::{Predicate, Version, fabric_range, maven_range};
 
 const MAX_DESCRIPTION: usize = 600;
 const MAX_DESCRIPTION_WINDOW: usize = MAX_DESCRIPTION * 8;
@@ -254,14 +254,9 @@ pub async fn read_jar_bundled_mod_ids(jar: &Path) -> Vec<JarModId> {
 fn parse_mod(manifest: &str, text: &str) -> Option<JarModId> {
     let (id, version, minecraft) = match manifest {
         NEOFORGE | FORGE => {
-            let id = toml::from_str::<toml::Value>(text)
-                .ok()?
-                .get("mods")?
-                .get(0)?
-                .get("modId")?
-                .as_str()?
-                .to_owned();
-            (id, None, Vec::new())
+            let toml: toml::Value = toml::from_str(text).ok()?;
+            let id = toml.get("mods")?.get(0)?.get("modId")?.as_str()?.to_owned();
+            (id, None, forge_minecraft(&toml).unwrap_or_default())
         }
         _ => {
             let json: serde_json::Value = serde_json::from_str(text).ok()?;
@@ -277,11 +272,12 @@ fn parse_mod(manifest: &str, text: &str) -> Option<JarModId> {
             let version = (manifest == FABRIC)
                 .then(|| json.pointer("/version")?.as_str().map(str::to_owned))
                 .flatten();
-            let minecraft = (manifest == FABRIC)
-                .then(|| json.pointer("/depends/minecraft").map(fabric_range))
-                .flatten()
-                .unwrap_or_default();
-            (id, version, minecraft)
+            let minecraft = match manifest {
+                FABRIC => json.pointer("/depends/minecraft").map(fabric_range),
+                QUILT => quilt_minecraft(&json),
+                _ => None,
+            };
+            (id, version, minecraft.unwrap_or_default())
         }
     };
 
@@ -292,17 +288,30 @@ fn parse_mod(manifest: &str, text: &str) -> Option<JarModId> {
     })
 }
 
-fn fabric_range(spec: &serde_json::Value) -> Vec<Predicate> {
-    let one = |range: &str| Predicate::parse(range).unwrap_or_else(Predicate::any);
-    match spec {
-        serde_json::Value::String(range) => vec![one(range)],
-        serde_json::Value::Array(ranges) => ranges
-            .iter()
-            .filter_map(serde_json::Value::as_str)
-            .map(one)
-            .collect(),
-        _ => Vec::new(),
-    }
+fn quilt_minecraft(json: &serde_json::Value) -> Option<Vec<Predicate>> {
+    let depends = json.pointer("/quilt_loader/depends")?.as_array()?;
+    let minecraft = depends.iter().find(|dep| {
+        dep.get("id").and_then(serde_json::Value::as_str) == Some("minecraft")
+            && dep.get("optional").and_then(serde_json::Value::as_bool) != Some(true)
+    })?;
+    minecraft.get("versions").map(fabric_range)
+}
+
+fn forge_minecraft(toml: &toml::Value) -> Option<Vec<Predicate>> {
+    let minecraft = toml
+        .get("dependencies")?
+        .as_table()?
+        .values()
+        .filter_map(toml::Value::as_array)
+        .flatten()
+        .find(|dep| dep.get("modId").and_then(toml::Value::as_str) == Some("minecraft"))?;
+    let required = match minecraft.get("type").and_then(toml::Value::as_str) {
+        Some(kind) => kind.eq_ignore_ascii_case("required"),
+        None => minecraft.get("mandatory").and_then(toml::Value::as_bool) != Some(false),
+    };
+    required
+        .then(|| minecraft.get("versionRange")?.as_str().map(maven_range))
+        .flatten()
 }
 
 fn is_placeholder_id(id: &str) -> bool {
@@ -1273,6 +1282,44 @@ credits="Thanks to everyone"
         assert!(!runs_on(r#"["1.21.9", "1.21.10"]"#, "1.21.11"));
         assert!(runs_on(r#"">=${mc}""#, "1.21.11"));
         assert!(runs_on(r#""~26.2""#, "26.3-snapshot-7"));
+    }
+
+    #[test]
+    fn forge_and_quilt_mods_run_on_the_minecraft_versions_they_depend_on() {
+        let forge = |manifest: &str, dependency: &str, mc_version: &str| {
+            let text = format!(
+                "[[mods]]\nmodId=\"jei\"\n[[dependencies.jei]]\nmodId=\"neoforge\"\n\
+                 versionRange=\"[99,)\"\n[[dependencies.jei]]\nmodId=\"minecraft\"\n{dependency}"
+            );
+            parse_mod(manifest, &text).unwrap().runs_on(mc_version)
+        };
+        let range = "type=\"required\"\nversionRange=\"[1.21.11,1.21.12)\"";
+        assert!(forge(NEOFORGE, range, "1.21.11"));
+        assert!(!forge(NEOFORGE, range, "1.21.1"));
+        let range = "mandatory=true\nversionRange=\"[1.20.1]\"";
+        assert!(forge(FORGE, range, "1.20.1"));
+        assert!(!forge(FORGE, range, "1.20.4"));
+        assert!(forge(
+            FORGE,
+            "mandatory=false\nversionRange=\"[1.20.1]\"",
+            "1.20.4"
+        ));
+        assert!(forge(NEOFORGE, "versionRange=\"1.21.1\"", "1.21.11"));
+
+        let quilt = |depends: &str, mc_version: &str| {
+            let text = format!(r#"{{"quilt_loader":{{"id":"qsl","depends":[{depends}]}}}}"#);
+            parse_mod(QUILT, &text).unwrap().runs_on(mc_version)
+        };
+        assert!(quilt(
+            r#"{"id":"minecraft","versions":"~1.20.1"}"#,
+            "1.20.4"
+        ));
+        assert!(!quilt(
+            r#"{"id":"minecraft","versions":["1.20.1"]}"#,
+            "1.20.4"
+        ));
+        assert!(quilt(r#"{"id":"minecraft","versions":[]}"#, "1.20.4"));
+        assert!(quilt(r#""minecraft""#, "1.20.4"));
     }
 
     #[test]

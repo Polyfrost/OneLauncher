@@ -9,8 +9,7 @@ use oneclient_common::domain::{ContentType, ProviderId};
 
 use crate::ctx::ContentCtx;
 use crate::error::ContentResult;
-use crate::packages::dependencies::artifact_path;
-use crate::packages::local_manifest::read_jar_mod_id;
+use crate::packages::minecraft_fit::MinecraftFit;
 use crate::packages::store::PackageStore;
 use crate::packages::types::LinkedArtifactInfo;
 
@@ -33,7 +32,7 @@ pub async fn reconcile_duplicate_activity(
         tracing::info!(
             cluster_id,
             %hash,
-            "resolving duplicate versions of a package to the newest live one"
+            "switching off a duplicate version of a package"
         );
 
         PackageStore::set_artifact_enabled_to(cluster_id, &hash, false, ctx).await?;
@@ -59,14 +58,12 @@ async fn unfit_duplicates(
     }
 
     let cluster = PackageStore::get_cluster(cluster_id, ctx).await?;
+    let fit = MinecraftFit::load(&cluster.folder_name, &cluster.mc_version).await;
     for info in linked
         .iter()
         .filter(|info| info.content_type == ContentType::Mod && contested.contains(&info.hash))
     {
-        if let Some(jar) = artifact_path(&info.hash, ctx).await
-            && let Some(id) = read_jar_mod_id(&jar).await
-            && !id.runs_on(&cluster.mc_version)
-        {
+        if !fit.allows_artifact(&info.hash, ctx).await {
             unfit.insert(info.hash.clone());
         }
     }

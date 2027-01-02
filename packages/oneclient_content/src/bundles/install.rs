@@ -21,6 +21,7 @@ use crate::ctx::ContentCtx;
 use crate::error::ContentError;
 use crate::error::ContentResult;
 use crate::packages::dependencies::artifact_path;
+use crate::packages::minecraft_fit::MinecraftFit;
 use crate::packages::read_jar_dependencies;
 use crate::packages::store::{
     CachedCopy, DownloadMeta, LiveSync, OldVersions, PackageStore, cached_copy, drop_unmanaged_mod,
@@ -937,7 +938,8 @@ pub(crate) async fn adopt_external_ids(
     Ok(())
 }
 
-/// Hashes of the user's own copies that `archives` ship a newer version of.
+/// Hashes of the user's own copies that `archives` ship a newer version of, or
+/// that don't run on the cluster's Minecraft version.
 /// They stay on until linking the replacement drops them, so a download that
 /// is late or fails never leaves the cluster without the mod
 ///
@@ -1015,6 +1017,11 @@ pub(crate) async fn outdated_user_copies(
     }
 
     let to_resolve: Vec<BundleFile> = shipped_by.iter().map(|(file, _)| (*file).clone()).collect();
+    if to_resolve.is_empty() {
+        return Ok(outdated);
+    }
+    let cluster = PackageStore::get_cluster(cluster_id, ctx).await?;
+    let fit = MinecraftFit::load(&cluster.folder_name, &cluster.mc_version).await;
     let batch = resolve_bundle_versions(&to_resolve, ctx).await;
     for (file, copies) in shipped_by {
         let BundleFileKind::Managed {
@@ -1054,10 +1061,13 @@ pub(crate) async fn outdated_user_copies(
                         && info.version_id.as_ref() == Some(&shipped.version_id)))
         });
         for copy in copies {
-            if switched_off || !ships_newer(&shipped, copy) {
-                kept.insert(copy.hash.clone());
-            } else {
+            let replaced = !switched_off
+                && copy.version_id.as_ref() != Some(&shipped.version_id)
+                && (ships_newer(&shipped, copy) || !fit.allows_artifact(&copy.hash, ctx).await);
+            if replaced {
                 outdated.insert(copy.hash.clone());
+            } else {
+                kept.insert(copy.hash.clone());
             }
         }
     }

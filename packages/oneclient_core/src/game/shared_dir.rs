@@ -19,6 +19,7 @@ use oneclient_content::bundles::{BundlesManager, hidden_bundle_hashes};
 use oneclient_content::packages::PackageStore;
 use oneclient_content::packages::fabric_version;
 use oneclient_content::packages::local_manifest::JarModId;
+use oneclient_content::packages::minecraft_fit::{FABRIC_DEP_OVERRIDES, MinecraftFit};
 use oneclient_content::packages::store::manifest::{
     self, FileStamp, ManifestEntry, MaterializedManifest,
 };
@@ -36,7 +37,6 @@ fn swap_types(mods_in_cluster: bool) -> &'static [ContentType] {
     if mods_in_cluster { &[] } else { &SWAP_TYPES }
 }
 
-const FABRIC_DEP_OVERRIDES: &str = "config/fabric_loader_dependencies.json";
 
 struct Desired {
     content_type: ContentType,
@@ -2129,7 +2129,7 @@ async fn skip_shadowed_bundle_mods(
     let shadowed = shadowed_bundle_hashes(
         &bundle_hashes(services, cluster.id).await,
         matches!(cluster.mc_loader, GameLoader::Fabric | GameLoader::Ornithe),
-        &cluster.mc_version,
+        &MinecraftFit::load(&cluster.folder_name, &cluster.mc_version).await,
         &mods,
     )
     .await
@@ -2280,7 +2280,9 @@ pub async fn shadowed_bundle_mods(state: &LauncherState, cluster_id: i64) -> Dup
     let loader_picks_newer = GameLoader::from_repr(cluster.mc_loader as u8)
         .is_some_and(|loader| matches!(loader, GameLoader::Fabric | GameLoader::Ornithe));
 
-    shadowed_bundle_hashes(&bundled, loader_picks_newer, &cluster.mc_version, &mods).await
+    let fit = MinecraftFit::load(&cluster.folder_name, &cluster.mc_version).await;
+
+    shadowed_bundle_hashes(&bundled, loader_picks_newer, &fit, &mods).await
 }
 
 async fn bundle_hashes(services: &LauncherServices, cluster_id: i64) -> HashSet<String> {
@@ -2296,7 +2298,7 @@ async fn bundle_hashes(services: &LauncherServices, cluster_id: i64) -> HashSet<
 async fn shadowed_bundle_hashes(
     bundled: &HashSet<String>,
     loader_picks_newer: bool,
-    mc_version: &str,
+    fit: &MinecraftFit,
     mods: &[(String, PathBuf)],
 ) -> DuplicateMods {
     if bundled.is_empty() {
@@ -2322,7 +2324,7 @@ async fn shadowed_bundle_hashes(
         }
     }
 
-    shadowed_bundle_copies(&copies, loader_picks_newer, mc_version)
+    shadowed_bundle_copies(&copies, loader_picks_newer, fit)
 }
 
 async fn cached_mod_id(hash: &str, jar: &Path) -> Option<JarModId> {
@@ -2367,7 +2369,7 @@ pub struct DuplicateMods {
 fn shadowed_bundle_copies(
     mods: &[ModCopy],
     loader_picks_newer: bool,
-    mc_version: &str,
+    fit: &MinecraftFit,
 ) -> DuplicateMods {
     let mut duplicates = DuplicateMods::default();
 
@@ -2386,11 +2388,7 @@ fn shadowed_bundle_copies(
         }
 
         let user_hashes = users.iter().map(|(hash, _)| (*hash).to_owned());
-        if loader_picks_newer
-            && users
-                .iter()
-                .all(|(_, user)| loses_to(user, bundle, mc_version))
-        {
+        if loader_picks_newer && users.iter().all(|(_, user)| loses_to(user, bundle, fit)) {
             duplicates.outranked.extend(user_hashes.clone());
             duplicates
                 .copies
@@ -2410,8 +2408,8 @@ fn shadowed_bundle_copies(
     duplicates
 }
 
-fn loses_to(user: &JarModId, bundle: &JarModId, mc_version: &str) -> bool {
-    match (user.runs_on(mc_version), bundle.runs_on(mc_version)) {
+fn loses_to(user: &JarModId, bundle: &JarModId, fit: &MinecraftFit) -> bool {
+    match (fit.allows(user), fit.allows(bundle)) {
         (true, false) => false,
         (false, true) => true,
         _ => is_older(user, bundle),
@@ -4670,7 +4668,7 @@ mod tests {
                 copy("user-unreadable", false, None),
             ],
             true,
-            "1.21.11",
+            &MinecraftFit::default(),
         );
 
         assert_eq!(
@@ -4687,7 +4685,7 @@ mod tests {
             versioned("bundle-iris", true, "iris", Some("1.9.0")),
             versioned("user-iris", false, "iris", Some("1.9.0")),
         ];
-        let duplicates = shadowed_bundle_copies(&versioned_copies, true, "1.21.11");
+        let duplicates = shadowed_bundle_copies(&versioned_copies, true, &MinecraftFit::default());
 
         assert_eq!(
             duplicates.shadowed,
@@ -4695,7 +4693,7 @@ mod tests {
         );
         assert_eq!(duplicates.outranked, HashSet::from(["user-api".to_owned()]));
 
-        let duplicates = shadowed_bundle_copies(&versioned_copies, false, "1.21.11");
+        let duplicates = shadowed_bundle_copies(&versioned_copies, false, &MinecraftFit::default());
 
         assert_eq!(
             duplicates.shadowed,

@@ -5536,3 +5536,69 @@ async fn a_newer_copy_for_another_minecraft_version_does_not_replace_the_bundled
         .unwrap();
     assert_eq!(switched_off, vec![added]);
 }
+
+#[tokio::test]
+async fn a_newer_copy_for_another_minecraft_version_gives_way_to_the_bundles_copy() {
+    let (mine, shipped) = install_over_a_copy_for_another_minecraft_version(28000, None).await;
+    assert_eq!(mine, None);
+    assert_eq!(shipped, Some(true));
+}
+
+#[tokio::test]
+async fn a_copy_with_its_minecraft_dependency_overridden_stays() {
+    let overrides = r#"{"version":1,"overrides":{"lithium":{"-depends":{"minecraft":"IGNORED"}}}}"#;
+    let (mine, shipped) =
+        install_over_a_copy_for_another_minecraft_version(29000, Some(overrides)).await;
+    assert_eq!(mine, Some(true));
+    assert_eq!(shipped, None);
+}
+
+async fn install_over_a_copy_for_another_minecraft_version(
+    first_cluster: i64,
+    overrides: Option<&str>,
+) -> (Option<bool>, Option<bool>) {
+    let state = oneclient_core::dev::ephemeral_state().await.unwrap();
+    let shipped = cache_lithium(&state, "oldlithium", "2020-01-01T00:00:00Z").await;
+    let file = lithium_file("oldlithium", &shipped);
+    seed_bundle_with_pack(&state, manifest(vec![managed_file(true), file])).await;
+    clusters_numbered_from(&state, first_cluster).await;
+    let cluster_id = cluster_with_tracked_mod(&state).await;
+    let cluster = state.clusters.get(cluster_id).await.unwrap();
+    let config = cluster.dir().unwrap().join("config");
+    std::fs::create_dir_all(&config).unwrap();
+    if let Some(overrides) = overrides {
+        std::fs::write(config.join("fabric_loader_dependencies.json"), overrides).unwrap();
+    }
+
+    let source = config.join(format!("lithium-{first_cluster}.jar"));
+    let json = format!(
+        r#"{{"schemaVersion":1,"id":"lithium","version":"{first_cluster}","depends":{{"minecraft":"~26.1-"}}}}"#
+    );
+    common::write_archive(&source, vec![("fabric.mod.json", json.into_bytes())]).await;
+    let ctx = state.services.content();
+    let mine = PackageStore::import_local_file(&source, None, ContentType::Mod, cluster_id, &ctx)
+        .await
+        .unwrap()
+        .hash;
+    artifact_dao::upsert_provider_release(
+        &state.services.db,
+        ProviderId::Modrinth as i64,
+        "lithium",
+        "newlithium",
+        &mine,
+        "Lithium",
+        "newlithium",
+        Some("2024-01-01T00:00:00Z"),
+        "[]",
+        "[]",
+    )
+    .await
+    .unwrap();
+
+    apply_and_install(&state, cluster_id).await;
+
+    (
+        enabled_link(&state, cluster_id, &mine).await,
+        enabled_link(&state, cluster_id, &shipped).await,
+    )
+}

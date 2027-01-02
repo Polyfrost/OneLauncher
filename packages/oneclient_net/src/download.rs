@@ -438,6 +438,7 @@ async fn download_part(
     let mut first = first;
     let mut reconnects = 0u32;
     let mut drops = 0u32;
+    let mut range_served = false;
     let mut last_report = Instant::now();
     while got < wanted {
         let response = match first.take() {
@@ -456,6 +457,17 @@ async fn download_part(
                         tokio::time::sleep(part_resume_delay(drops)).await;
                         continue;
                     }
+                    Err(RequestError::ReqwestError(err))
+                        if !range_served && worth_resuming(&err) =>
+                    {
+                        return Err(RequestError::IncompleteBody {
+                            source_desc: format!(
+                                "{url} (range {start}-{end} never answered: {err})"
+                            ),
+                            expected: wanted,
+                            actual: got,
+                        });
+                    }
                     Err(err) => return Err(err),
                 };
                 if !serves_range(&response, start + got, length) {
@@ -469,6 +481,7 @@ async fn download_part(
                         actual: got,
                     });
                 }
+                range_served = true;
                 response
             }
         };
@@ -724,7 +737,8 @@ mod tests {
     #[tokio::test]
     async fn a_last_attempt_after_dropped_probes_still_resumes() {
         const DROP_AFTER: usize = 2 * 1024 * 1024;
-        const FAILED_PROBES: usize = 4;
+        let failed_probes =
+            (MAX_DOWNLOAD_ATTEMPTS as usize - 1) * (1 + RequestOptions::default().max_retries);
         let body: Arc<Vec<u8>> = Arc::new(
             (0..RANGED_MIN_SIZE as usize + 12345)
                 .map(|i| (i % 251) as u8)
@@ -764,7 +778,7 @@ mod tests {
                             }
                         }
                         if range.is_none()
-                            && probes.fetch_add(1, Ordering::Relaxed) < FAILED_PROBES
+                            && probes.fetch_add(1, Ordering::Relaxed) < failed_probes
                         {
                             return;
                         }
@@ -1249,7 +1263,7 @@ mod tests {
         assert!(worth_resuming(&err), "{err:?}");
     }
 
-    async fn serve_ignoring_ranges(body: Arc<Vec<u8>>) -> String {
+    async fn serve_without_ranges(body: Arc<Vec<u8>>, drop_ranged: bool) -> String {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         tokio::spawn(async move {
@@ -1257,6 +1271,7 @@ mod tests {
                 let body = body.clone();
                 tokio::spawn(async move {
                     let mut reader = BufReader::new(socket);
+                    let mut ranged = false;
                     loop {
                         let mut line = String::new();
                         if reader.read_line(&mut line).await.unwrap_or(0) == 0 {
@@ -1265,6 +1280,10 @@ mod tests {
                         if line.trim_end().is_empty() {
                             break;
                         }
+                        ranged |= line.to_ascii_lowercase().starts_with("range:");
+                    }
+                    if ranged && drop_ranged {
+                        return;
                     }
                     let head = format!(
                         "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nAccept-Ranges: bytes\r\nConnection: close\r\n\r\n",
@@ -1286,13 +1305,40 @@ mod tests {
                 .map(|i| (i % 251) as u8)
                 .collect(),
         );
-        let url = serve_ignoring_ranges(body.clone()).await;
+        let url = serve_without_ranges(body.clone(), false).await;
 
         let client = RequestClient::new(crate::config::NetConfig::default()).unwrap();
         let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
         let events = EventBus::new(tx);
         let dest =
             std::env::temp_dir().join(format!("oneclient-no-ranges-{}.jar", std::process::id()));
+        let expected = Checksum::sha1(polyio::sha1_bytes(&body));
+
+        let result =
+            download_verified(&client, &events, &url, &dest, Some(&expected), 0, None).await;
+
+        let written = tokio::fs::read(&dest).await;
+        let _ = tokio::fs::remove_file(&dest).await;
+        result.unwrap();
+        assert!(written.unwrap() == *body);
+    }
+
+    #[tokio::test]
+    async fn a_network_that_drops_range_requests_still_gets_the_file_in_one_piece() {
+        let body: Arc<Vec<u8>> = Arc::new(
+            (0..RANGED_MIN_SIZE as usize + 12345)
+                .map(|i| (i % 251) as u8)
+                .collect(),
+        );
+        let url = serve_without_ranges(body.clone(), true).await;
+
+        let client = RequestClient::new(crate::config::NetConfig::default()).unwrap();
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let events = EventBus::new(tx);
+        let dest = std::env::temp_dir().join(format!(
+            "oneclient-dropped-ranges-{}.jar",
+            std::process::id()
+        ));
         let expected = Checksum::sha1(polyio::sha1_bytes(&body));
 
         let result =

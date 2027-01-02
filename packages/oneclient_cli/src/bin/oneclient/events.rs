@@ -5,6 +5,7 @@ use indicatif::{MultiProgress, ProgressBar, ProgressStyle};
 use oneclient_events::{
     Answer, ChoiceInput, CrashModAction, CrashModIssueKind, CrashRemedy, Event, EventReceiver,
     GameCrash, GameEvent, GroupedProgressEvent, Level, Notification, ProgressEvent, PromptRequest,
+    Signal,
 };
 use uuid::Uuid;
 
@@ -180,6 +181,10 @@ pub fn spawn(mut events: EventReceiver) {
                     say(format!("{} {message}", console::style("error:").red()));
                 }
                 Event::Game(GameEvent::Crashed(crash)) => say(crash_report(&crash)),
+                Event::Signal(Signal::DiscordAccessDenied) => say(format!(
+                    "{} Discord seems to be running as administrator, so OneClient can't show your activity. Fully quit Discord, then open it normally.",
+                    console::style("warning:").yellow()
+                )),
                 Event::Game(_) | Event::Signal(_) | Event::Chat(_) => {}
             }
         }

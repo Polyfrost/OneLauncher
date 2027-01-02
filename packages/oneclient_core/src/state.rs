@@ -92,7 +92,10 @@ impl LauncherState {
             services.requester.clone(),
             services.events.clone(),
         );
-        let discord = DiscordRpc::spawn(settings.discord_enabled);
+        let discord_events = services.events.clone();
+        let discord = DiscordRpc::spawn(settings.discord_enabled, move || {
+            discord_events.signal(oneclient_events::Signal::DiscordAccessDenied);
+        });
 
         let clusters = ClusterManager::new(services.db.clone());
 

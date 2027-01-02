@@ -7,7 +7,7 @@ fn main() {
         .with_max_level(tracing::Level::DEBUG)
         .init();
 
-    let rpc = DiscordRpc::spawn(true);
+    let rpc = DiscordRpc::spawn(true, || println!("Discord refused access"));
 
     println!("idle presence for 10s...");
     std::thread::sleep(Duration::from_secs(10));

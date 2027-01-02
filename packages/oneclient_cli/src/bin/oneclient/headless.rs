@@ -5,6 +5,7 @@ use oneclient_cli::ipc::{self, Incoming, Listener};
 use oneclient_cli::{Command, Host, Output, Reply};
 use oneclient_common::paths;
 use oneclient_core::LauncherState;
+use tokio::task::JoinHandle;
 
 use crate::{events, term};
 
@@ -33,8 +34,8 @@ pub async fn run(listener: Option<Listener>, command: Command) -> i32 {
         return 1;
     }
 
-    let state = match start().await {
-        Ok(state) => state,
+    let (state, recovery) = match start().await {
+        Ok(started) => started,
         Err(err) => {
             eprintln!("{} {err:#}", console::style("error:").red());
             return 1;
@@ -52,6 +53,11 @@ pub async fn run(listener: Option<Listener>, command: Command) -> i32 {
     ));
 
     let code = print(replies).await;
+    if let Some(recovery) = recovery {
+        let _ = recovery.await;
+    }
+    // A crash repair holds the slot while it downloads Java
+    drop(state.games.launch_slot().await);
     ipc::release().await;
     ipc::settle().await;
     oneclient_core::shutdown(&state).await;
@@ -83,7 +89,7 @@ async fn locate() -> anyhow::Result<()> {
     Ok(())
 }
 
-async fn start() -> anyhow::Result<Arc<LauncherState>> {
+async fn start() -> anyhow::Result<(Arc<LauncherState>, Option<JoinHandle<()>>)> {
     locate().await?;
 
     let (bus, receiver) = oneclient_events::EventBus::channel();
@@ -92,8 +98,8 @@ async fn start() -> anyhow::Result<Arc<LauncherState>> {
     let state = LauncherState::new(bus).await.map_err(|err| {
         anyhow::anyhow!("{err:#}, if the database is damaged try `oneclient recovery restore`")
     })?;
-    oneclient_core::game::recover_sessions(&state).await;
-    Ok(state)
+    let recovery = oneclient_core::game::recover_sessions(&state).await;
+    Ok((state, recovery))
 }
 
 fn serve(state: Arc<LauncherState>) {

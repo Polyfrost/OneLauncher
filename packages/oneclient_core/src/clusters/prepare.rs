@@ -9,14 +9,15 @@ use crate::game::{
     self, download_minecraft, download_version_info, get_loader_version, resolve_minecraft_version,
 };
 use crate::state::{LauncherServices, LauncherState};
-use crate::{GameError, LauncherResult};
+use crate::{GameError, LauncherError, LauncherResult};
 use oneclient_cluster::Cluster;
 use oneclient_cluster::ClusterError;
 use oneclient_cluster::ClusterStage;
 use oneclient_common::paths;
 use oneclient_events::GroupedProgressSession;
-use oneclient_java::JavaRuntime;
+use oneclient_java::{JavaRuntime, MissingJavaFile};
 use oneclient_mc::MetadataStore;
+use polyio::IOError;
 
 #[tracing::instrument(skip(state, shared_progress))]
 pub async fn prepare_cluster_locked(
@@ -361,9 +362,31 @@ async fn install_cluster(
     )
     .await?;
 
-    run_forge_processors(cluster, &mut version_info, &java).await?;
+    if let Err(err) = run_forge_processors(cluster, &mut version_info, &java).await {
+        let missing = state.java.missing_file(&java.absolute_path).await;
+        return Err(processor_error(err, &java, missing.as_ref()));
+    }
 
     Ok(())
+}
+
+/// A damaged Java is reported as a missing file, which gets the cluster repaired
+fn processor_error(
+    err: LauncherError,
+    java: &JavaRuntime,
+    missing: Option<&MissingJavaFile>,
+) -> LauncherError {
+    let Some(missing) = missing else {
+        return err;
+    };
+    IOError::PathIOError {
+        source: std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            format!("Java {} is missing {}: {err}", java.major, missing.name()),
+        ),
+        path: java.absolute_path.clone(),
+    }
+    .into()
 }
 
 #[tracing::instrument(level = "debug", skip(cluster, version_info, java), fields(cluster_id = cluster.id))]
@@ -465,4 +488,28 @@ async fn run_forge_processors(
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use oneclient_java::JavaVendor;
+
+    #[test]
+    fn a_processor_failing_on_a_damaged_java_gets_the_cluster_repaired() {
+        let java = JavaRuntime {
+            absolute_path: "java".into(),
+            major: 21,
+            version: "21.0.12".into(),
+            vendor: JavaVendor::Mojang,
+            os_arch: "x64".into(),
+            is_jdk: false,
+            probe_version: 0,
+        };
+        let failed = || GameError::ProcessorFailed("exit code 1".into()).into();
+        let missing = MissingJavaFile::Library("net".into());
+
+        assert!(processor_error(failed(), &java, Some(&missing)).indicates_missing_files());
+        assert!(!processor_error(failed(), &java, None).indicates_missing_files());
+    }
 }

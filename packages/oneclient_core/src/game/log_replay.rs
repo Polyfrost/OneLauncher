@@ -6,6 +6,9 @@ use std::io::BufRead;
 
 use chrono::{DateTime, Local, LocalResult, NaiveDate, NaiveDateTime, NaiveTime, TimeZone, Utc};
 
+use oneclient_java::MissingJavaFile;
+
+use super::diagnosis::missing_java_file;
 use super::session::{ServerJoin, parse_server_join};
 
 /// A backwards jump larger than this means the clock wrapped past midnight
@@ -108,6 +111,7 @@ pub(crate) struct LogReplay {
     pub last_activity: Option<DateTime<Utc>>,
     pub stopped_at: Option<DateTime<Utc>>,
     pub servers: Vec<ServerSpan>,
+    pub missing_java_file: Option<MissingJavaFile>,
 }
 
 pub(crate) fn replay(mut reader: impl BufRead, started_at: DateTime<Utc>) -> LogReplay {
@@ -129,6 +133,10 @@ pub(crate) fn replay(mut reader: impl BufRead, started_at: DateTime<Utc>) -> Log
         if let Some(time) = parse_log_time(line) {
             now = clock.absolute(time);
             out.last_activity = Some(now);
+        }
+
+        if out.missing_java_file.is_none() {
+            out.missing_java_file = missing_java_file(line);
         }
 
         if let Some(ServerJoin { host, port }) = parse_server_join(line) {

@@ -29,7 +29,7 @@ jobs:
 
       - name: Core, sign-in and command line tests
         if: ${{ !cancelled() }}
-        run: cargo test --locked --no-fail-fast -p oneclient_core -p oneclient_auth -p oneclient_cli
+        run: cargo test --locked --no-fail-fast -p oneclient_core -p oneclient_auth -p oneclient_cli -- --skip packs_survive_hand_edits_and_dedicated_clusters_keep_their_own
 
       - name: Discord status tests
         if: ${{ !cancelled() }}

@@ -124,12 +124,9 @@ pub async fn reset_cluster(
             GLOBAL_TYPES.iter().map(|kind| *kind as i64).collect()
         };
         cluster_dao::reset_content_state(&state.services.db, cluster_id, &kept_types).await?;
-        flag_dao::clear(
-            &state.services.db,
-            cluster_id,
-            ClusterFlag::BundleJavaOverride,
-        )
-        .await?;
+        for flag in [ClusterFlag::BundleJavaOverride, ClusterFlag::BundleJavaPath] {
+            flag_dao::clear(&state.services.db, cluster_id, flag).await?;
+        }
 
         let global = state.settings.read().global_game_settings.clone();
         state

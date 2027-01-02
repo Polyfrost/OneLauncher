@@ -305,6 +305,15 @@ impl Actions {
         }
     }
 
+    pub fn skip_native_java(&self) {
+        if self
+            .mutate_settings(|settings| settings.skip_native_java = true)
+            .is_some()
+        {
+            self.persist();
+        }
+    }
+
     pub fn reset_onboarding(&self) {
         if self
             .mutate_settings(|settings| {

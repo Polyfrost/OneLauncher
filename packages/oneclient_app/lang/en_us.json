@@ -2182,7 +2182,7 @@
   "oneclient.microsoft_java.offer.proceed": "Proceed",
   "oneclient.microsoft_java.offer.title": "Microsoft Java runtime",
   "oneclient.microsoft_java.offer.title_emulated": "Faster Java available",
-  "oneclient.microsoft_java.switched.automatic": "This instance is back on Automatic and will use a Java made for your processor from its next launch.",
+  "oneclient.microsoft_java.switched.automatic": "This instance is back on Automatic and will use a Java made for your processor from now on. It may be downloaded first.",
   "oneclient.microsoft_java.switched.immediate": "This instance is back on Automatic and will run on the optimized Microsoft %s JDK from now on.",
   "oneclient.microsoft_java.switched.next_launch": "This instance is back on Automatic and will pick the optimized Microsoft %s JDK from its next launch.",
   "oneclient.microsoft_java.switched.title": "Java switched",

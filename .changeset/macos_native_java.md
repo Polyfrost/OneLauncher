@@ -2,4 +2,4 @@
 default: patch
 ---
 
-# Fixed Apple silicon Macs running the game through Rosetta when only an Intel Java was found
+# Fixed Apple silicon Macs and Windows on ARM running the game through emulation when only an Intel Java was found

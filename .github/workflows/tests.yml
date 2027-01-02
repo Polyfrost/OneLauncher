@@ -27,9 +27,9 @@ jobs:
       - name: Content, database and network tests
         run: cargo test --locked --no-fail-fast -p oneclient_content -p oneclient_db -p oneclient_net
 
-      - name: Bundle update and full disk tests
+      - name: Core, sign-in, Minecraft and command line tests
         if: ${{ !cancelled() }}
-        run: cargo test --locked --no-fail-fast -p oneclient_core --test bundle_updates --test full_disk
+        run: cargo test --locked --no-fail-fast -p oneclient_core -p oneclient_auth -p oneclient_mc -p oneclient_cli
 
       - name: Discord status tests
         if: ${{ !cancelled() }}
@@ -38,3 +38,42 @@ jobs:
       - name: Java and file tests
         if: ${{ !cancelled() }}
         run: cargo test --locked --no-fail-fast -p oneclient_java -p polyio
+
+  app:
+    runs-on: ubuntu-22.04
+    env:
+      CARGO_PROFILE_DEV_DEBUG: '0'
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Setup Rust
+        uses: ./.github/actions/setup-rust
+        with:
+          restore-cache: false
+
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential cmake pkg-config clang python3 \
+            libfontconfig-dev libfreetype-dev \
+            libgl1-mesa-dev libx11-dev libxcursor-dev libxi-dev libxrandr-dev \
+            libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libdbus-1-dev libudev-dev
+
+      - name: App tests
+        run: cargo test --locked --no-fail-fast -p oneclient_app
+
+  windows:
+    runs-on: windows-latest
+    env:
+      CARGO_PROFILE_DEV_DEBUG: '0'
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Setup Rust
+        uses: ./.github/actions/setup-rust
+        with:
+          restore-cache: false
+
+      - name: Discord, Java and network tests
+        run: cargo test --locked --no-fail-fast -p oneclient_discord -p oneclient_java -p oneclient_net

@@ -142,7 +142,7 @@ pub fn follow_game(
     launched: &HashSet<i64>,
     previous: Option<i64>,
 ) -> Option<i64> {
-    let (current, any, launching, behaviour) = {
+    let (current, any, held_open, behaviour) = {
         let state = station.peek();
         (
             state
@@ -151,14 +151,14 @@ pub fn follow_game(
                 .filter(|id| launched.contains(id))
                 .min(),
             state.game.running_clusters().next().is_some(),
-            state.game.any_launching(),
+            state.game.holds_launcher_open(),
             state.settings.settings.launch_behaviour,
         )
     };
 
     tray::set_game_running(any);
 
-    if behaviour == LaunchBehaviour::CloseLauncher && current.is_some() && launching {
+    if behaviour == LaunchBehaviour::CloseLauncher && current.is_some() && held_open {
         return previous;
     }
 

@@ -164,6 +164,15 @@ fn an_oversized_instance_is_described_in_megabytes() {
         error.to_string(),
         "This instance is 240.8 MB, over the 50.0 MB limit for sharing."
     );
+
+    let error = SharingError::TooLarge {
+        size: MAX_SHARE_BYTES + 1,
+        limit: MAX_SHARE_BYTES,
+    };
+    assert_eq!(
+        error.to_string(),
+        "This instance is 50.1 MB, over the 50.0 MB limit for sharing."
+    );
 }
 
 #[tokio::test]

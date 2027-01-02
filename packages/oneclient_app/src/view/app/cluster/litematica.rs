@@ -1,4 +1,5 @@
 use std::path::PathBuf;
+use std::rc::Rc;
 
 use freya::prelude::*;
 use oneclient_core::{LinkedArtifactInfo, SchematicInfo};
@@ -10,12 +11,15 @@ use crate::hooks::{
     use_cluster, use_cluster_schematics, use_dispatch, use_schematic_folder_watch,
 };
 use crate::i18n::t;
-use crate::layout::cluster_content;
+use crate::layout::{ClusterShell, cluster_content};
 use crate::theme::{colors, rounded, text_size};
 use crate::ui::{border_all_color, fmt_date};
 use crate::utils::format_size;
 
 use super::cluster_not_found;
+
+const SCHEMATIC_ROW_H: f32 = 56.;
+const SCHEMATIC_ROW_SPACING: f32 = 6.;
 
 pub fn is_litematica(mods: &[LinkedArtifactInfo]) -> bool {
     mods.iter().any(|m| {
@@ -113,25 +117,14 @@ impl Component for ClusterLitematica {
                 )
                 .into_element()
         } else {
-            rect()
-                .vertical()
-                .width(Size::fill())
-                .spacing(6.)
-                .children(schematics.into_iter().map(|info| {
-                    let path = info.path.clone();
-                    let delete_path = info.path.clone();
-                    let delete_dispatch = dispatch.clone();
-                    SchematicRow {
-                        info,
-                        on_context: (move |(x, y)| menu.set(Some((x, y, path.clone())))).into(),
-                        on_delete: (move |()| {
-                            delete(delete_path.clone(), query, delete_dispatch.clone())
-                        })
-                        .into(),
-                    }
-                    .into_element()
-                }))
-                .into_element()
+            let row_dispatch = dispatch.clone();
+            schematic_list(
+                schematics.into(),
+                (move |(x, y, path)| menu.set(Some((x, y, path)))).into(),
+                (move |path| delete(path, query, row_dispatch.clone())).into(),
+            )
+            .initial_viewport(ClusterShell::workspace_pane_size())
+            .into_element()
         };
 
         let menu_dispatch = dispatch.clone();
@@ -196,17 +189,41 @@ impl Component for ClusterLitematica {
                                     ),
                             ),
                     )
-                    .child(
-                        ScrollArea::new()
-                            .width(Size::fill())
-                            .height(Size::flex(1.0))
-                            .scrollbar_gutter(true)
-                            .children(vec![content]),
-                    ),
+                    .child(content),
             )
             .maybe_child(menu_overlay)
             .into_element()
     }
+}
+
+fn schematic_list(
+    schematics: Rc<[SchematicInfo]>,
+    on_context: EventHandler<(f32, f32, PathBuf)>,
+    on_delete: EventHandler<PathBuf>,
+) -> ScrollArea {
+    ScrollArea::new()
+        .width(Size::fill())
+        .height(Size::flex(1.0))
+        .scrollbar_gutter(true)
+        .lazy(
+            schematics.len(),
+            SCHEMATIC_ROW_H,
+            SCHEMATIC_ROW_SPACING,
+            move |index| {
+                let info = schematics[index].clone();
+                let context_path = info.path.clone();
+                let delete_path = info.path.clone();
+                let on_context = on_context.clone();
+                let on_delete = on_delete.clone();
+                SchematicRow {
+                    info,
+                    on_context: (move |(x, y)| on_context.call((x, y, context_path.clone())))
+                        .into(),
+                    on_delete: (move |()| on_delete.call(delete_path.clone())).into(),
+                }
+                .into_element()
+            },
+        )
 }
 
 #[derive(PartialEq)]
@@ -232,6 +249,7 @@ impl Component for SchematicRow {
         rect()
             .horizontal()
             .width(Size::fill())
+            .height(Size::fill())
             .content(Content::Flex)
             .cross_align(Alignment::Center)
             .spacing(12.)
@@ -279,5 +297,38 @@ impl Component for SchematicRow {
                     .on_press(move |_| on_delete.call(()))
                     .child(Icon::new(IconType::Trash01).size(14.)),
             )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use freya_testing::prelude::*;
+
+    use super::*;
+
+    fn list() -> impl IntoElement {
+        let schematics = (0..500)
+            .map(|index| SchematicInfo {
+                name: format!("schematic {index}"),
+                folder: "builds".to_string(),
+                size_bytes: 1024,
+                modified: chrono::DateTime::UNIX_EPOCH,
+                path: PathBuf::from(format!("{index}.litematic")),
+            })
+            .collect();
+
+        schematic_list(schematics, (|_| {}).into(), (|_| {}).into()).height(Size::px(400.))
+    }
+
+    #[test]
+    fn only_visible_schematics_are_mounted() {
+        let mut test = launch_test(list);
+        test.sync_and_update();
+
+        let mounted = test.find_many(|_, element| {
+            Label::try_downcast(element).filter(|label| label.text.starts_with("schematic "))
+        });
+
+        assert!((7..30).contains(&mounted.len()), "{}", mounted.len());
     }
 }

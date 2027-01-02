@@ -74,10 +74,7 @@ impl HostTarget {
     /// Liberica takes architecture and bitness as separate query parameters
     #[must_use]
     pub const fn bitness(self) -> &'static str {
-        match self.arch {
-            HostArch::X86 | HostArch::Arm => "32",
-            HostArch::X86_64 | HostArch::Aarch64 => "64",
-        }
+        if self.arch.is_64_bit() { "64" } else { "32" }
     }
 
     #[must_use]
@@ -103,6 +100,11 @@ impl HostTarget {
 }
 
 impl HostArch {
+    #[must_use]
+    pub const fn is_64_bit(self) -> bool {
+        matches!(self, Self::X86_64 | Self::Aarch64)
+    }
+
     #[must_use]
     pub const fn os_arch(self) -> &'static str {
         match self {
@@ -130,15 +132,23 @@ pub fn runs_natively(os_arch: &str) -> bool {
     HostArch::from_os_arch(os_arch).is_none_or(|arch| arch == HostTarget::native().arch)
 }
 
-/// A native-arch Java cannot load the game's emulated-only natives. Any other
-/// runtime runs it, so an explicit pin is honored and the native preference
-/// stays with auto selection
+/// A native-arch Java cannot load the game's emulated-only natives and a 32-bit
+/// one on a 64-bit host cannot reserve the default heap. Any other runtime runs
+/// it, so an explicit pin is honored and the native preference stays with auto
+/// selection
 #[must_use]
 pub fn wrong_arch_for_game(os_arch: &str, native_ok: bool) -> bool {
     let native = HostTarget::native();
-    !native_ok
-        && native.arch != HostTarget::fallback_arch()
-        && HostArch::from_os_arch(os_arch) == Some(native.arch)
+    too_narrow_for_host(os_arch)
+        || !native_ok
+            && native.arch != HostTarget::fallback_arch()
+            && HostArch::from_os_arch(os_arch) == Some(native.arch)
+}
+
+#[must_use]
+pub(crate) fn too_narrow_for_host(os_arch: &str) -> bool {
+    HostTarget::fallback_arch().is_64_bit()
+        && HostArch::from_os_arch(os_arch).is_some_and(|arch| !arch.is_64_bit())
 }
 
 const fn fallback_arch(built_for: HostTarget) -> HostArch {
@@ -596,6 +606,20 @@ mod tests {
         assert_eq!(HostArch::from_os_arch("aarch64"), Some(HostArch::Aarch64));
         assert_eq!(HostArch::from_os_arch("ppc64le"), None);
         assert!(runs_natively("ppc64le"));
+    }
+
+    #[test]
+    fn a_32_bit_java_cannot_run_the_game_on_a_64_bit_host() {
+        let host_is_64_bit = cfg!(target_pointer_width = "64");
+        for native_ok in [true, false] {
+            assert_eq!(wrong_arch_for_game("x86", native_ok), host_is_64_bit);
+            assert_eq!(wrong_arch_for_game("i386", native_ok), host_is_64_bit);
+        }
+        assert!(!wrong_arch_for_game(
+            HostTarget::fallback_arch().os_arch(),
+            true
+        ));
+        assert!(!wrong_arch_for_game("ppc64le", true));
     }
 
     #[test]

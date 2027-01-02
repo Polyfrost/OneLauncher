@@ -49,3 +49,11 @@ pub fn relative_cache_path(abs: &Path) -> ContentResult<String> {
 
     Ok(rel.to_string_lossy().replace('\\', "/"))
 }
+
+pub fn inside_cache(path: &Path) -> bool {
+    let Ok(cache) = paths::packages_cache_dir() else {
+        return false;
+    };
+    let cache = polyio::canonicalize(&cache).unwrap_or(cache);
+    polyio::canonicalize(path).is_ok_and(|target| target.starts_with(&cache))
+}

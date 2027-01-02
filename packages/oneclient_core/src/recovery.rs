@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use oneclient_db::DbPool;
@@ -16,7 +17,8 @@ use oneclient_common::domain::{ContentType, GameLoader, ProviderId};
 use oneclient_common::paths;
 use oneclient_common::version::parse_mc_version;
 use oneclient_content::packages::PackageStore;
-use polyio::sha1_file;
+use oneclient_content::packages::store::inside_cache;
+use polyio::{normalize_hash, sha1_file};
 
 const FILE_CONTENT_TYPES: [ContentType; 4] = [
     ContentType::Mod,
@@ -36,6 +38,16 @@ impl RecoveryReport {
     pub fn did_recover(&self) -> bool {
         self.adopted_clusters > 0
     }
+}
+
+type CacheIndex = HashMap<String, Vec<CachedFile>>;
+
+struct CachedFile {
+    content_type: ContentType,
+    provider: ProviderId,
+    project_id: String,
+    version_id: String,
+    path: PathBuf,
 }
 
 #[tracing::instrument(skip(state))]
@@ -61,10 +73,11 @@ pub async fn reconstruct_from_disk(state: &LauncherState) -> LauncherResult<Reco
         tracing::warn!("java rescan during recovery failed: {err:#}");
     }
 
-    report.indexed_artifacts = rebuild_artifact_cache(&state.services.db).await?;
+    let cache = scan_artifact_cache().await?;
+    report.indexed_artifacts = cache.values().map(Vec::len).sum();
 
     for folder in orphans {
-        match adopt_cluster(state, &folder, &mut report).await {
+        match adopt_cluster(state, &folder, &cache, &mut report).await {
             Ok(()) => {}
             Err(err) => {
                 tracing::warn!(folder = %folder, "failed to adopt cluster folder: {err:#}");
@@ -96,15 +109,13 @@ async fn orphan_cluster_folders(pool: &DbPool, clusters_dir: &Path) -> LauncherR
     Ok(orphans)
 }
 
-#[tracing::instrument(level = "debug", skip(pool))]
-async fn rebuild_artifact_cache(pool: &DbPool) -> LauncherResult<usize> {
+#[tracing::instrument(level = "debug")]
+async fn scan_artifact_cache() -> LauncherResult<CacheIndex> {
+    let mut cache = CacheIndex::new();
     let cache_root = paths::packages_cache_dir()?;
     if !cache_root.exists() {
-        return Ok(0);
+        return Ok(cache);
     }
-
-    let launcher_dir = paths::data_dir()?;
-    let mut indexed = 0;
 
     for content_name in list_dir_names(&cache_root).await? {
         let Some(content_type) = ContentType::from_folder_name(&content_name) else {
@@ -124,69 +135,59 @@ async fn rebuild_artifact_cache(pool: &DbPool) -> LauncherResult<usize> {
                 for version_id in list_dir_names(&project_dir).await? {
                     let version_dir = project_dir.join(&version_id);
 
-                    for file in list_files(&version_dir).await? {
-                        if let Err(err) = index_cache_file(
-                            pool,
-                            launcher_dir,
+                    for path in list_files(&version_dir, false).await? {
+                        let hash = match sha1_file(&path).await {
+                            Ok(hash) => normalize_hash(&hash),
+                            Err(err) => {
+                                tracing::warn!(path = %path.display(), "failed to index cached file: {err:#}");
+                                continue;
+                            }
+                        };
+                        cache.entry(hash).or_default().push(CachedFile {
                             content_type,
                             provider,
-                            &project_id,
-                            &version_id,
-                            &file,
-                        )
-                        .await
-                        {
-                            tracing::warn!(path = %file.display(), "failed to index cached file: {err:#}");
-                            continue;
-                        }
-                        indexed += 1;
+                            project_id: project_id.clone(),
+                            version_id: version_id.clone(),
+                            path,
+                        });
                     }
                 }
             }
         }
     }
 
-    Ok(indexed)
+    Ok(cache)
 }
 
-#[allow(clippy::too_many_arguments)]
-#[tracing::instrument(level = "debug", skip(pool, launcher_dir, file))]
-async fn index_cache_file(
-    pool: &DbPool,
-    launcher_dir: &Path,
-    content_type: ContentType,
-    provider: ProviderId,
-    project_id: &str,
-    version_id: &str,
-    file: &Path,
-) -> LauncherResult<()> {
-    let hash = sha1_file(file).await?;
-    let stored_path = relative_launcher_path(launcher_dir, file);
+#[tracing::instrument(level = "debug", skip(pool, file))]
+async fn index_cache_file(pool: &DbPool, hash: &str, file: &CachedFile) -> LauncherResult<()> {
+    let stored_path = relative_launcher_path(paths::data_dir()?, &file.path);
     let file_name = file
+        .path
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_default();
-    let size = polyio::stat(file).await.ok().map(|m| m.len() as i64);
+    let size = polyio::stat(&file.path).await.ok().map(|m| m.len() as i64);
 
     artifact_dao::insert_artifact(
         pool,
-        &hash,
-        content_type as i64,
+        hash,
+        file.content_type as i64,
         &stored_path,
         &file_name,
         size,
     )
     .await?;
 
-    if matches!(provider, ProviderId::Modrinth | ProviderId::CurseForge) {
+    if matches!(file.provider, ProviderId::Modrinth | ProviderId::CurseForge) {
         artifact_dao::upsert_provider_release(
             pool,
-            provider as i64,
-            project_id,
-            version_id,
-            &hash,
+            file.provider as i64,
+            &file.project_id,
+            &file.version_id,
+            hash,
             &file_name,
-            version_id,
+            &file.version_id,
             None,
             "[]",
             "[]",
@@ -197,10 +198,11 @@ async fn index_cache_file(
     Ok(())
 }
 
-#[tracing::instrument(level = "debug", skip(state, report))]
+#[tracing::instrument(level = "debug", skip(state, cache, report))]
 async fn adopt_cluster(
     state: &LauncherState,
     folder_name: &str,
+    cache: &CacheIndex,
     report: &mut RecoveryReport,
 ) -> LauncherResult<()> {
     let recorded = match oneclient_common::paths::cluster_dir(folder_name) {
@@ -291,17 +293,18 @@ async fn adopt_cluster(
         state.clusters.ensure_dedicated_marker(&cluster).await.ok();
     }
 
-    relink_cluster_files(state, row.id, folder_name, report).await?;
+    relink_cluster_files(state, row.id, folder_name, cache, report).await?;
     Ok(())
 }
 
 /// Files are taken into the artifact cache not indexed in place the cache is
 /// the only place content is materialized from so in-place rows break on tidy-up
-#[tracing::instrument(level = "debug", skip(state, report))]
+#[tracing::instrument(level = "debug", skip(state, cache, report))]
 async fn relink_cluster_files(
     state: &LauncherState,
     cluster_id: i64,
     folder_name: &str,
+    cache: &CacheIndex,
     report: &mut RecoveryReport,
 ) -> LauncherResult<()> {
     let pool = &state.services.db;
@@ -318,12 +321,21 @@ async fn relink_cluster_files(
             continue;
         }
 
-        let files = match list_files(&dir).await {
+        let moved = dangling_link_sources(&dir).await;
+
+        let files = match list_files(&dir, true).await {
             Ok(files) => files,
             Err(_) => continue,
         };
 
-        for file in files {
+        let sources = files
+            .into_iter()
+            .map(|file| (file.clone(), file))
+            .chain(moved);
+        for (file, source) in sources {
+            if is_link(&file).await && !inside_cache(&source) {
+                continue;
+            }
             let file_name = file
                 .file_name()
                 .map(|n| n.to_string_lossy().into_owned())
@@ -331,9 +343,22 @@ async fn relink_cluster_files(
             let enabled = !file_name.ends_with(".disabled");
             let base_name = file_name.trim_end_matches(".disabled").to_string();
 
+            let hash = match sha1_file(&source).await {
+                Ok(hash) => normalize_hash(&hash),
+                Err(err) => {
+                    tracing::warn!(path = %file.display(), "failed to adopt cluster file: {err:#}");
+                    continue;
+                }
+            };
+            for cached in cache.get(&hash).into_iter().flatten() {
+                if let Err(err) = index_cache_file(pool, &hash, cached).await {
+                    tracing::warn!(path = %cached.path.display(), "failed to index cached file: {err:#}");
+                }
+            }
+
             let row = match PackageStore::import_local_file(
-                &file,
-                None,
+                &source,
+                Some(&hash),
                 content_type,
                 cluster_id,
                 &content,
@@ -343,6 +368,7 @@ async fn relink_cluster_files(
                 Ok(row) => row,
                 Err(err) => {
                     tracing::warn!(path = %file.display(), "failed to adopt cluster file: {err:#}");
+                    artifact_dao::delete_artifact_if_unused(pool, &hash).await?;
                     continue;
                 }
             };
@@ -442,13 +468,17 @@ async fn orphan_instance_kind(folder_name: &str) -> Option<(ClusterKind, GameLoa
     let mods = paths::cluster_dir(folder_name)
         .ok()?
         .join(ContentType::Mod.folder_name());
-    let jars = list_files(&mods)
+    let moved = dangling_link_sources(&mods).await;
+    let jars = list_files(&mods, true)
         .await
         .unwrap_or_default()
         .into_iter()
-        .filter(|file| {
+        .map(|file| (file.clone(), file))
+        .chain(moved)
+        .filter_map(|(file, source)| {
             file.extension()
                 .is_some_and(|ext| ext.eq_ignore_ascii_case("jar"))
+                .then_some(source)
         });
 
     let mut found = Vec::new();
@@ -553,18 +583,107 @@ async fn list_dir_names(dir: &Path) -> LauncherResult<Vec<String>> {
     Ok(names)
 }
 
-async fn list_files(dir: &Path) -> LauncherResult<Vec<PathBuf>> {
+/// Dangling cluster links whose old target had the same layout under `metadata/packages`,
+/// paired with the file that now holds those bytes
+async fn dangling_link_sources(dir: &Path) -> Vec<(PathBuf, PathBuf)> {
+    let mut moved = Vec::new();
+    if polyio::symlink_metadata(dir)
+        .await
+        .is_ok_and(|meta| meta.file_type().is_symlink())
+    {
+        return moved;
+    }
+    let Ok(packages) = paths::packages_cache_dir() else {
+        return moved;
+    };
+    let Some(tail) = paths::data_dir()
+        .ok()
+        .and_then(|data| packages.strip_prefix(data).ok())
+        .map(Path::to_path_buf)
+    else {
+        return moved;
+    };
+    let Ok(mut entries) = polyio::read_dir(dir).await else {
+        return moved;
+    };
+
+    while let Ok(Some(entry)) = entries.next_entry().await {
+        let link = entry.path();
+        if !entry.file_type().await.is_ok_and(|t| t.is_symlink())
+            || polyio::stat(&link).await.is_ok()
+        {
+            continue;
+        }
+        let Ok(target) = polyio::read_link(&link).await else {
+            continue;
+        };
+        let Some(rebased) = rebase_onto(&target, &tail, &packages) else {
+            continue;
+        };
+        if !polyio::stat(&rebased)
+            .await
+            .is_ok_and(|meta| meta.is_file())
+        {
+            continue;
+        }
+
+        moved.push((link, rebased));
+    }
+    moved
+}
+
+fn rebase_onto(target: &Path, tail: &Path, packages: &Path) -> Option<PathBuf> {
+    use std::path::Component;
+
+    let tail: Vec<_> = tail.components().collect();
+    let parts: Vec<_> = target.components().collect();
+    if tail.is_empty() || parts.len() <= tail.len() {
+        return None;
+    }
+    let at = parts
+        .windows(tail.len())
+        .rposition(|window| window == tail.as_slice())?;
+    let rest = &parts[at + tail.len()..];
+    let names: Vec<_> = rest
+        .iter()
+        .map(|part| match part {
+            Component::Normal(name) => name.to_str(),
+            _ => None,
+        })
+        .collect::<Option<_>>()?;
+    let [content, provider, _, _, _] = names.as_slice() else {
+        return None;
+    };
+    ContentType::from_folder_name(content)?;
+    provider_from_dir_name(provider)?;
+    Some(
+        rest.iter()
+            .fold(packages.to_path_buf(), |path, part| path.join(part)),
+    )
+}
+
+async fn is_link(path: &Path) -> bool {
+    polyio::symlink_metadata(path)
+        .await
+        .is_ok_and(|meta| meta.file_type().is_symlink())
+}
+
+async fn list_files(dir: &Path, follow_links: bool) -> LauncherResult<Vec<PathBuf>> {
     let mut files = Vec::new();
     let Ok(mut entries) = polyio::read_dir(dir).await else {
         return Ok(files);
     };
     while let Some(entry) = entries.next_entry().await? {
-        if entry
-            .file_type()
-            .await
-            .map(|t| t.is_file())
-            .unwrap_or(false)
-        {
+        let Ok(file_type) = entry.file_type().await else {
+            continue;
+        };
+        let is_file = file_type.is_file()
+            || (follow_links
+                && file_type.is_symlink()
+                && polyio::stat(entry.path())
+                    .await
+                    .is_ok_and(|meta| meta.is_file()));
+        if is_file {
             files.push(entry.path());
         }
     }

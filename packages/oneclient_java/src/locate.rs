@@ -155,16 +155,28 @@ fn internal_locate_java() -> Vec<PathBuf> {
 
     for path in macos_paths {
         if let Ok(children) = std::fs::read_dir(path) {
-            for child in children.flatten() {
-                let java_exe = child.path().join(java_executable_relative_path());
-                if java_exe.exists() {
-                    found.push(java_exe);
-                }
-            }
+            found.extend(
+                children
+                    .flatten()
+                    .filter_map(|child| java_in_mac_home(&child.path())),
+            );
         }
     }
 
     find_java_in_path(found)
+}
+
+/// SDKMAN has no bundle around an installation and Homebrew keeps it deeper in
+#[cfg(any(target_os = "macos", test))]
+fn java_in_mac_home(home: &std::path::Path) -> Option<PathBuf> {
+    [
+        java_executable_relative_path(),
+        PathBuf::from("bin").join(JAVA_BIN),
+        PathBuf::from("libexec/openjdk.jdk/Contents/Home/bin").join(JAVA_BIN),
+    ]
+    .into_iter()
+    .map(|java| home.join(java))
+    .find(|java| java.exists())
 }
 
 #[cfg(target_os = "linux")]
@@ -279,6 +291,20 @@ mod tests {
         ]);
 
         assert_eq!(ranking, vec!["/jre-25.0.5", "/jdk-25.0.2"]);
+    }
+
+    #[test]
+    fn homebrew_and_sdkman_layouts_are_found_on_macos() {
+        for bin in ["bin", "libexec/openjdk.jdk/Contents/Home/bin"] {
+            let home = polyio::testing::ScratchDir::new("java-mac-layout");
+            std::fs::create_dir_all(home.join(bin)).unwrap();
+            let java = home.join(bin).join(JAVA_BIN);
+            std::fs::write(&java, b"").unwrap();
+            assert_eq!(java_in_mac_home(home.path()), Some(java), "{bin}");
+        }
+
+        let empty = polyio::testing::ScratchDir::new("java-mac-layout-empty");
+        assert_eq!(java_in_mac_home(empty.path()), None);
     }
 
     #[test]

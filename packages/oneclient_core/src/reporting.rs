@@ -1,8 +1,11 @@
 use std::panic;
+use std::sync::Arc;
 use std::time::Duration;
 
+use reqwest::{Client, Proxy};
 use sentry::protocol::{Breadcrumb, Context, Event};
-use sentry::{ClientInitGuard, ClientOptions};
+use sentry::transports::ReqwestHttpTransportOptions;
+use sentry::{ClientInitGuard, ClientOptions, Transport, TransportFactory, TransportOptions};
 
 use oneclient_common::constants::SENTRY_DSN;
 
@@ -40,6 +43,40 @@ fn drop_opted_out_breadcrumbs(breadcrumb: Breadcrumb) -> Option<Breadcrumb> {
     if opted_out { None } else { Some(breadcrumb) }
 }
 
+/// Sentry only applies its proxy options to a client it builds itself, so they are set here.
+fn transport_client(options: &TransportOptions) -> reqwest::Result<Client> {
+    let mut builder = oneclient_net::with_tls(Client::builder(), false);
+    if let Some(url) = &options.http_proxy
+        && let Ok(proxy) = Proxy::http(url.as_ref())
+    {
+        builder = builder.proxy(proxy);
+    }
+    if let Some(url) = &options.https_proxy
+        && let Ok(proxy) = Proxy::https(url.as_ref())
+    {
+        builder = builder.proxy(proxy);
+    }
+    builder.build()
+}
+
+struct ReportTransport;
+
+impl TransportFactory for ReportTransport {
+    fn create_transport_with_options(&self, options: TransportOptions) -> Arc<dyn Transport> {
+        // `SSL_VERIFY=false` has no effect on a preconfigured TLS backend.
+        let client = (!options.accept_invalid_certs).then(|| transport_client(&options));
+        let transport = ReqwestHttpTransportOptions::from(options);
+        Arc::new(match client {
+            Some(Ok(client)) => transport.with_client(client).build(),
+            Some(Err(error)) => {
+                tracing::warn!(%error, "could not build the crash report client, using sentry's own");
+                transport.build()
+            }
+            None => transport.build(),
+        })
+    }
+}
+
 pub fn init(enabled: bool) -> Option<ClientInitGuard> {
     if oneclient_common::consent::declined() {
         tracing::debug!("crash reporting disabled: terms and privacy policy declined");
@@ -65,7 +102,8 @@ pub fn init(enabled: bool) -> Option<ClientInitGuard> {
             .attach_stacktrace(true)
             .send_default_pii(false)
             .before_send(drop_opted_out_events)
-            .before_breadcrumb(drop_opted_out_breadcrumbs),
+            .before_breadcrumb(drop_opted_out_breadcrumbs)
+            .transport(ReportTransport),
     ));
 
     if !guard.is_enabled() {
@@ -89,4 +127,35 @@ fn install_panic_flush() {
             client.flush(Some(PANIC_FLUSH_TIMEOUT));
         }
     }));
+}
+
+#[cfg(test)]
+mod tests {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    use super::*;
+
+    #[tokio::test]
+    async fn reports_go_through_the_configured_proxy() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy = format!("http://{}", listener.local_addr().unwrap());
+        let options = ClientOptions::new()
+            .dsn("http://key@sentry.invalid/1")
+            .http_proxy(proxy);
+        let options = TransportOptions::try_from_client_options(&options).unwrap();
+        let transport = ReportTransport.create_transport_with_options(options);
+
+        transport.send_envelope(Event::new().into());
+
+        let accepted = tokio::time::timeout(Duration::from_secs(10), listener.accept());
+        let (mut stream, _) = accepted.await.expect("no request at the proxy").unwrap();
+        let mut request = [0; 64];
+        let read = stream.read(&mut request).await.unwrap();
+        assert!(request[..read].starts_with(b"POST http://sentry.invalid/api/1/envelope/"));
+        stream
+            .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\nconnection: close\r\n\r\n")
+            .await
+            .unwrap();
+    }
 }

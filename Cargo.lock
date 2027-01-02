@@ -4864,6 +4864,7 @@ dependencies = [
  "oneclient_protocol",
  "polyio",
  "pulldown-cmark",
+ "reqwest 0.12.28",
  "serde",
  "serde_json",
  "sysinfo",
@@ -5120,6 +5121,7 @@ dependencies = [
  "polyio",
  "reqwest 0.13.5",
  "rustls",
+ "rustls-platform-verifier",
  "serde",
  "serde_json",
  "thiserror 2.0.21",
@@ -5127,6 +5129,7 @@ dependencies = [
  "tracing",
  "url",
  "uuid 1.26.1",
+ "webpki-root-certs",
 ]
 
 [[package]]

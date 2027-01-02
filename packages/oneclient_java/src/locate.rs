@@ -96,11 +96,10 @@ fn internal_locate_java() -> Vec<PathBuf> {
     for base_path in windows_paths {
         if let Ok(entries) = std::fs::read_dir(base_path) {
             for entry in entries.flatten() {
-                if entry.file_type().is_ok_and(|ft| ft.is_dir()) {
-                    let java_exe = entry.path().join(java_executable_relative_path());
-                    if java_exe.exists() {
-                        java_homes.push(java_exe);
-                    }
+                if entry.file_type().is_ok_and(|ft| ft.is_dir())
+                    && let Some(java_exe) = java_in_home(&entry.path())
+                {
+                    java_homes.push(java_exe);
                 }
             }
         }
@@ -123,6 +122,15 @@ fn internal_locate_java() -> Vec<PathBuf> {
     }
 
     java_homes
+}
+
+/// Scoop keeps the installed version one level down, behind a `current` link
+#[cfg(target_os = "windows")]
+fn java_in_home(home: &std::path::Path) -> Option<PathBuf> {
+    [home.to_path_buf(), home.join("current")]
+        .into_iter()
+        .map(|dir| dir.join(java_executable_relative_path()))
+        .find(|java| java.exists())
 }
 
 #[cfg(target_os = "macos")]
@@ -309,5 +317,20 @@ mod tests {
         let candidates = vec![candidate("/jdk-21", "21.0.3", true)];
 
         assert!(best_for_major(&candidates, 8).is_none());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn java_installed_with_scoop_is_found() {
+        for bin in ["bin", "current/bin"] {
+            let home = polyio::testing::ScratchDir::new("java-scoop");
+            std::fs::create_dir_all(home.join(bin)).unwrap();
+            let java = home.join(bin).join(JAVA_BIN);
+            std::fs::write(&java, b"").unwrap();
+            assert_eq!(java_in_home(home.path()), Some(java), "{bin}");
+        }
+
+        let empty = polyio::testing::ScratchDir::new("java-scoop-empty");
+        assert_eq!(java_in_home(empty.path()), None);
     }
 }

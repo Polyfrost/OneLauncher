@@ -84,7 +84,7 @@ pub enum Confirm {
 }
 
 /// A crash report buried among thirty rotated `.log.gz` files is one nobody finds
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Category {
     Logs,
     CrashReports,
@@ -823,7 +823,7 @@ impl Component for LogPicker {
                                 picker_list(files, self.on_select.clone(), open)
                                     .height(Size::px(list_h))
                                     .initial_viewport((0., list_h))
-                                    .reset_key(reset_key_for(&*filter.read())),
+                                    .reset_key(reset_key_for((*category.read(), &*filter.read()))),
                             ),
                     )
             }))

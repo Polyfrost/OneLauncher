@@ -7,7 +7,9 @@ use freya::query::MutationStateData;
 use freya::router::RouterContext;
 use oneclient_common::Patch;
 use oneclient_common::domain::{GameLoader, GraphicsBackend};
-use oneclient_core::settings::{GameSettingsProfile, PackageUpdateMode, ProfileUpdate, Resolution};
+use oneclient_core::settings::{
+    GameSettingsProfile, PackageUpdateMode, ProfileUpdate, Resolution, is_outdated_default_memory,
+};
 use oneclient_core::sync::SyncStatus;
 use oneclient_java::JavaRuntime;
 
@@ -30,6 +32,7 @@ use crate::routes::Route;
 use crate::state::MigrationDirection;
 use crate::theme::{self, colors, rounded, text_size};
 use crate::ui::{border_all_color, centered_note};
+use crate::utils::format_memory_gb;
 use crate::view::app::clusters::{
     CreateInstanceModal, DeleteInstanceModal, EditInstanceModal, ExportInstanceModal,
     InstanceFacts, ResetInstanceModal,
@@ -1271,10 +1274,22 @@ impl Component for MemoryRow {
             global,
         );
 
+        let outdated = self.value.is_some_and(|mb| {
+            mb > global && is_outdated_default_memory(mb, oneclient_common::total_ram_mb())
+        });
+        let description = if outdated {
+            tf(
+                "oneclient.cluster.settings.memory.outdated",
+                &[&format_memory_gb(global)],
+            )
+        } else {
+            t("oneclient.cluster.settings.memory.description").to_string()
+        };
+
         settings_row(
             IconType::Database01,
             t("oneclient.cluster.settings.memory.title"),
-            t("oneclient.cluster.settings.memory.description"),
+            description,
             override_cell(control, overridden, on_reset),
         )
     }

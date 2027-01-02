@@ -183,7 +183,7 @@ impl LauncherSettings {
 
     fn forget_stored_default_memory(&mut self, default_mb: u32) {
         let mem_max = &mut self.global_game_settings.mem_max;
-        if matches!(*mem_max, Some(mb) if mb == LEGACY_DEFAULT_MEM_MAX || mb == default_mb) {
+        if mem_max.is_some_and(|mb| is_stored_default(mb, default_mb)) {
             *mem_max = None;
         }
     }
@@ -191,6 +191,18 @@ impl LauncherSettings {
 
 fn pre_v3_stored_default(total_mb: u32) -> u32 {
     oneclient_common::default_mem_max_for_total(total_mb).max(PRE_V3_MIN_DEFAULT_MEM_MAX)
+}
+
+fn is_stored_default(mb: u32, default_mb: u32) -> bool {
+    mb == LEGACY_DEFAULT_MEM_MAX || mb == default_mb
+}
+
+/// Whether an instance's own memory looks like a default an older launcher copied into it and is
+/// more than this machine gets today. The user may have picked the same number, so only ask.
+#[must_use]
+pub fn is_outdated_default_memory(mb: u32, total_mb: u32) -> bool {
+    is_stored_default(mb, pre_v3_stored_default(total_mb))
+        && mb > oneclient_common::default_mem_max_for_total(total_mb)
 }
 
 impl Default for LauncherSettings {
@@ -272,5 +284,15 @@ mod tests {
             Some(1536)
         );
         assert_eq!(pre_v3_stored_default(16290), 4096);
+    }
+
+    #[test]
+    fn only_a_copied_default_above_todays_is_outdated() {
+        assert!(is_outdated_default_memory(4096, 3987));
+        assert!(is_outdated_default_memory(2048, 3987));
+        assert!(!is_outdated_default_memory(3072, 3987));
+        assert!(!is_outdated_default_memory(1536, 3987));
+        assert!(is_outdated_default_memory(4096, 7900));
+        assert!(!is_outdated_default_memory(4096, 16290));
     }
 }

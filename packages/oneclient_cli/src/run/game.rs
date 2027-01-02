@@ -366,7 +366,7 @@ async fn modpack_update(
         ModpackUpdateOffer::Declined => Ok(true),
         ModpackUpdateOffer::CheckFailed => {
             out.error("Could not check for a newer modpack version");
-            Ok(false)
+            Ok(true)
         }
         ModpackUpdateOffer::NotApplied(err) => {
             out.error(format!("Could not update the modpack: {err}"));

@@ -18,13 +18,30 @@ as well as our [GitHub releases](https://github.com/Polyfrost/OneLauncher/releas
 |--------------------------|-------------------------------|---------------------------------------------------------|
 | Installer 🔄      | DMG 🔄                        | AppImage 🔄                                             |
 |                  | App Bundle 🔄                 | DEB                                                     |
-|                  |                               | RPM                                                     |
+|                  | Homebrew 🔄                   | RPM                                                     |
 |                  |                               | *[RPM (COPR)](https://copr.fedorainfracloud.org/coprs/polyfrost/OneClient/) 🔄 |
 |                  |                               | [AUR](https://aur.archlinux.org/packages/oneclient-bin)|
 |                  |                               | Flatpak|
 
 > 🔄 = Has support for autoupdating built-in
 
+<details>
+
+<summary><h3>Homebrew Installation</h3></summary>
+
+1. First, tap the repository:
+```
+brew tap polyfrost/onelauncher https://github.com/Polyfrost/OneLauncher
+```
+2. Trust the tap (needed on Homebrew 7 and newer):
+```
+brew trust --tap polyfrost/onelauncher
+```
+3. You can then install the cask:
+```
+brew install --cask oneclient
+```
+</details>
 <details>
 
 <summary><h3>Flatpak Installation</h3></summary>

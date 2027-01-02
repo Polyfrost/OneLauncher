@@ -1387,7 +1387,11 @@ pub async fn sync_cluster_mods(state: &LauncherState, cluster_id: i64) -> bool {
         .map(|(name, _)| name.as_str())
         .collect();
 
-    import_added(&state.services, &cluster, &dir, &added, true).await
+    let changed = import_added(&state.services, &cluster, &dir, &added, true).await;
+    if changed {
+        forget_replaced_builds(&state.services, &cluster).await;
+    }
+    changed
 }
 
 async fn launch_uses_cluster_mods(state: &LauncherState, cluster: &Cluster) -> bool {
@@ -1430,6 +1434,79 @@ async fn import_added(
     }
 
     changed
+}
+
+async fn mark_removed_by_hand(
+    services: &LauncherServices,
+    cluster: &Cluster,
+    name: &str,
+    hash: &str,
+) {
+    if let Err(err) = artifact_dao::mark_removed_by_hand(&services.db, cluster.id, hash).await {
+        tracing::warn!(file = %name, error = %err, "failed to record a mod as removed by hand");
+    }
+}
+
+async fn forget_build(
+    services: &LauncherServices,
+    cluster: &Cluster,
+    name: &str,
+    hash: &str,
+) -> bool {
+    match artifact_dao::forget_removed_by_hand(&services.db, cluster.id, hash).await {
+        Ok(forgotten) => {
+            if forgotten {
+                tracing::info!(file = %name, "mod replaced by hand; dropping the card of the old build");
+            }
+            forgotten
+        }
+        Err(err) => {
+            tracing::warn!(file = %name, error = %err, "failed to drop the card of a replaced build");
+            false
+        }
+    }
+}
+
+async fn forget_replaced_builds(services: &LauncherServices, cluster: &Cluster) -> Vec<String> {
+    let flagged = match artifact_dao::list_removed_by_hand(&services.db, cluster.id).await {
+        Ok(flagged) => flagged,
+        Err(err) => {
+            tracing::warn!(error = %err, "cannot list mods removed by hand; keeping their cards");
+            return Vec::new();
+        }
+    };
+    if flagged.is_empty() {
+        return Vec::new();
+    }
+    let Some(linked) = linked_mods(cluster, &services.content()).await else {
+        return Vec::new();
+    };
+
+    let mut ids = HashSet::new();
+    for link in linked.iter().filter(|link| link.enabled) {
+        if let Some(id) = jar_mod_id(services, &link.hash).await {
+            ids.insert(id.id);
+        }
+    }
+
+    let mut forgotten = Vec::new();
+    for hash in flagged {
+        let Some(link) = linked.iter().find(|link| link.hash == hash) else {
+            continue;
+        };
+        let Some(id) = jar_mod_id(services, &hash).await else {
+            continue;
+        };
+        if !ids.contains(&id.id) {
+            continue;
+        }
+
+        if forget_build(services, cluster, &link.cluster_file_name, &hash).await {
+            forgotten.push(hash);
+        }
+    }
+
+    forgotten
 }
 
 fn merge_live_writes(
@@ -1543,11 +1620,20 @@ async fn sync_mods_folder(
             continue;
         }
         tracing::info!(file = %name, "mod replaced by hand; switching the old copy off");
-        detach_overwritten_link(services, &dir.join(name), old_hash).await;
+        let overwritten = detach_overwritten_link(services, &dir.join(name), old_hash).await;
         let relative = manifest::entry_path(ContentType::Mod.folder_name(), name);
         forget_manifest_entry(&cluster_dir, &relative).await;
         match PackageStore::set_artifact_enabled_to(cluster.id, old_hash, false, &ctx).await {
-            Ok(_) => changed = true,
+            Ok(_) => {
+                changed = true;
+                if hash_matches(&dir.join(format!("{name}.disabled")), old_hash).await {
+                    continue;
+                }
+                mark_removed_by_hand(services, cluster, name, old_hash).await;
+                if overwritten {
+                    forget_build(services, cluster, name, old_hash).await;
+                }
+            }
             Err(err) => {
                 tracing::warn!(file = %name, error = %err, "failed to switch the replaced mod off")
             }
@@ -1574,6 +1660,16 @@ async fn sync_mods_folder(
     )
     .await;
     changed |= !disabled.is_empty();
+    for (name, hash) in &removed {
+        if disabled.contains(name) {
+            mark_removed_by_hand(services, cluster, name, hash).await;
+        }
+    }
+    let forgotten = if changed {
+        forget_replaced_builds(services, cluster).await
+    } else {
+        Vec::new()
+    };
     let parked: Vec<ManifestEntry> = renamed
         .into_iter()
         .filter(|(name, _)| disabled.contains(name))
@@ -1585,8 +1681,8 @@ async fn sync_mods_folder(
         .collect();
     let gone: Vec<String> = removed
         .into_iter()
+        .filter(|(name, hash)| disabled.contains(name) && !forgotten.contains(hash))
         .map(|(name, _)| name)
-        .filter(|name| disabled.contains(name))
         .collect();
     if !gone.is_empty() {
         let (title, body) = removal_notice(&gone, cluster.shares_content(ContentType::Mod));
@@ -3187,7 +3283,7 @@ async fn adopt_file(
     if discard_stale
         && content_type == ContentType::Mod
         && !cluster.is_isolated()
-        && is_stale_launcher_content(services, path).await
+        && is_stale_launcher_content(services, cluster.id, path).await
     {
         tracing::debug!(
             file = %path.display(),
@@ -3258,13 +3354,17 @@ async fn matches_disabled_link(
     }
 }
 
-async fn is_stale_launcher_content(services: &LauncherServices, path: &Path) -> bool {
+async fn is_stale_launcher_content(
+    services: &LauncherServices,
+    cluster_id: i64,
+    path: &Path,
+) -> bool {
     let Ok(hash) = polyio::sha1_file(path).await else {
         return false;
     };
     let hash = polyio::normalize_hash(&hash);
 
-    artifact_dao::is_launcher_owned(&services.db, &hash)
+    artifact_dao::is_launcher_owned(&services.db, cluster_id, &hash)
         .await
         .unwrap_or(false)
 }

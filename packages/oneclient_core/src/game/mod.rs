@@ -2,7 +2,7 @@ mod analytics;
 mod error;
 pub mod fabric;
 mod folder_packs;
-mod game_options;
+pub(crate) mod game_options;
 pub mod gpu;
 mod heal;
 mod launch;

@@ -430,21 +430,7 @@ pub fn maven_version(raw: &str) -> String {
     let qualifier = qualifier.trim_matches('.');
     match qualifier {
         "" | "ga" | "final" | "release" => base,
-        q if [
-            "a",
-            "alpha",
-            "b",
-            "beta",
-            "m",
-            "milestone",
-            "rc",
-            "cr",
-            "snapshot",
-            "pre",
-        ]
-        .iter()
-        .any(|known| q.starts_with(known)) =>
-        {
+        q if is_maven_prerelease(q) => {
             format!("{base}-{}", q.replace("..", "."))
         }
         q => {
@@ -452,6 +438,21 @@ pub fn maven_version(raw: &str) -> String {
             post.resize(post.len().max(3), "0");
             format!("{}.0.1-{}", post.join("."), q.replace("..", "."))
         }
+    }
+}
+
+/// Whole words only, `mc1.20.1` and `build.5` are not a milestone and a beta
+fn is_maven_prerelease(qualifier: &str) -> bool {
+    let end = qualifier
+        .find(|c: char| !c.is_ascii_alphabetic())
+        .unwrap_or(qualifier.len());
+    let (word, rest) = qualifier.split_at(end);
+    match word {
+        "alpha" | "beta" | "milestone" | "rc" | "cr" | "snapshot" | "pre" | "prerelease"
+        | "preview" => true,
+        // Maven only reads the short forms right before a number
+        "a" | "b" | "m" => rest.starts_with(|c: char| c.is_ascii_digit()),
+        _ => false,
     }
 }
 
@@ -498,5 +499,26 @@ mod tests {
         assert!(test("[1.0,1.2),[1.5,)", "1.6"));
         assert!(!test("[1.0,1.2),[1.5,)", "1.3"));
         assert!(!test("[1.0,)", "1.0-beta"));
+    }
+
+    #[test]
+    fn a_suffix_that_only_starts_like_a_prerelease_still_counts_as_released() {
+        let test = |range: &str, version: &str| {
+            maven_range(range)
+                .iter()
+                .any(|p| p.test(&Version::parse(&maven_version(version))))
+        };
+        for version in [
+            "0.5.3-mc1.20.1",
+            "0.5.3-build.5",
+            "0.5.3-backport",
+            "0.5.3-all",
+            "0.5.3-create",
+        ] {
+            assert!(test("[0.5.3,)", version), "{version}");
+        }
+        for version in ["0.5.3-b2", "0.5.3-m1", "0.5.3-rc.1", "0.5.3-SNAPSHOT"] {
+            assert!(!test("[0.5.3,)", version), "{version}");
+        }
     }
 }

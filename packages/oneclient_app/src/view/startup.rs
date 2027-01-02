@@ -19,12 +19,14 @@ const STARTUP_STEPS: u8 = 3;
 #[derive(PartialEq)]
 struct RecoveryActions {
     snapshots: usize,
+    offer_recovery: bool,
 }
 
 impl Component for RecoveryActions {
     fn render(&self) -> impl IntoElement {
         let actions = use_dispatch();
         let snapshots = self.snapshots;
+        let offer_recovery = self.offer_recovery;
 
         let restore = actions.clone();
 
@@ -39,6 +41,10 @@ impl Component for RecoveryActions {
                     .on_press(|_| crate::recovery::open_data_folder())
                     .text(t("oneclient.startup.recovery.open_data_folder")),
             );
+
+        if !offer_recovery {
+            return row;
+        }
 
         if snapshots > 0 {
             row = row.child(
@@ -230,6 +236,7 @@ impl Component for Startup {
                 .child(rect().height(Size::px(6.)))
                 .child(RecoveryActions {
                     snapshots: launcher.snapshots,
+                    offer_recovery: launcher.offer_recovery,
                 })
                 .child(
                     label()

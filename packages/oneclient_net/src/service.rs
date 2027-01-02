@@ -106,13 +106,11 @@ impl RequestClient {
     }
 
     pub fn new(config: NetConfig) -> Result<Self, RequestError> {
-        crate::install_crypto_provider();
-        let builder = || {
-            ClientBuilder::new()
+        let builder = |http1_only| {
+            crate::with_tls(ClientBuilder::new(), http1_only)
                 .connect_timeout(std::time::Duration::from_secs(10))
                 .read_timeout(std::time::Duration::from_secs(30))
                 .timeout(std::time::Duration::from_mins(10))
-                .tls_backend_rustls()
                 .user_agent(format!(
                     "OneClient {} ({})",
                     env!("CARGO_PKG_VERSION"),
@@ -121,8 +119,8 @@ impl RequestClient {
                 .no_hickory_dns()
         };
 
-        let client = builder().build()?;
-        let http1 = builder().http1_only().build()?;
+        let client = builder(false).build()?;
+        let http1 = builder(true).build()?;
 
         Ok(Self {
             client,

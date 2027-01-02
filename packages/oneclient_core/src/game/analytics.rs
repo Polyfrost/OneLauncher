@@ -349,7 +349,9 @@ pub fn aggregate_servers(rows: &[GameSessionServerRow]) -> Vec<ServerStat> {
 
     let mut map: HashMap<String, Acc> = HashMap::new();
     for row in rows {
-        let acc = map.entry(row.address.clone()).or_insert(Acc {
+        // Hostnames ignore case and may end in the root dot
+        let address = row.address.trim_end_matches('.').to_ascii_lowercase();
+        let acc = map.entry(address).or_insert(Acc {
             port: row.port,
             joins: 0,
             total_secs: 0,
@@ -683,5 +685,20 @@ mod tests {
             .collect();
 
         assert_eq!(personas_for(&stats, &servers).len(), MAX_PERSONAS);
+    }
+
+    #[test]
+    fn one_server_spelled_differently_is_one_entry() {
+        let rows = vec![
+            server("mc.hypixel.net", "2026-01-01T10:00:00+00:00", None),
+            server("MC.Hypixel.net", "2026-01-02T10:00:00+00:00", None),
+            server("mc.hypixel.net.", "2026-01-03T10:00:00+00:00", None),
+        ];
+
+        let servers = aggregate_servers(&rows);
+
+        assert_eq!(servers.len(), 1);
+        assert_eq!(servers[0].address, "mc.hypixel.net");
+        assert_eq!(servers[0].joins, 3);
     }
 }

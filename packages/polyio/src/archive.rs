@@ -40,7 +40,9 @@ async fn read_entry(
 }
 
 async fn open_zip_file(zip_path: &Path) -> PolyIOResult<FileZipReader> {
-    let file = tokio::fs::File::open(zip_path).await?;
+    let file = tokio::fs::File::open(zip_path)
+        .await
+        .map_err(IOError::at_path(zip_path))?;
     open_zip(tokio::io::BufReader::new(file).compat()).await
 }
 
@@ -241,14 +243,17 @@ async fn extract_entries<R: AsyncBufRead + AsyncSeek + Unpin>(
 
         let path = dest_path.join(crate::sanitize_path(name));
 
-        if old_name.ends_with('/') {
+        // Archives made by some Windows tools separate folders with a backslash
+        if old_name.ends_with(['/', '\\']) {
             crate::create_dir_all(&path).await?;
         } else {
             if let Some(parent) = path.parent() {
                 crate::create_dir_all(parent).await?;
             }
 
-            let file = tokio::fs::File::create(&path).await?;
+            let file = tokio::fs::File::create(&path)
+                .await
+                .map_err(IOError::at_path(&path))?;
             let writer = tokio::io::BufWriter::new(file);
             let mut entry_reader = reader.reader_without_entry(index).await?;
 
@@ -257,7 +262,9 @@ async fn extract_entries<R: AsyncBufRead + AsyncSeek + Unpin>(
                     let remaining = max.saturating_sub(written);
                     let limited =
                         futures_lite::AsyncReadExt::take(&mut entry_reader, remaining + 1);
-                    written += futures_lite::io::copy(limited, &mut writer.compat_write()).await?;
+                    written += futures_lite::io::copy(limited, &mut writer.compat_write())
+                        .await
+                        .map_err(IOError::at_path(&path))?;
                     if written > max {
                         return Err(IOError::IOError(std::io::Error::other(format!(
                             "the archive unpacks to more than the {max} bytes it declares"
@@ -270,7 +277,9 @@ async fn extract_entries<R: AsyncBufRead + AsyncSeek + Unpin>(
                     }
                 }
                 None => {
-                    futures_lite::io::copy(entry_reader, &mut writer.compat_write()).await?;
+                    futures_lite::io::copy(entry_reader, &mut writer.compat_write())
+                        .await
+                        .map_err(IOError::at_path(&path))?;
                 }
             }
 
@@ -283,7 +292,9 @@ async fn extract_entries<R: AsyncBufRead + AsyncSeek + Unpin>(
                 use std::os::unix::fs::PermissionsExt;
 
                 let mode = (mode & 0o777) | 0o600;
-                tokio::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).await?;
+                tokio::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode))
+                    .await
+                    .map_err(IOError::at_path(&path))?;
             }
         }
     }
@@ -598,23 +609,92 @@ pub async fn extract_tar_gz(
     off_caller_thread(move || async move {
         crate::create_dir_all(&dest).await?;
 
-        let file = tokio::fs::File::open(archive).await?;
+        let file = tokio::fs::File::open(&archive)
+            .await
+            .map_err(IOError::at_path(&archive))?;
         let buf_reader = tokio::io::BufReader::new(file);
         let gzip_decoder = async_compression::tokio::bufread::GzipDecoder::new(buf_reader);
 
         let mut tar_archive = tokio_tar::ArchiveBuilder::new(gzip_decoder)
             .set_preserve_permissions(true)
             .build();
-        tar_archive.unpack(dest).await?;
+        tar_archive.unpack(dest).await.map_err(with_root_cause)?;
 
         Ok(())
     })
     .await
 }
 
+fn with_root_cause(err: std::io::Error) -> std::io::Error {
+    let mut cause = std::error::Error::source(&err);
+    while let Some(next) = cause.and_then(std::error::Error::source) {
+        cause = Some(next);
+    }
+    match cause {
+        Some(cause) => std::io::Error::new(err.kind(), format!("{err}: {cause}")),
+        None => err,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_blocked_entry_is_named_in_the_error() {
+        let dir = std::env::temp_dir().join(format!("polyio-blocked-{}", std::process::id()));
+        let blocked = dir.join("out").join("java.dll");
+        std::fs::create_dir_all(&blocked).unwrap();
+        let archive = dir.join("jdk.zip");
+
+        let file = tokio::fs::File::create(&archive).await.unwrap();
+        let mut writer = async_zip::tokio::write::ZipFileWriter::with_tokio(file);
+        let builder = async_zip::ZipEntryBuilder::new(
+            "java.dll".to_string().into(),
+            async_zip::Compression::Deflate,
+        );
+        writer.write_entry_whole(builder, b"dll").await.unwrap();
+        writer.close().await.unwrap();
+
+        let err = extract_zip(&archive, dir.join("out")).await.unwrap_err();
+        std::fs::remove_dir_all(&dir).ok();
+
+        assert!(
+            matches!(&err, IOError::PathIOError { path, .. } if Path::new(path) == blocked),
+            "{err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_blocked_tar_entry_is_named_with_the_reason() {
+        use tokio::io::AsyncWriteExt;
+
+        let dir = std::env::temp_dir().join(format!("polyio-blocked-tar-{}", std::process::id()));
+        let blocked = dir.join("out").join("java");
+        std::fs::create_dir_all(&blocked).unwrap();
+        let archive = dir.join("jdk.tar.gz");
+
+        let mut header = tokio_tar::Header::new_gnu();
+        header.set_size(4);
+        header.set_mode(0o755);
+        let mut builder = tokio_tar::Builder::new(Vec::new());
+        builder
+            .append_data(&mut header, "java", &b"java"[..])
+            .await
+            .unwrap();
+        let tar = builder.into_inner().await.unwrap();
+        let mut gzip = async_compression::tokio::write::GzipEncoder::new(Vec::new());
+        gzip.write_all(&tar).await.unwrap();
+        gzip.shutdown().await.unwrap();
+        std::fs::write(&archive, gzip.into_inner()).unwrap();
+
+        let err = extract_tar_gz(&archive, dir.join("out")).await.unwrap_err();
+        std::fs::remove_dir_all(&dir).ok();
+
+        let message = err.to_string();
+        assert!(message.contains("java`"), "{message}");
+        assert!(message.contains("(os error "), "{message}");
+    }
 
     #[tokio::test]
     async fn an_oversized_entry_is_refused_instead_of_read() {
@@ -802,6 +882,34 @@ mod limit_tests {
         assert!(!has_zip_end(&cut).await);
 
         assert!(!has_zip_end(dir.join("missing.jar")).await);
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn a_folder_entry_ending_in_a_backslash_unpacks_as_a_folder() {
+        let dir = std::env::temp_dir().join(format!("polyio-backslash-{}", std::process::id()));
+        let mut bytes = Vec::new();
+        let mut writer = async_zip::base::write::ZipFileWriter::new(&mut bytes);
+        for (name, body) in [
+            ("config\\", b"".as_slice()),
+            ("config\\mod.json", b"{}".as_slice()),
+        ] {
+            let builder = async_zip::ZipEntryBuilder::new(
+                name.to_string().into(),
+                async_zip::Compression::Stored,
+            );
+            writer.write_entry_whole(builder, body).await.unwrap();
+        }
+        writer.close().await.unwrap();
+
+        unzip_bytes(bytes, &dir).await.unwrap();
+
+        assert!(dir.join("config").is_dir());
+        assert_eq!(
+            std::fs::read(dir.join("config").join("mod.json")).unwrap(),
+            b"{}"
+        );
 
         std::fs::remove_dir_all(&dir).ok();
     }

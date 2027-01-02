@@ -154,6 +154,18 @@ async fn the_local_store_refuses_oversized_payloads() {
     ));
 }
 
+#[test]
+fn an_oversized_instance_is_described_in_megabytes() {
+    let error = SharingError::TooLarge {
+        size: 252_487_863,
+        limit: MAX_SHARE_BYTES,
+    };
+    assert_eq!(
+        error.to_string(),
+        "This instance is 240.8 MB, over the 50.0 MB limit for sharing."
+    );
+}
+
 #[tokio::test]
 async fn fetching_an_unknown_or_malformed_code_fails_cleanly() {
     let scratch = polyio::testing::ScratchDir::new("share-unknown");

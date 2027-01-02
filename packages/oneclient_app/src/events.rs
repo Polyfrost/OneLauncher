@@ -13,7 +13,7 @@ use tokio::sync::mpsc;
 
 use crate::chat::{ChatMessage, ChatToast};
 use crate::hooks::{Actions, PumpSignal};
-use crate::i18n::t;
+use crate::i18n::{t, tf};
 use crate::notifications::{MESSAGE_TOAST_TTL, PendingPromptView};
 use crate::state::{AppChannel, AppState, GameState, LoginProgress, StorageScanProgress};
 
@@ -159,7 +159,7 @@ impl EventPump {
         let mut engine_events = Vec::new();
         let mut stages: Vec<(i64, LaunchStage)> = Vec::new();
         let mut logs: Vec<(i64, String)> = Vec::new();
-        let mut failed: Option<(i64, String)> = None;
+        let mut failed: Vec<(i64, String)> = Vec::new();
         let mut crashed: Vec<oneclient_events::GameCrash> = Vec::new();
         let mut login: Option<Option<LoginProgress>> = None;
         let mut storage_scan: Option<Option<StorageScanProgress>> = None;
@@ -203,7 +203,7 @@ impl EventPump {
                     message,
                 }) => {
                     folded.saw_stage = true;
-                    failed = Some((cluster_id, message));
+                    failed.push((cluster_id, message));
                 }
                 Event::Game(GameEvent::Crashed(crash)) => crashed.push(*crash),
                 Event::Progress(ProgressEvent::Update {
@@ -234,7 +234,7 @@ impl EventPump {
             }
         }
 
-        if stages.is_empty() && failed.is_none() && crashed.is_empty() {
+        if stages.is_empty() && failed.is_empty() && crashed.is_empty() {
             pending_logs.extend(logs);
         } else {
             let keep = live_log_lines(&self.station);
@@ -388,6 +388,7 @@ impl EventPump {
         }
         if folded.accounts {
             spawn_global(async move { crate::hooks::invalidate_auth_queries(None).await });
+            Actions::check_sessions();
         }
         if folded.chat_roster {
             let station = self.station;
@@ -457,7 +458,7 @@ fn apply_game_status(
     pending_logs: &mut Vec<(i64, String)>,
     stages: Vec<(i64, LaunchStage)>,
     logs: Vec<(i64, String)>,
-    failed: Option<(i64, String)>,
+    failed: Vec<(i64, String)>,
     crashed: Vec<oneclient_events::GameCrash>,
     keep: usize,
 ) -> bool {
@@ -473,7 +474,7 @@ fn apply_game_status(
         }
     }
     append_game_logs(game, logs, keep);
-    if let Some((cluster_id, message)) = failed {
+    for (cluster_id, message) in failed {
         game.stages.insert(cluster_id, LaunchStage::Exited);
         game.error = Some(message);
     }
@@ -503,7 +504,7 @@ mod tests {
             &mut pending,
             vec![(1, LaunchStage::Checking)],
             vec![(1, "new session".into())],
-            None,
+            Vec::new(),
             Vec::new(),
             DEFAULT_LIVE_LOG_LINES,
         );
@@ -524,7 +525,7 @@ mod tests {
             &mut pending,
             Vec::new(),
             vec![(1, "third".into())],
-            Some((1, "launch failed".into())),
+            vec![(1, "launch failed".into())],
             Vec::new(),
             DEFAULT_LIVE_LOG_LINES,
         );
@@ -695,6 +696,7 @@ pub async fn start_launcher(
             syncing_bundles: true,
             error: None,
             snapshots: 0,
+            offer_recovery: false,
             data_dir,
             needs_location: false,
         };
@@ -712,8 +714,14 @@ pub async fn start_launcher(
 }
 
 pub fn report_startup_failure(station: &RadioStation<AppState, AppChannel>, err: &anyhow::Error) {
-    let message = err.to_string();
-    tracing::error!("launcher init failed: {err:#}");
+    let failure = oneclient_core::LauncherError::failure(err);
+    let message = match failure {
+        Some(oneclient_db::Failure::Storage) => {
+            tf("oneclient.startup.storage_failed", &[&err.to_string()])
+        }
+        _ => err.to_string(),
+    };
+    tracing::error!(?failure, "launcher init failed: {err:#}");
 
     let data_dir = oneclient_common::paths::data_dir()
         .map(|p| p.display().to_string())
@@ -725,6 +733,7 @@ pub fn report_startup_failure(station: &RadioStation<AppState, AppChannel>, err:
         guard.launcher.error = Some(message.clone());
         guard.launcher.data_dir = data_dir;
         guard.launcher.snapshots = crate::recovery::snapshots().len();
+        guard.launcher.offer_recovery = failure == Some(oneclient_db::Failure::Database);
     }
 
     let mut guard = station.write_channel(AppChannel::Notifications);

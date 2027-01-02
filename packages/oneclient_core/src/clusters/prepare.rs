@@ -361,6 +361,14 @@ async fn install_cluster(
     )
     .await?;
 
+    oneclient_mc::repair_processor_libraries(
+        &state.services.mc(),
+        progress,
+        &version_info,
+        &java.os_arch,
+    )
+    .await?;
+
     run_forge_processors(cluster, &mut version_info, &java).await?;
 
     Ok(())

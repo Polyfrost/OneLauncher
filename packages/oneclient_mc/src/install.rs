@@ -1683,6 +1683,68 @@ pub async fn download_libraries(
     Ok(failed)
 }
 
+/// Downloads the libraries the loader's setup steps run on again when their
+/// content is damaged
+///
+/// The size check that plans downloads can't see a jar that kept its length but
+/// lost its bytes, which is what a crash or a power cut can leave behind, and
+/// that one jar then fails the setup on every attempt
+#[tracing::instrument(skip_all, fields(version_id = %version.id), level = "debug")]
+pub async fn repair_processor_libraries(
+    ctx: &McCtx,
+    progress: &GroupedProgressSession,
+    version: &VersionInfo,
+    java_arch: &str,
+) -> McResult<()> {
+    let lib_dir = paths::libraries_dir()?;
+    let libraries: Vec<Library> = processor_libraries(version).into_iter().cloned().collect();
+
+    let damaged = tokio::task::spawn_blocking(move || damaged_libraries(&lib_dir, libraries))
+        .await
+        .map_err(std::io::Error::other)?;
+    if damaged.is_empty() {
+        return Ok(());
+    }
+
+    download_libraries(ctx, progress, version.id.clone(), damaged, java_arch).await?;
+    Ok(())
+}
+
+fn damaged_libraries(lib_dir: &Path, libraries: Vec<Library>) -> Vec<PlannedLibrary> {
+    libraries
+        .into_iter()
+        .filter(|lib| {
+            let Some(artifact) = lib.downloads.as_ref().and_then(|it| it.artifact.as_ref()) else {
+                return false;
+            };
+            let Ok(relative) = interfrost::utils::get_path_from_artifact(&lib.name) else {
+                return false;
+            };
+            if !lib.downloadable || artifact.sha1.is_empty() {
+                return false;
+            }
+
+            let path = lib_dir.join(relative);
+            let healthy = polyio::sha1_file_sync(&path).is_ok_and(|actual| {
+                polyio::normalize_hash(&actual) == polyio::normalize_hash(&artifact.sha1)
+            });
+            if !healthy {
+                tracing::warn!(
+                    library = %lib.name,
+                    path = %path.display(),
+                    "damaged processor library; downloading it again"
+                );
+            }
+            !healthy
+        })
+        .map(|library| PlannedLibrary {
+            library,
+            artifact: true,
+            natives: false,
+        })
+        .collect()
+}
+
 #[tracing::instrument(skip(metadata, ctx), level = "debug")]
 pub async fn get_loader_versions(
     metadata: &mut MetadataStore,
@@ -1945,7 +2007,7 @@ async fn read_cached_version_info(path: &Path) -> Option<VersionInfo> {
         .ok()
 }
 
-fn processor_inputs(info: &VersionInfo) -> Option<serde_json::Value> {
+fn processor_libraries(info: &VersionInfo) -> Vec<&Library> {
     let processors = info.processors.as_deref().unwrap_or_default();
     let refs = processors
         .iter()
@@ -1963,12 +2025,14 @@ fn processor_inputs(info: &VersionInfo) -> Option<serde_json::Value> {
         .map(String::as_str)
         .chain(refs)
         .collect();
-    let libraries: Vec<&Library> = info
-        .libraries
+    info.libraries
         .iter()
         .filter(|lib| named.contains(lib.name.as_str()))
-        .collect();
-    serde_json::to_value((&info.processors, &info.data, libraries)).ok()
+        .collect()
+}
+
+fn processor_inputs(info: &VersionInfo) -> Option<serde_json::Value> {
+    serde_json::to_value((&info.processors, &info.data, processor_libraries(info))).ok()
 }
 
 fn profile_matches_loader(libraries: &[Library], loader: GameLoader) -> bool {
@@ -2206,6 +2270,52 @@ mod tests {
         let installed = processor_inputs(&info("a", "a"));
         assert_eq!(processor_inputs(&info("a", "b")), installed);
         assert_ne!(processor_inputs(&info("b", "a")), installed);
+    }
+
+    #[test]
+    fn a_library_with_the_right_size_and_wrong_content_is_damaged() {
+        let dir = scratch("damaged-libraries");
+        let content = b"a healthy jar";
+        let library = |name: &str| -> Library {
+            serde_json::from_value(serde_json::json!({
+                "name": name,
+                "downloads": { "artifact": {
+                    "sha1": polyio::sha1_bytes(content),
+                    "size": content.len(),
+                    "url": "https://example.com/library.jar",
+                } },
+            }))
+            .unwrap()
+        };
+        let libraries = [
+            library("com.google.code.gson:gson:2.10.1"),
+            library("org.ow2.asm:asm:9.6"),
+            serde_json::from_value(serde_json::json!({ "name": "no.hash:published:1.0" })).unwrap(),
+        ];
+        let paths: Vec<PathBuf> = libraries
+            .iter()
+            .map(|lib| dir.join(interfrost::utils::get_path_from_artifact(&lib.name).unwrap()))
+            .collect();
+        for path in &paths {
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, content).unwrap();
+        }
+        let damaged = || -> Vec<String> {
+            damaged_libraries(&dir, libraries.to_vec())
+                .into_iter()
+                .map(|planned| planned.library.name)
+                .collect()
+        };
+        assert!(damaged().is_empty());
+
+        std::fs::write(&paths[0], vec![0; content.len()]).unwrap();
+        assert!(matches_expected_size(
+            &paths[0],
+            library_artifact_size(&libraries[0])
+        ));
+        assert_eq!(damaged(), ["com.google.code.gson:gson:2.10.1"]);
+
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     fn scratch(tag: &str) -> PathBuf {

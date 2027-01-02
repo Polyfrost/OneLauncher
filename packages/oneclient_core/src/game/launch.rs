@@ -23,7 +23,7 @@ use crate::game::tail::spawn_log_tail;
 use crate::game::{DirBusy, GameError};
 use crate::settings::GameSettingsProfile;
 use crate::state::{LauncherServices, LauncherState};
-use oneclient_auth::MinecraftAccount;
+use oneclient_auth::{AuthService, MinecraftAccount};
 use oneclient_common::domain::GameLoader;
 use oneclient_common::paths;
 use oneclient_content::bundles::BUNDLE_APPLY_BUDGET;
@@ -192,6 +192,12 @@ pub async fn launch_cluster_or_repair(
         tracing::error!(cluster_id, "launch failed again after repair: {err:#}");
     })
     .map_err(Into::into)
+}
+
+async fn current_username(auth: &AuthService, account: &MinecraftAccount) -> String {
+    auth.get_account(account.id)
+        .await
+        .map_or_else(|| account.username.clone(), |saved| saved.username)
 }
 
 fn jvm_args_with(profile_args: Option<&str>, extra: Option<&str>) -> String {
@@ -562,6 +568,10 @@ async fn start(
 
     let arg_map = version_info.arguments.clone().unwrap_or_default();
 
+    let account = &MinecraftAccount {
+        username: current_username(&state.auth, account).await,
+        ..account.clone()
+    };
     oneclient_cluster::logs::censor_username(&account.username);
 
     let mut mc_args = arguments::minecraft_arguments(
@@ -1552,6 +1562,22 @@ fn stderr_detail(bytes: &[u8]) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_rename_saved_during_the_launch_reaches_the_game() {
+        let picked = oneclient_auth::offline_account("OldName".to_string());
+        let mut store = oneclient_auth::CredentialsStore::default();
+        let mut saved = picked.clone();
+        saved.username = "NewName".to_string();
+        store.users.insert(saved.id, saved);
+        let (events, _rx) = oneclient_events::EventBus::channel();
+        let net = oneclient_net::RequestClient::new(oneclient_net::NetConfig::default()).unwrap();
+        let auth = AuthService::with_store(store, net, events);
+
+        assert_eq!(current_username(&auth, &picked).await, "NewName");
+        let removed = oneclient_auth::offline_account("Removed".to_string());
+        assert_eq!(current_username(&auth, &removed).await, "Removed");
+    }
 
     fn clean() -> Exit {
         Exit::Observed {

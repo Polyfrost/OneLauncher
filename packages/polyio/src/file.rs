@@ -472,6 +472,10 @@ async fn write_atomic_inner(path: &Path, data: &[u8], private: bool) -> PolyIORe
         tokio::io::AsyncWriteExt::write_all(&mut file, data)
             .await
             .map_err(ctx)?;
+        // tokio's sync_all drops the error of a write still in flight, only flush returns it
+        tokio::io::AsyncWriteExt::flush(&mut file)
+            .await
+            .map_err(ctx)?;
         file.sync_all().await.map_err(ctx)?;
         Ok::<_, IOError>(())
     }

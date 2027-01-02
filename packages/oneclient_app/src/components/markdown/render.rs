@@ -75,6 +75,9 @@ fn styled_span(span: &TextSpan, text_color: Color, code_color: Color) -> Span<'s
     if span.italic {
         styled = styled.font_slant(FontSlant::Italic);
     }
+    if span.strike {
+        styled = styled.text_decoration(TextDecoration::LineThrough);
+    }
     if span.code {
         styled
             .font_family(crate::theme::mono_font())

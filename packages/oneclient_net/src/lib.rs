@@ -5,6 +5,7 @@ mod error;
 mod request;
 mod response;
 mod service;
+mod tls;
 
 pub mod status;
 
@@ -17,6 +18,7 @@ pub use error::{NetworkFailure, RequestError, classify_network_failure, error_ch
 pub use request::*;
 pub use response::*;
 pub use service::RequestClient;
+pub use tls::with_tls;
 
 pub fn install_crypto_provider() {
     let _ = rustls::crypto::ring::default_provider().install_default();

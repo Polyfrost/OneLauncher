@@ -25,6 +25,7 @@ use thiserror::Error;
 
 use crate::LauncherResult;
 use crate::game::diagnosis::{LogFindings, MissingDependency, MissingTarget, crash_report_findings};
+use crate::game::game_options;
 use crate::state::LauncherState;
 use imcs::{Outcome, Plan, State, Test};
 pub use imcs::PlanKind as BisectPlanKind;
@@ -36,6 +37,9 @@ use version::Predicate;
 pub enum BisectError {
     #[error("Close the game before changing which mods are being tested")]
     GameRunning,
+
+    #[error("Close the game in {name} first. It uses the same game folder as this cluster")]
+    FolderInUse { name: String },
 
     #[error("A problem mod search is already running for this cluster")]
     AlreadyRunning,
@@ -428,6 +432,8 @@ struct Saved {
     hidden: Vec<(String, String, usize)>,
     #[serde(default)]
     problem: Option<String>,
+    #[serde(default)]
+    keybinds: BTreeMap<String, String>,
 }
 
 impl Saved {
@@ -453,6 +459,7 @@ impl Saved {
             hidden_checked: false,
             hidden: Vec::new(),
             problem: None,
+            keybinds: BTreeMap::new(),
         }
     }
 
@@ -775,6 +782,7 @@ pub async fn reset_bisect(
     let mut session = load(state, cluster_id, true)
         .await?
         .ok_or(BisectError::NotRunning)?;
+    keep_keybinds(state, &mut session).await?;
     bisect_dao::remove_edges(db, cluster_id, BisectEdgeKind::Inferred).await?;
     session
         .edges
@@ -931,10 +939,11 @@ pub async fn finish_bisect(
 ) -> LauncherResult<()> {
     let _guard = OPS.lock().await;
     let _busy = ensure_idle(state, cluster_id)?;
-    let Some(session) = load(state, cluster_id, true).await? else {
+    let Some(mut session) = load(state, cluster_id, true).await? else {
         return Err(BisectError::NotRunning.into());
     };
 
+    keep_keybinds(state, &mut session).await?;
     if !session.finishing {
         let disable: Vec<String> = disable
             .iter()
@@ -949,9 +958,10 @@ pub async fn finish_bisect(
 
 async fn complete_finish(state: &Arc<LauncherState>, cluster_id: i64) -> LauncherResult<()> {
     let ctx = state.services.content();
-    let Some(session) = load(state, cluster_id, true).await? else {
+    let Some(mut session) = load(state, cluster_id, true).await? else {
         return Ok(());
     };
+    keep_keybinds(state, &mut session).await?;
 
     let mut failure: Option<BisectError> = None;
     for hash in &session.hashes {
@@ -1888,6 +1898,8 @@ async fn apply(
         })
         .collect();
 
+    keep_keybinds(state, &mut session).await?;
+
     let ctx = state.services.content();
     let mut done: Vec<(String, bool)> = Vec::new();
     for (hash, on) in &switches {
@@ -1931,6 +1943,18 @@ async fn apply(
 
     state.services.events.signal(Signal::ClustersChanged);
     Ok(describe(&session, catalog))
+}
+
+async fn keep_keybinds(state: &Arc<LauncherState>, session: &mut Session) -> LauncherResult<()> {
+    let game_dir = state.clusters.get(session.cluster_id).await?.game_dir()?;
+    if let Some(running) = state.games.dir_in_use_by(&game_dir, None) {
+        let name = match state.clusters.get(running).await {
+            Ok(cluster) => cluster.name.clone(),
+            Err(_) => "another cluster".to_string(),
+        };
+        return Err(BisectError::FolderInUse { name }.into());
+    }
+    game_options::keep_keybinds(state, &game_dir, &mut session.saved.keybinds).await
 }
 
 async fn undo_switches(state: &Arc<LauncherState>, cluster_id: i64, done: &[(String, bool)]) {

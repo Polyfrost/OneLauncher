@@ -1,7 +1,7 @@
 use std::path::{Path, PathBuf};
 
 use crate::data::{JavaPackage, PackageArchive, java_executable_relative_path};
-use crate::error::JavaResult;
+use crate::error::{JavaError, JavaResult};
 use oneclient_common::paths;
 use oneclient_events::EventBus;
 use oneclient_events::{GroupedProgressSession, TaskCategory, TaskPhase};
@@ -60,7 +60,8 @@ pub async fn install_package(
         expected_size,
         Some(notify),
     )
-    .await?;
+    .await
+    .map_err(JavaError::downloading_to(&archive_path))?;
 
     let extract_root = java_dir.join(stem_without_archive(&package.name));
 
@@ -107,7 +108,7 @@ pub async fn install_package(
             .map_err(|err| polyio::IOError::from(std::io::Error::other(err)))?
         };
 
-        Ok::<_, crate::error::JavaError>(executable)
+        Ok::<_, JavaError>(executable)
     }
     .await;
 

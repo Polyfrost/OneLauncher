@@ -444,28 +444,52 @@ impl AuthService {
 
     /// A revoked refresh token is only discovered by trying it doing so at
     /// startup surfaces the sign-out before the user presses play
-    /// Only lapsed tokens are tried a live one needs no renewal yet
-    /// Returns whether any account was newly marked signed out
+    /// Only lapsed tokens are renewed a live one just has its username re-read
+    /// so a rename does not wait for the token to lapse
+    /// Returns whether any account was newly marked signed out or renamed
     #[tracing::instrument(level = "debug", skip_all)]
-    pub async fn check_expired_sessions(&self) -> bool {
-        let ids: Vec<Uuid> = self
-            .store()
-            .await
-            .users
-            .values()
-            .filter(|a| a.is_microsoft() && !a.needs_sign_in() && a.is_expired())
-            .map(|a| a.id)
-            .collect();
-
-        let mut signed_out = false;
+    pub async fn check_sessions(&self) -> bool {
+        let ids: Vec<Uuid> = self.store().await.users.keys().copied().collect();
+        let mut changed = false;
         for id in ids {
-            match self.renew_token(id, false).await {
-                Ok(_) => {}
-                Err(AuthError::SessionExpired { .. }) => signed_out = true,
-                Err(err) => tracing::warn!(%id, "startup session check failed: {err}"),
+            changed |= self.check_session(id).await;
+        }
+        changed
+    }
+
+    #[tracing::instrument(level = "debug", skip(self), fields(%id))]
+    pub async fn check_session(&self, id: Uuid) -> bool {
+        let Some(account) = self
+            .get_account(id)
+            .await
+            .filter(|a| a.is_microsoft() && !a.needs_sign_in())
+        else {
+            return false;
+        };
+
+        let result = if account.is_expired() {
+            self.renew_token(id, false)
+                .await
+                .map(|renewed| renewed.username != account.username)
+        } else {
+            self.refresh_username(&account).await
+        };
+        match result {
+            Ok(renamed) => renamed,
+            Err(AuthError::SessionExpired { .. }) => true,
+            Err(err) => {
+                tracing::warn!("session check failed: {err}");
+                false
             }
         }
-        signed_out
+    }
+
+    async fn refresh_username(&self, account: &MinecraftAccount) -> AuthResult<bool> {
+        let username = msa::current_username(self.net.http(), &account.access_token).await?;
+        self.store()
+            .await
+            .rename_account(account.id, &account.access_token, username)
+            .await
     }
 
     #[tracing::instrument(level = "debug", skip(self), fields(%id))]
@@ -754,24 +778,20 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn the_startup_check_leaves_live_and_signed_out_accounts_alone() {
+    async fn the_session_check_leaves_offline_and_signed_out_accounts_alone() {
         let (service, signed_out_id) = signed_out_service();
 
-        let mut live = crate::offline::offline_account("LiveUser".to_string());
-        live.kind = crate::data::AccountKind::Microsoft;
-        live.expires = chrono::Utc::now() + chrono::TimeDelta::hours(12);
-        let live_id = live.id;
-        service.store.lock().await.users.insert(live_id, live);
+        let offline = crate::offline::offline_account("OfflineUser".to_string());
+        let offline_id = offline.id;
+        service.store.lock().await.users.insert(offline_id, offline);
 
         // Neither account qualifies so this must return without a request
-        assert!(!service.check_expired_sessions().await);
-        assert!(!service.get_account(live_id).await.unwrap().needs_sign_in());
-        assert!(
-            service
-                .get_account(signed_out_id)
-                .await
-                .unwrap()
-                .needs_sign_in()
-        );
+        assert!(!service.check_sessions().await);
+        let offline = service.get_account(offline_id).await.unwrap();
+        assert!(offline.is_offline());
+        assert_eq!(offline.username, "OfflineUser");
+        let signed_out = service.get_account(signed_out_id).await.unwrap();
+        assert!(signed_out.needs_sign_in());
+        assert_eq!(signed_out.username, "MsaUser");
     }
 }

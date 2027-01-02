@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::sync::Arc;
@@ -6,6 +6,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use chrono::Utc;
 use oneclient_db::dao::bundle as bundle_dao;
+use oneclient_db::dao::cluster as cluster_dao;
 use oneclient_db::dao::package_metadata as meta_dao;
 use oneclient_db::models::{BundleRow, ClusterRow, NewBundle};
 use tokio::sync::{Mutex, RwLock};
@@ -75,6 +76,14 @@ struct StagedBundle {
     disk_path: PathBuf,
     download: Option<PathBuf>,
     meta: PolyMrpackMeta,
+}
+
+/// What the bundles of the user's instances ship
+#[derive(Default)]
+pub(crate) struct ShippedFiles {
+    pub(crate) hashes: HashSet<String>,
+    /// Minecraft versions with a bundle that could not be read
+    pub(crate) unreadable_versions: HashSet<String>,
 }
 
 impl BundlesManager {
@@ -237,6 +246,64 @@ impl BundlesManager {
             archives.push(BundleArchive { bundle, manifest });
         }
         Ok(archives)
+    }
+
+    /// The archives an install for this version uses: the published ones, or
+    /// the last ones it had once it is no longer in the catalog
+    pub(crate) async fn installable_archives_for(
+        &self,
+        ctx: &ContentCtx,
+        mc_version: &str,
+        loader: GameLoader,
+    ) -> ContentResult<Vec<BundleArchive>> {
+        let archives = self.archives_for(ctx, mc_version, loader).await?;
+        if archives.is_empty() {
+            return self.retired_archives_for(ctx, mc_version, loader).await;
+        }
+        Ok(archives)
+    }
+
+    #[tracing::instrument(level = "debug", skip(self, ctx))]
+    pub(crate) async fn shipped_files(&self, ctx: &ContentCtx) -> ContentResult<ShippedFiles> {
+        let targets: HashSet<(String, i64)> = cluster_dao::list_all(&ctx.db)
+            .await?
+            .into_iter()
+            .filter(ClusterRow::uses_bundles)
+            .map(|cluster| (cluster.mc_version, cluster.mc_loader))
+            .collect();
+
+        let mut shipped = ShippedFiles::default();
+        for (mc_version, loader) in targets {
+            let Some(loader) = GameLoader::from_repr(loader as u8) else {
+                continue;
+            };
+            let archives = match self
+                .installable_archives_for(ctx, &mc_version, loader)
+                .await
+            {
+                Ok(archives) => archives,
+                Err(err) => {
+                    tracing::warn!(
+                        %mc_version,
+                        ?loader,
+                        error = %err,
+                        "cannot read the bundles of a version; keeping its downloads"
+                    );
+                    shipped.unreadable_versions.insert(mc_version);
+                    continue;
+                }
+            };
+            for archive in archives {
+                shipped.hashes.extend(
+                    archive
+                        .manifest
+                        .files
+                        .iter()
+                        .map(|file| polyio::normalize_hash(file.kind.sha1())),
+                );
+            }
+        }
+        Ok(shipped)
     }
 
     #[tracing::instrument(level = "debug", skip(self, ctx))]

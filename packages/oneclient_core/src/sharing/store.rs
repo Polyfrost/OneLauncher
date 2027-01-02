@@ -20,7 +20,7 @@ pub enum SharingError {
     NotFound(ShareCode),
     #[error("The share {0} has expired or was taken down by its owner.")]
     Gone(ShareCode),
-    #[error("This instance is {size} bytes, over the {limit} byte limit for sharing.")]
+    #[error("This instance is {}, over the {} limit for sharing.", megabytes(*.size), megabytes(*.limit))]
     TooLarge { size: u64, limit: u64 },
     #[error("You can't change the share {0}.")]
     Forbidden(ShareCode),
@@ -46,6 +46,10 @@ pub enum SharingError {
     Io(#[from] polyio::IOError),
     #[error(transparent)]
     Json(#[from] serde_json::Error),
+}
+
+fn megabytes(bytes: u64) -> String {
+    format!("{:.1} MB", bytes as f64 / (1024. * 1024.))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

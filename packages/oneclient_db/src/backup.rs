@@ -81,28 +81,74 @@ pub fn prune(database_path: &Path, keep: usize) {
 /// caller is left with no database at `database_path`, which is what both
 /// restore and reset want before they continue.
 pub fn set_aside(database_path: &Path) -> Result<Option<PathBuf>, DbError> {
-    if !database_path.exists() {
+    let sidecars: Vec<&str> = SIDECARS
+        .iter()
+        .copied()
+        .filter(|suffix| sidecar(database_path, suffix).exists())
+        .collect();
+    let has_database = database_path.exists();
+
+    if !has_database && sidecars.is_empty() {
         return Ok(None);
     }
 
     let dir = dir(database_path);
     std::fs::create_dir_all(&dir)?;
 
-    let target = dir.join(format!(
-        "{}-replaced-{}.db",
-        stem(database_path),
-        timestamp()
-    ));
-    std::fs::rename(database_path, &target)?;
+    let base = format!("{}-replaced-{}", stem(database_path), timestamp());
+    let target = reserve(&dir, &base)?;
 
-    for suffix in SIDECARS {
-        let sidecar = sidecar(database_path, suffix);
-        if sidecar.exists() {
-            let _ = std::fs::remove_file(sidecar);
+    let mut moves: Vec<(PathBuf, PathBuf)> = sidecars
+        .iter()
+        .map(|suffix| (sidecar(database_path, suffix), sidecar(&target, suffix)))
+        .collect();
+    if has_database {
+        moves.push((database_path.to_path_buf(), target.clone()));
+    }
+
+    for (done, (from, to)) in moves.iter().enumerate() {
+        if let Err(err) = std::fs::rename(from, to) {
+            for (from, to) in moves[..done].iter().rev() {
+                if let Err(err) = std::fs::rename(to, from) {
+                    tracing::error!(
+                        from = %to.display(),
+                        to = %from.display(),
+                        %err,
+                        "could not move a set-aside database file back"
+                    );
+                }
+            }
+            let _ = std::fs::remove_file(&target);
+            return Err(err.into());
         }
     }
 
-    Ok(Some(target))
+    Ok(has_database.then_some(target))
+}
+
+fn reserve(dir: &Path, base: &str) -> Result<PathBuf, DbError> {
+    for n in 0.. {
+        let target = match n {
+            0 => dir.join(format!("{base}.db")),
+            n => dir.join(format!("{base}-{n}.db")),
+        };
+        if SIDECARS
+            .iter()
+            .any(|suffix| sidecar(&target, suffix).exists())
+        {
+            continue;
+        }
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&target)
+        {
+            Ok(_) => return Ok(target),
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(err) => return Err(err.into()),
+        }
+    }
+    unreachable!("ran out of names")
 }
 
 fn sidecar(database_path: &Path, suffix: &str) -> PathBuf {
@@ -141,7 +187,8 @@ pub fn reset(database_path: &Path) -> Result<Option<PathBuf>, DbError> {
 mod tests {
     use super::*;
     use async_tempfile::TempDir;
-    use sqlx::SqlitePool;
+    use sqlx::sqlite::{SqliteConnectOptions, SqliteConnection, SqliteJournalMode};
+    use sqlx::{Connection, SqlitePool};
 
     async fn pool_at(path: &Path) -> SqlitePool {
         SqlitePool::connect(&format!("sqlite://{}?mode=rwc", path.display()))
@@ -246,6 +293,122 @@ mod tests {
         reset(&db).expect("reset");
 
         assert_eq!(list(&db), vec![snapshot]);
+    }
+
+    #[tokio::test]
+    async fn setting_aside_moves_the_journal_files_with_the_database() {
+        let dir = TempDir::new().await.expect("tempdir");
+        let db = dir.dir_path().join("user_data.db");
+        std::fs::write(&db, b"main").expect("write");
+        std::fs::write(sidecar(&db, "-wal"), b"wal").expect("write");
+        std::fs::write(sidecar(&db, "-shm"), b"shm").expect("write");
+
+        let moved = set_aside(&db).expect("set aside").expect("moved");
+
+        assert!(!db.exists());
+        for suffix in SIDECARS {
+            assert!(!sidecar(&db, suffix).exists(), "{suffix} left behind");
+        }
+        assert_eq!(std::fs::read(&moved).expect("read"), b"main");
+        assert_eq!(
+            std::fs::read(sidecar(&moved, "-wal")).expect("read"),
+            b"wal"
+        );
+        assert_eq!(
+            std::fs::read(sidecar(&moved, "-shm")).expect("read"),
+            b"shm"
+        );
+        assert!(!sidecar(&moved, "-journal").exists());
+    }
+
+    #[tokio::test]
+    async fn setting_aside_twice_never_pairs_a_database_with_an_older_wal() {
+        let dir = TempDir::new().await.expect("tempdir");
+        let db = dir.dir_path().join("user_data.db");
+        std::fs::write(&db, b"first").expect("write");
+        std::fs::write(sidecar(&db, "-wal"), b"first wal").expect("write");
+        let first = set_aside(&db).expect("set aside").expect("moved");
+
+        std::fs::write(&db, b"second").expect("write");
+        let second = set_aside(&db).expect("set aside").expect("moved");
+
+        assert_ne!(first, second);
+        assert_eq!(std::fs::read(&first).expect("read"), b"first");
+        assert_eq!(std::fs::read(&second).expect("read"), b"second");
+        assert!(!sidecar(&second, "-wal").exists());
+    }
+
+    #[tokio::test]
+    async fn a_stray_journal_is_moved_even_without_a_database() {
+        let dir = TempDir::new().await.expect("tempdir");
+        let db = dir.dir_path().join("user_data.db");
+        std::fs::write(sidecar(&db, "-wal"), b"wal").expect("write");
+
+        assert!(set_aside(&db).expect("set aside").is_none());
+        assert!(!sidecar(&db, "-wal").exists());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_replaced_database_keeps_writes_only_in_its_wal() {
+        let dir = TempDir::new().await.expect("tempdir");
+        let db = dir.dir_path().join("user_data.db");
+
+        let options = SqliteConnectOptions::new()
+            .filename(&db)
+            .create_if_missing(true)
+            .journal_mode(SqliteJournalMode::Wal);
+        let mut live = SqliteConnection::connect_with(&options)
+            .await
+            .expect("open sqlite");
+        sqlx::query("PRAGMA wal_autocheckpoint = 0")
+            .execute(&mut live)
+            .await
+            .expect("no checkpoints");
+        sqlx::query("CREATE TABLE demo (id INTEGER PRIMARY KEY)")
+            .execute(&mut live)
+            .await
+            .expect("create");
+        let snapshot = snapshot_with(&mut live, &db).await;
+        sqlx::query("INSERT INTO demo (id) VALUES (42)")
+            .execute(&mut live)
+            .await
+            .expect("insert");
+        assert!(
+            std::fs::metadata(sidecar(&db, "-wal")).expect("wal").len() > 0,
+            "the insert must still be in the WAL"
+        );
+
+        let replaced = restore(&db, &snapshot).expect("restore").expect("moved");
+        std::mem::forget(live);
+
+        let kept = pool_at(&replaced).await;
+        let found: Option<i64> = sqlx::query_scalar("SELECT id FROM demo WHERE id = 42")
+            .fetch_optional(&kept)
+            .await
+            .expect("probe");
+        assert_eq!(found, Some(42));
+
+        let now = pool_at(&db).await;
+        let found: Option<i64> = sqlx::query_scalar("SELECT id FROM demo WHERE id = 42")
+            .fetch_optional(&now)
+            .await
+            .expect("probe");
+        assert_eq!(
+            found, None,
+            "the old WAL must not leak into the restored copy"
+        );
+    }
+
+    async fn snapshot_with(conn: &mut SqliteConnection, database_path: &Path) -> PathBuf {
+        let target = dir(database_path).join(format!("{}-20260101-000000.db", stem(database_path)));
+        std::fs::create_dir_all(target.parent().expect("parent")).expect("mkdir");
+        sqlx::query("VACUUM INTO ?")
+            .bind(target.to_string_lossy().as_ref())
+            .execute(conn)
+            .await
+            .expect("vacuum into");
+        target
     }
 
     #[tokio::test]

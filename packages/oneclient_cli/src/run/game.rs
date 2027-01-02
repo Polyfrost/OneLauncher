@@ -191,6 +191,11 @@ pub(super) async fn launch(
         ));
     }
 
+    tokio::spawn({
+        let (auth, id) = (state.auth.clone(), account.id);
+        async move { auth.check_session(id).await }
+    });
+
     super::share::before_launch(state, &cluster, out).await;
     prepare(state, &cluster, out).await?;
 

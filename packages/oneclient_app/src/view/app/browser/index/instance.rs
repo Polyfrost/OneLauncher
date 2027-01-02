@@ -65,7 +65,7 @@ pub(super) struct InstanceBrowse {
     /// Mods can be filtered by side on some providers. The toolbar keeps the picker's room either
     /// way, so switching provider never slides the provider switch or the sort picker.
     pub side_slot: bool,
-    pub packages: Vec<ProjectSummary>,
+    pub packages: Rc<Vec<ProjectSummary>>,
     pub installed: Rc<InstalledMap>,
     pub ownership_ready: bool,
     pub add_to_cluster: bool,

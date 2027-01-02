@@ -1,13 +1,16 @@
 //! `cluster_artifacts` is unique on `(cluster_id, hash)` so duplicate versions
 //! of one package are legal rows
-//! the newest stays enabled the rest are switched off rather than unlinked
+//! the newest that runs on the cluster's Minecraft version stays enabled the rest
+//! are switched off rather than unlinked
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
-use oneclient_common::domain::ProviderId;
+use oneclient_common::domain::{ContentType, ProviderId};
 
 use crate::ctx::ContentCtx;
 use crate::error::ContentResult;
+use crate::packages::dependencies::artifact_path;
+use crate::packages::local_manifest::read_jar_mod_id;
 use crate::packages::store::PackageStore;
 use crate::packages::types::LinkedArtifactInfo;
 
@@ -23,9 +26,10 @@ pub async fn reconcile_duplicate_activity(
     ctx: &ContentCtx,
 ) -> ContentResult<Vec<String>> {
     let linked = PackageStore::list_linked_artifacts(cluster_id, ctx).await?;
+    let unfit = unfit_duplicates(cluster_id, &linked, ctx).await?;
     let mut switched_off = Vec::new();
 
-    for hash in duplicates_to_disable(&linked) {
+    for hash in duplicates_to_disable(&linked, &unfit) {
         tracing::info!(
             cluster_id,
             %hash,
@@ -39,16 +43,54 @@ pub async fn reconcile_duplicate_activity(
     Ok(switched_off)
 }
 
-fn duplicates_to_disable(linked: &[LinkedArtifactInfo]) -> Vec<String> {
+async fn unfit_duplicates(
+    cluster_id: i64,
+    linked: &[LinkedArtifactInfo],
+    ctx: &ContentCtx,
+) -> ContentResult<HashSet<String>> {
+    let contested: HashSet<String> = live_duplicates(linked)
+        .into_iter()
+        .flatten()
+        .map(|copy| copy.hash)
+        .collect();
+    let mut unfit = HashSet::new();
+    if contested.is_empty() {
+        return Ok(unfit);
+    }
+
+    let cluster = PackageStore::get_cluster(cluster_id, ctx).await?;
+    for info in linked
+        .iter()
+        .filter(|info| info.content_type == ContentType::Mod && contested.contains(&info.hash))
+    {
+        if let Some(jar) = artifact_path(&info.hash, ctx).await
+            && let Some(id) = read_jar_mod_id(&jar).await
+            && !id.runs_on(&cluster.mc_version)
+        {
+            unfit.insert(info.hash.clone());
+        }
+    }
+
+    Ok(unfit)
+}
+
+fn live_duplicates(linked: &[LinkedArtifactInfo]) -> Vec<Vec<Copy>> {
+    group_duplicates(linked)
+        .into_iter()
+        .map(|(_, mut copies)| {
+            copies.retain(|copy| copy.enabled);
+            copies
+        })
+        .filter(|live| live.len() > 1)
+        .collect()
+}
+
+fn duplicates_to_disable(linked: &[LinkedArtifactInfo], unfit: &HashSet<String>) -> Vec<String> {
     let mut out = Vec::new();
 
-    for (_, copies) in group_duplicates(linked) {
-        let live: Vec<&Copy> = copies.iter().filter(|copy| copy.enabled).collect();
-        if live.len() < 2 {
-            continue;
-        }
-
-        let Some(winner) = newest(live.iter().copied()) else {
+    for live in live_duplicates(linked) {
+        let fitting = live.iter().filter(|copy| !unfit.contains(&copy.hash));
+        let Some(winner) = newest(fitting).or_else(|| newest(&live)) else {
             continue;
         };
 
@@ -99,7 +141,6 @@ fn newest<'a>(copies: impl IntoIterator<Item = &'a Copy>) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use oneclient_common::domain::ContentType;
     use oneclient_db::models::SeenStatus;
 
     fn info(
@@ -187,21 +228,60 @@ mod tests {
 
     #[test]
     fn the_newest_live_copy_survives_and_the_rest_go_quiet() {
-        let mut disable = duplicates_to_disable(&[
-            info(Some("sodium"), "old", true, Some("2026-01-01T00:00:00Z")),
-            info(Some("sodium"), "new", true, Some("2026-06-01T00:00:00Z")),
-            info(Some("sodium"), "middle", true, Some("2026-03-01T00:00:00Z")),
-        ]);
+        let mut disable = duplicates_to_disable(
+            &[
+                info(Some("sodium"), "old", true, Some("2026-01-01T00:00:00Z")),
+                info(Some("sodium"), "new", true, Some("2026-06-01T00:00:00Z")),
+                info(Some("sodium"), "middle", true, Some("2026-03-01T00:00:00Z")),
+            ],
+            &HashSet::new(),
+        );
         disable.sort();
         assert_eq!(disable, vec!["middle".to_string(), "old".to_string()]);
     }
 
     #[test]
+    fn a_newer_copy_for_another_minecraft_version_loses_to_one_that_runs() {
+        let copies = [
+            info(
+                Some("fabric-api"),
+                "old",
+                true,
+                Some("2026-07-28T08:48:35Z"),
+            ),
+            info(
+                Some("fabric-api"),
+                "fits",
+                true,
+                Some("2026-12-04T14:35:28Z"),
+            ),
+            info(
+                Some("fabric-api"),
+                "other",
+                true,
+                Some("2026-12-13T11:56:02Z"),
+            ),
+        ];
+
+        let mut disable = duplicates_to_disable(&copies, &HashSet::from(["other".into()]));
+        disable.sort();
+        assert_eq!(disable, vec!["old".to_string(), "other".to_string()]);
+
+        let none_fit = copies.iter().map(|copy| copy.hash.clone()).collect();
+        let mut disable = duplicates_to_disable(&copies, &none_fit);
+        disable.sort();
+        assert_eq!(disable, vec!["fits".to_string(), "old".to_string()]);
+    }
+
+    #[test]
     fn a_copy_that_is_already_off_is_not_counted_as_a_conflict() {
-        let disable = duplicates_to_disable(&[
-            info(Some("sodium"), "live", true, Some("2026-01-01T00:00:00Z")),
-            info(Some("sodium"), "off", false, Some("2026-06-01T00:00:00Z")),
-        ]);
+        let disable = duplicates_to_disable(
+            &[
+                info(Some("sodium"), "live", true, Some("2026-01-01T00:00:00Z")),
+                info(Some("sodium"), "off", false, Some("2026-06-01T00:00:00Z")),
+            ],
+            &HashSet::new(),
+        );
 
         assert!(
             disable.is_empty(),
@@ -211,15 +291,18 @@ mod tests {
 
     #[test]
     fn the_user_disabling_the_newest_copy_is_left_standing() {
-        let disable = duplicates_to_disable(&[
-            info(Some("sodium"), "chosen", true, Some("2026-01-01T00:00:00Z")),
-            info(
-                Some("sodium"),
-                "newest",
-                false,
-                Some("2026-06-01T00:00:00Z"),
-            ),
-        ]);
+        let disable = duplicates_to_disable(
+            &[
+                info(Some("sodium"), "chosen", true, Some("2026-01-01T00:00:00Z")),
+                info(
+                    Some("sodium"),
+                    "newest",
+                    false,
+                    Some("2026-06-01T00:00:00Z"),
+                ),
+            ],
+            &HashSet::new(),
+        );
 
         assert!(
             disable.is_empty(),
@@ -230,10 +313,13 @@ mod tests {
 
     #[test]
     fn a_project_with_no_live_copy_at_all_is_left_alone() {
-        let disable = duplicates_to_disable(&[
-            info(Some("sodium"), "a", false, Some("2026-01-01T00:00:00Z")),
-            info(Some("sodium"), "b", false, Some("2026-06-01T00:00:00Z")),
-        ]);
+        let disable = duplicates_to_disable(
+            &[
+                info(Some("sodium"), "a", false, Some("2026-01-01T00:00:00Z")),
+                info(Some("sodium"), "b", false, Some("2026-06-01T00:00:00Z")),
+            ],
+            &HashSet::new(),
+        );
 
         assert!(disable.is_empty());
     }

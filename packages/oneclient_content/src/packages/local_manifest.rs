@@ -8,6 +8,8 @@ use oneclient_cluster::pack_meta::PACK_META;
 use oneclient_common::domain::{ContentType, GameLoader};
 use serde::Deserialize;
 
+use crate::packages::mod_version::{Predicate, Version};
+
 const MAX_DESCRIPTION: usize = 600;
 const MAX_DESCRIPTION_WINDOW: usize = MAX_DESCRIPTION * 8;
 
@@ -160,6 +162,22 @@ fn pack_type(names: &[String]) -> Option<ContentType> {
 pub struct JarModId {
     pub id: String,
     pub version: Option<String>,
+    pub minecraft: Vec<Predicate>,
+}
+
+impl JarModId {
+    #[must_use]
+    pub fn runs_on(&self, mc_version: &str) -> bool {
+        let release = mc_version
+            .bytes()
+            .all(|byte| byte == b'.' || byte.is_ascii_digit());
+        if !release || self.minecraft.is_empty() {
+            return true;
+        }
+
+        let version = Version::parse(mc_version);
+        self.minecraft.iter().any(|range| range.test(&version))
+    }
 }
 
 #[tracing::instrument(level = "debug", fields(jar = %jar.display()))]
@@ -234,7 +252,7 @@ pub async fn read_jar_bundled_mod_ids(jar: &Path) -> Vec<JarModId> {
 }
 
 fn parse_mod(manifest: &str, text: &str) -> Option<JarModId> {
-    let (id, version) = match manifest {
+    let (id, version, minecraft) = match manifest {
         NEOFORGE | FORGE => {
             let id = toml::from_str::<toml::Value>(text)
                 .ok()?
@@ -243,7 +261,7 @@ fn parse_mod(manifest: &str, text: &str) -> Option<JarModId> {
                 .get("modId")?
                 .as_str()?
                 .to_owned();
-            (id, None)
+            (id, None, Vec::new())
         }
         _ => {
             let json: serde_json::Value = serde_json::from_str(text).ok()?;
@@ -259,14 +277,32 @@ fn parse_mod(manifest: &str, text: &str) -> Option<JarModId> {
             let version = (manifest == FABRIC)
                 .then(|| json.pointer("/version")?.as_str().map(str::to_owned))
                 .flatten();
-            (id, version)
+            let minecraft = (manifest == FABRIC)
+                .then(|| json.pointer("/depends/minecraft").map(fabric_range))
+                .flatten()
+                .unwrap_or_default();
+            (id, version, minecraft)
         }
     };
 
     Some(JarModId {
         id: clean(Some(id)).filter(|id| !is_placeholder_id(id))?,
         version: clean(version).filter(|version| !version.contains('$')),
+        minecraft,
     })
+}
+
+fn fabric_range(spec: &serde_json::Value) -> Vec<Predicate> {
+    let one = |range: &str| Predicate::parse(range).unwrap_or_else(Predicate::any);
+    match spec {
+        serde_json::Value::String(range) => vec![one(range)],
+        serde_json::Value::Array(ranges) => ranges
+            .iter()
+            .filter_map(serde_json::Value::as_str)
+            .map(one)
+            .collect(),
+        _ => Vec::new(),
+    }
 }
 
 fn is_placeholder_id(id: &str) -> bool {
@@ -1220,6 +1256,23 @@ credits="Thanks to everyone"
             .expect("forge");
         assert_eq!(forge.mod_id.as_deref(), Some("jei"));
         assert_eq!(forge.version, None);
+    }
+
+    #[test]
+    fn a_fabric_mod_runs_on_the_minecraft_versions_it_depends_on() {
+        let runs_on = |minecraft: &str, mc_version: &str| {
+            let text = format!(r#"{{"id":"fabric-api","depends":{{"minecraft":{minecraft}}}}}"#);
+            parse_mod(FABRIC, &text).unwrap().runs_on(mc_version)
+        };
+
+        assert!(!runs_on(r#""~26.1-""#, "1.21.11"));
+        assert!(runs_on(r#""~26.1-""#, "26.1.2"));
+        assert!(runs_on(r#"">=1.21.11- <1.21.12-""#, "1.21.11"));
+        assert!(!runs_on(r#"">=1.21.11- <1.21.12-""#, "26.1.2"));
+        assert!(runs_on(r#"["1.21.10", "1.21.11"]"#, "1.21.11"));
+        assert!(!runs_on(r#"["1.21.9", "1.21.10"]"#, "1.21.11"));
+        assert!(runs_on(r#"">=${mc}""#, "1.21.11"));
+        assert!(runs_on(r#""~26.2""#, "26.3-snapshot-7"));
     }
 
     #[test]

@@ -839,3 +839,76 @@ async fn identical_shaders_under_different_names_all_survive_launches() {
         std::fs::remove_file(shaders.join(name)).ok();
     }
 }
+
+#[tokio::test]
+async fn a_pack_edited_by_hand_into_a_cached_file_keeps_its_name() {
+    let _shared_dir = SHARED_DIR.lock().await;
+    let state = oneclient_core::dev::ephemeral_state().await.unwrap();
+    let global = state.settings.read().global_game_settings.clone();
+    let ctx = state.services.content();
+    let cluster = state
+        .clusters
+        .create(
+            &global,
+            CreateClusterOptions::new("Edited", "1.21.1", GameLoader::Fabric),
+        )
+        .await
+        .unwrap();
+
+    let incoming = cluster.dir().unwrap().join("incoming");
+    std::fs::create_dir_all(&incoming).unwrap();
+    std::fs::write(incoming.join("pack.zip"), pack("original")).unwrap();
+    PackageStore::import_local_file(
+        &incoming.join("pack.zip"),
+        None,
+        ContentType::ResourcePack,
+        cluster.id,
+        &ctx,
+    )
+    .await
+    .unwrap();
+    std::fs::write(incoming.join("Other Name.zip"), pack("edit")).unwrap();
+    oneclient_content::packages::store::cache_local_file(
+        &incoming.join("Other Name.zip"),
+        ContentType::ResourcePack,
+        &ctx,
+    )
+    .await
+    .unwrap();
+    std::fs::remove_dir_all(&incoming).unwrap();
+
+    let shared_dir = paths::shared_minecraft_dir().unwrap();
+    let packs = shared_dir.join("resourcepacks");
+    let launch = || async {
+        materialize_content(
+            &state.services,
+            &state.bundles,
+            &cluster,
+            &shared_dir,
+            false,
+            false,
+        )
+        .await
+        .unwrap();
+    };
+    launch().await;
+    std::fs::write(packs.join("pack.zip"), pack("edit")).unwrap();
+    launch().await;
+
+    let mut links: Vec<(String, bool)> = PackageStore::list_linked_artifacts(cluster.id, &ctx)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|link| (link.cluster_file_name, link.enabled))
+        .collect();
+    links.sort();
+    assert_eq!(
+        links,
+        vec![
+            ("pack.zip".to_owned(), false),
+            ("pack.zip".to_owned(), true)
+        ]
+    );
+    assert_eq!(std::fs::read(packs.join("pack.zip")).unwrap(), pack("edit"));
+    assert!(!packs.join("Other Name.zip").exists());
+}

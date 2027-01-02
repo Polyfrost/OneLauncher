@@ -86,7 +86,9 @@ pub fn java_arguments(
 
 const ZGC_MIN_JAVA: u32 = 21;
 
-const COMPACT_HEADERS_MIN_JAVA: u32 = 27;
+const COMPACT_HEADERS_DEFAULT_JAVA: u32 = 27;
+
+const COMPACT_HEADERS_MIN_JAVA: u32 = 28;
 
 const ZGC_MIN_HEAP_MB: u32 = 8192;
 
@@ -136,6 +138,12 @@ pub fn performance_flags(
         flags.push("-XX:+ParallelRefProcEnabled".to_string());
         flags.push("-XX:MaxGCPauseMillis=50".to_string());
         flags.push("-XX:+ExplicitGCInvokesConcurrent".to_string());
+    }
+
+    if (COMPACT_HEADERS_DEFAULT_JAVA..COMPACT_HEADERS_MIN_JAVA).contains(&java_major)
+        && is_64_bit(java_arch)
+    {
+        flags.push("-XX:-UseCompactObjectHeaders".to_string());
     }
 
     flags
@@ -920,13 +928,17 @@ mod tests {
 
     #[test]
     fn compact_headers_are_never_turned_on_for_the_player() {
-        for major in [21, 24, 25, 26, 27] {
+        for major in [21, 24, 25, 26, 27, 28] {
             for mem in [4096, 16384] {
+                let flags = flags(major, "amd64", mem);
                 assert!(
-                    !flags(major, "amd64", mem)
-                        .iter()
-                        .any(|f| f.contains("UseCompactObjectHeaders")),
+                    !flags.contains(&"-XX:+UseCompactObjectHeaders".to_string()),
                     "java {major} at {mem}M"
+                );
+                assert_eq!(
+                    flags.contains(&"-XX:-UseCompactObjectHeaders".to_string()),
+                    major == 27,
+                    "only java 27 turns them on by default and corrupts arrays, java {major} at {mem}M"
                 );
             }
         }
@@ -1135,10 +1147,10 @@ mod tests {
     fn custom_flags_newer_than_the_java_are_dropped() {
         assert!(!flag_supported("-XX:+UseCompactObjectHeaders", 21));
         assert!(!flag_supported("-XX:-UseCompactObjectHeaders", 23));
-        for major in [24, 25, 26] {
+        for major in [24, 25, 26, 27] {
             assert!(!flag_supported("-XX:+UseCompactObjectHeaders", major));
         }
-        assert!(flag_supported("-XX:+UseCompactObjectHeaders", 27));
+        assert!(flag_supported("-XX:+UseCompactObjectHeaders", 28));
         assert!(!flag_supported("-XX:+ZGenerational", 17));
         assert!(flag_supported("-XX:+ZGenerational", 21));
         assert!(flag_supported("-XX:+ZGenerational", 25));

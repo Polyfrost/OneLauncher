@@ -458,11 +458,20 @@ pub async fn main_class(path: impl AsRef<std::path::Path>) -> McResult<Option<St
         result => result?,
     };
 
-    Ok(String::from_utf8_lossy(&manifest).lines().find_map(|line| {
-        line.trim()
-            .strip_prefix("Main-Class:")
-            .map(|class| class.trim().to_string())
-    }))
+    Ok(manifest_main_class(&String::from_utf8_lossy(&manifest)))
+}
+
+/// A manifest line stops at 72 bytes and goes on in the next one after a space
+fn manifest_main_class(manifest: &str) -> Option<String> {
+    manifest
+        .replace("\r\n", "\n")
+        .replace("\n ", "")
+        .lines()
+        .find_map(|line| {
+            line.trim()
+                .strip_prefix("Main-Class:")
+                .map(|class| class.trim().to_string())
+        })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -710,8 +719,8 @@ mod tests {
     use super::{
         HashMap, Library, Path, SidedDataEntry, ZGC_MIN_CORES, ZGC_MIN_HEAP_MB,
         append_profile_game_arguments, classpaths, drop_repeated_arguments, flag_supported,
-        get_library, is_collector_flag, java_arguments, minecraft_arguments, performance_flags,
-        processor_arguments, split_custom_args, uses_legacy_launch,
+        get_library, is_collector_flag, java_arguments, manifest_main_class, minecraft_arguments,
+        performance_flags, processor_arguments, split_custom_args, uses_legacy_launch,
     };
     use oneclient_common::Resolution;
 
@@ -1007,6 +1016,22 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn a_main_class_wrapped_onto_the_next_line_is_read_whole() {
+        let wrapped = "Manifest-Version: 1.0\r\n\
+                       Main-Class: com.example.installer.processors.with.a.long.package.name.Co\r\n \
+                       nsoleTool\r\nBuilt-By: ci\r\n";
+        assert_eq!(
+            manifest_main_class(wrapped).as_deref(),
+            Some("com.example.installer.processors.with.a.long.package.name.ConsoleTool")
+        );
+        assert_eq!(
+            manifest_main_class("Main-Class: a.Main\n").as_deref(),
+            Some("a.Main")
+        );
+        assert_eq!(manifest_main_class("Manifest-Version: 1.0\n"), None);
     }
 
     #[test]

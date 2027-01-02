@@ -52,6 +52,7 @@ const SOLO_MARGIN: f32 = 1.1;
 /// When a still shows an emote, unless it ends sooner
 const STILL_SECONDS: f32 = 1.;
 const MAX_EFFECT_QUADS: usize = 4096;
+const OWNER_SKIN: &str = "owner_skin";
 
 #[derive(PartialEq, Clone)]
 pub struct PlayerModel {
@@ -575,8 +576,17 @@ impl Player {
                 if (colorway.is_some() || !custom.is_empty()) && !asset.effects.is_empty() {
                     scene.set_effect_colors(PREVIEW_WEARER, *colorway, &custom);
                 }
+                let texture = engine.texture(colors).as_ref().and_then(Pixels::image);
+                let worn = match (&texture, &textures[PLAYER]) {
+                    (Some(texture), Some(skin))
+                        if asset.requires.iter().any(|name| name == OWNER_SKIN) =>
+                    {
+                        wear_skin(texture, skin)
+                    }
+                    _ => None,
+                };
                 textures.resize(index + 1, None);
-                textures[index] = engine.texture(colors).as_ref().and_then(Pixels::image);
+                textures[index] = worn.or(texture);
             }
         }
     }
@@ -930,6 +940,27 @@ fn utf8(bytes: &[u8]) -> Option<&str> {
 fn decode(bytes: &Bytes) -> Option<SkImage> {
     let image = SkImage::from_encoded(unsafe { SkData::new_bytes(bytes) })?;
     Some(image.make_raster_image(None, None).unwrap_or(image))
+}
+
+fn wear_skin(texture: &SkImage, skin: &SkImage) -> Option<SkImage> {
+    if texture.height() != texture.width() * 2 {
+        return None;
+    }
+    let width = texture.width().max(skin.width());
+    let mut surface = surfaces::raster_n32_premul((width, width * 2))?;
+    let canvas = surface.canvas();
+    let nearest = SamplingOptions::new(FilterMode::Nearest, MipmapMode::None);
+    let size = width as f32;
+    let mut paint = Paint::default();
+    paint.set_blend_mode(BlendMode::Src);
+    for (image, height) in [
+        (texture, size * 2.),
+        (skin, size * skin.height() as f32 / skin.width() as f32),
+    ] {
+        let area = SkRect::from_wh(size, height);
+        canvas.draw_image_rect_with_sampling_options(image, None, area, nearest, &paint);
+    }
+    Some(surface.image_snapshot())
 }
 
 fn body_slot(slot: api::BodySlot) -> Option<BodySlot> {

@@ -791,7 +791,13 @@ fn asks_again_after(err: &JavaError) -> bool {
 
 fn install_failure(major: u32, source: &str, err: &JavaError) -> String {
     let mut cause: &dyn std::error::Error = err;
-    while let Some(next) = cause.source() {
+    // The source of these two is only the OS message, without the path
+    while !matches!(
+        cause.downcast_ref(),
+        Some(JavaError::RuntimeCheckError { .. })
+    ) && !cause.is::<polyio::IOError>()
+        && let Some(next) = cause.source()
+    {
         cause = next;
     }
     format!("Setting up Java {major} from {source} failed: {cause}")
@@ -1080,6 +1086,60 @@ mod tests {
         assert_eq!(
             install_failure(21, "Adoptium", &err),
             "Setting up Java 21 from Adoptium failed: No space left on device"
+        );
+    }
+
+    #[test]
+    fn an_install_failure_names_the_blocked_file() {
+        let blocked = || polyio::IOError::PathIOError {
+            source: std::io::Error::other("Access is denied. (os error 5)"),
+            path: "C:\\java\\bin\\java.dll".to_string(),
+        };
+        let unpacking = JavaError::PolyIOError(blocked());
+        let moving = JavaError::Request(oneclient_net::RequestError::IOError(blocked()));
+        for err in [unpacking, moving] {
+            assert_eq!(
+                install_failure(21, "Adoptium", &err),
+                "Setting up Java 21 from Adoptium failed: An error occurred whilst accessing path \
+                 'C:\\java\\bin\\java.dll': Access is denied. (os error 5)"
+            );
+        }
+    }
+
+    #[test]
+    fn a_blocked_download_names_its_file_without_asking_for_a_repair() {
+        let missing = || std::io::Error::from_raw_os_error(2);
+        let renaming = polyio::IOError::PathIOError {
+            source: missing(),
+            path: "java/.zulu21.zip.tmp".to_string(),
+        };
+        for cause in [missing().into(), renaming] {
+            let err = JavaError::downloading_to(Path::new("java/zulu21.zip"))(
+                oneclient_net::RequestError::IOError(cause),
+            );
+
+            assert_eq!(
+                install_failure(21, "Zulu", &err),
+                format!(
+                    "Setting up Java 21 from Zulu failed: Error writing the download to \
+                     'java/zulu21.zip': {}",
+                    missing()
+                )
+            );
+            assert!(std::error::Error::source(&err).is_none());
+        }
+    }
+
+    #[test]
+    fn an_install_failure_names_a_java_that_cannot_start() {
+        let err = JavaError::RuntimeCheckError {
+            source: std::io::Error::other("Access is denied. (os error 5)"),
+            path: "C:\\java\\bin\\java.exe".to_string(),
+        };
+        assert_eq!(
+            install_failure(21, "Adoptium", &err),
+            "Setting up Java 21 from Adoptium failed: Error spawning Java runtime from path \
+             'C:\\java\\bin\\java.exe': Access is denied. (os error 5)"
         );
     }
 

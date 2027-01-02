@@ -1,4 +1,4 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 pub type PolyIOResult<T> = Result<T, IOError>;
 
@@ -39,4 +39,13 @@ pub enum IOError {
 
     #[error("Temporary file error: {0}")]
     TempFileError(#[from] async_tempfile::Error),
+}
+
+impl IOError {
+    pub fn at_path(path: &Path) -> impl Fn(std::io::Error) -> Self + '_ {
+        |source| Self::PathIOError {
+            source,
+            path: path.to_string_lossy().to_string(),
+        }
+    }
 }

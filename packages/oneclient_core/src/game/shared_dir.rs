@@ -37,7 +37,6 @@ fn swap_types(mods_in_cluster: bool) -> &'static [ContentType] {
     if mods_in_cluster { &[] } else { &SWAP_TYPES }
 }
 
-
 struct Desired {
     content_type: ContentType,
     file_name: String,

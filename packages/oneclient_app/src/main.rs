@@ -317,6 +317,7 @@ fn main() {
 
     let start_maximized = settings.start_maximized;
     let show_tray_icon = settings.show_tray_icon;
+    platform::set_launch_app_icon(settings.app_icon);
 
     platform::set_main_window_config(move || {
         main_window_config(
@@ -395,6 +396,7 @@ fn main_window_config(app: OneClientApp, start_maximized: bool) -> WindowConfig 
         .with_size(WINDOW_SIZE.0, WINDOW_SIZE.1)
         .with_min_size(WINDOW_MIN_SIZE.0, WINDOW_MIN_SIZE.1)
         .with_window_handle(move |window| {
+            platform::set_current_window_icon(window);
             if !start_maximized {
                 platform::fit::fit_to_screen(window, WINDOW_MIN_SIZE.into());
             }

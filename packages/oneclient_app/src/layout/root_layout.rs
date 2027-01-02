@@ -74,10 +74,27 @@ impl Component for RootLayout {
             .child(TooltipHost)
             .child(SplashCurtain)
             .child(AnimationClockDriver)
+            .child(AppIconDriver)
             .child(ControllerSupport)
             .child(SharedFocusRing)
             .child(ControllerPrompts)
             .child(HomeArtPrefetch)
             .child(PendingLaunchDriver)
+    }
+}
+
+#[derive(PartialEq)]
+struct AppIconDriver;
+
+impl Component for AppIconDriver {
+    fn render(&self) -> impl IntoElement {
+        let icon = crate::hooks::use_settings_snapshot().settings.app_icon;
+        let loaded = crate::hooks::use_launcher().ready;
+        use_side_effect_with_deps(&(loaded, icon), |&(loaded, icon)| {
+            if loaded {
+                crate::platform::apply_app_icon(icon);
+            }
+        });
+        rect()
     }
 }

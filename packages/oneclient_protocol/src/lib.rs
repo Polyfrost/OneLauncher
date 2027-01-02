@@ -1,3 +1,5 @@
+#[cfg(not(target_os = "macos"))]
+pub mod app_icon;
 mod file_content;
 pub mod open;
 mod register;

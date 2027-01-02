@@ -13,6 +13,7 @@ use macos as imp;
 use windows as imp;
 
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
 use anyhow::{Context, Result, bail};
 
@@ -63,11 +64,17 @@ pub fn default_dir() -> Option<PathBuf> {
 }
 
 pub fn launcher_exe() -> Result<PathBuf> {
+    static RUNNING_EXE: OnceLock<PathBuf> = OnceLock::new();
+
     if let Some(path) = packaged_launcher_exe() {
         return Ok(path);
     }
+    if let Some(exe) = RUNNING_EXE.get() {
+        return Ok(exe.clone());
+    }
     let exe = std::env::current_exe().context("couldn't locate the OneClient executable")?;
-    Ok(dunce::canonicalize(&exe).unwrap_or(exe))
+    let exe = dunce::canonicalize(&exe).unwrap_or(exe);
+    Ok(RUNNING_EXE.get_or_init(|| exe).clone())
 }
 
 #[must_use]

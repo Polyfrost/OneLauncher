@@ -66,6 +66,7 @@ fn window_config() -> WindowConfig {
         .with_decorations(true)
         .with_window_handle(|window| {
             CONSOLE_WINDOW.opened(window.id());
+            crate::platform::set_current_window_icon(window);
             crate::platform::fit::fit_to_screen(window, MIN_SIZE);
         })
         .with_on_close(|_, _| {

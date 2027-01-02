@@ -131,6 +131,7 @@ fn window_config(position: Option<PhysicalPosition<i32>>) -> WindowConfig {
         .with_background(colors::page())
         .with_window_handle(|window| {
             CHAT_WINDOW.opened(window.id());
+            crate::platform::set_current_window_icon(window);
             crate::platform::fit::fit_to_screen(window, MIN_SIZE);
         })
         .with_on_close(|_, _| {

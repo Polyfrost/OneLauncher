@@ -902,7 +902,7 @@ fn ensure_idle(state: &LauncherState, cluster: Cluster) -> anyhow::Result<Cluste
     Ok(cluster)
 }
 
-fn app_exe() -> anyhow::Result<PathBuf> {
+pub(super) fn app_exe() -> anyhow::Result<PathBuf> {
     if let Some(exe) = shortcut::packaged_launcher_exe() {
         return Ok(exe);
     }

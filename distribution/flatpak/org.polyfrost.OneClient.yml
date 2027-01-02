@@ -12,6 +12,7 @@ finish-args:
   - --device=dri
   - --device=input
   - --filesystem=xdg-download:ro
+  - --filesystem=xdg-data/icons/hicolor:create
   - --filesystem=xdg-run/discord-ipc-0
   - --filesystem=xdg-run/app/com.discordapp.Discord:create
 

@@ -190,7 +190,7 @@ pub async fn download_file(url: &str, dest: &Path, limit: u64) -> Result<(), Plu
             tokio::fs::remove_file(dest).await.ok();
             return Err(PlusError::Api {
                 status: StatusCode::PAYLOAD_TOO_LARGE.as_u16(),
-                body: format!("the download is larger than {limit} bytes"),
+                body: "the download is larger than expected".to_string(),
             });
         }
         file.write_all(&chunk).await?;

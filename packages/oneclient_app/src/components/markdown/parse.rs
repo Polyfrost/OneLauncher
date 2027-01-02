@@ -92,6 +92,8 @@ pub fn parse(content: &str) -> Vec<Block> {
 #[derive(Default)]
 struct Walker {
     blocks: Vec<Block>,
+    /// Blocks met inside a list or quote, which can't hold them so they follow it
+    deferred: Vec<Block>,
 
     spans: Vec<TextSpan>,
     content: Vec<Inline>,
@@ -107,6 +109,9 @@ struct Walker {
 
     in_blockquote: bool,
     blockquote: Vec<Inline>,
+
+    /// The next thing placed in the open list item or quote starts a new line
+    new_line: bool,
 
     in_table_cell: bool,
     headers: Vec<Vec<TextSpan>>,
@@ -140,12 +145,40 @@ impl Walker {
                 Event::HardBreak => self.break_of("\n"),
                 Event::InlineHtml(_) => {}
                 Event::Html(html) => self.html_block(&html),
-                Event::Rule => self.blocks.push(Block::Rule),
+                Event::Rule => self.push_block(Block::Rule),
                 _ => {}
             }
         }
 
         self.blocks
+    }
+
+    /// The text of the innermost open quote or list item
+    fn container(&mut self) -> Option<&mut Vec<Inline>> {
+        if self.in_blockquote {
+            return Some(&mut self.blockquote);
+        }
+        self.items.last_mut().map(|item| &mut item.content)
+    }
+
+    fn push_to_container(&mut self, inline: Inline) {
+        let new_line = std::mem::take(&mut self.new_line);
+        if let Some(content) = self.container() {
+            if new_line && !content.is_empty() {
+                content.push(Inline::Span(TextSpan::new("\n")));
+            }
+            content.push(inline);
+        }
+    }
+
+    /// A list item or quote can't hold a table and the like, so they follow it
+    fn push_block(&mut self, block: Block) {
+        if self.container().is_some() {
+            self.deferred.push(block);
+            self.new_line = true;
+        } else {
+            self.blocks.push(block);
+        }
     }
 
     fn start(&mut self, tag: Tag<'_>) {
@@ -155,7 +188,7 @@ impl Walker {
                 self.spans.clear();
             }
             Tag::Paragraph => {
-                if !self.in_blockquote && self.items.is_empty() {
+                if self.container().is_none() {
                     self.in_paragraph = true;
                     self.spans.clear();
                     self.content.clear();
@@ -218,30 +251,35 @@ impl Walker {
                 }
             }
             TagEnd::Paragraph => {
-                let spans: Vec<Inline> = self.spans.drain(..).map(Inline::Span).collect();
-                if self.in_blockquote {
-                    self.blockquote.extend(spans);
-                } else if let Some(item) = self.items.last_mut() {
-                    item.content.extend(spans);
-                } else if self.in_paragraph {
+                if self.in_paragraph {
                     self.in_paragraph = false;
-                    self.content.extend(spans);
+                    self.content.extend(self.spans.drain(..).map(Inline::Span));
                     let content = std::mem::take(&mut self.content);
                     self.blocks.push(paragraph_block(content));
                 }
             }
             TagEnd::CodeBlock => {
                 self.in_code_block = false;
-                let code = std::mem::take(&mut self.code);
-                self.blocks.push(Block::Code {
-                    code: code.trim_end().to_string(),
-                });
+                let code = std::mem::take(&mut self.code).trim_end().to_string();
+                if self.container().is_some() {
+                    self.new_line = true;
+                    self.push_to_container(Inline::Span(TextSpan {
+                        code: true,
+                        ..TextSpan::new(code)
+                    }));
+                    self.new_line = true;
+                } else {
+                    self.blocks.push(Block::Code { code });
+                }
             }
             TagEnd::List(_) => {
                 if let Some(list) = self.lists.pop() {
                     match self.items.last_mut() {
                         Some(item) => item.nested_lists.push(list),
-                        None => self.blocks.push(Block::List(list)),
+                        None => {
+                            self.blocks.push(Block::List(list));
+                            self.blocks.append(&mut self.deferred);
+                        }
                     }
                 }
             }
@@ -255,12 +293,24 @@ impl Walker {
             TagEnd::BlockQuote(_) => {
                 self.in_blockquote = false;
                 let content = std::mem::take(&mut self.blockquote);
-                self.blocks.push(Block::Blockquote { content });
+                if self.items.is_empty() {
+                    self.blocks.push(Block::Blockquote { content });
+                    self.blocks.append(&mut self.deferred);
+                } else {
+                    self.new_line = true;
+                    for inline in content {
+                        self.push_to_container(inline);
+                    }
+                    self.new_line = true;
+                }
             }
-            TagEnd::Table => self.blocks.push(Block::Table {
-                headers: std::mem::take(&mut self.headers),
-                rows: std::mem::take(&mut self.rows),
-            }),
+            TagEnd::Table => {
+                let table = Block::Table {
+                    headers: std::mem::take(&mut self.headers),
+                    rows: std::mem::take(&mut self.rows),
+                };
+                self.push_block(table);
+            }
             TagEnd::TableHead => self.headers = std::mem::take(&mut self.row),
             TagEnd::TableRow => {
                 let row = std::mem::take(&mut self.row);
@@ -304,10 +354,8 @@ impl Walker {
                     title: title.clone(),
                     content: content.clone(),
                 };
-                if self.in_blockquote {
-                    self.blockquote.push(inline);
-                } else if let Some(item) = self.items.last_mut() {
-                    item.content.push(inline);
+                if self.container().is_some() {
+                    self.push_to_container(inline);
                 } else if self.in_paragraph {
                     self.content.extend(self.spans.drain(..).map(Inline::Span));
                     self.content.push(inline);
@@ -332,10 +380,8 @@ impl Walker {
             flatten(inline, &mut self.cell);
         } else if self.in_link {
             self.link_content.push(inline);
-        } else if self.in_blockquote {
-            self.blockquote.push(inline);
-        } else if let Some(item) = self.items.last_mut() {
-            item.content.push(inline);
+        } else if self.container().is_some() {
+            self.push_to_container(inline);
         } else if self.in_paragraph {
             self.content.extend(self.spans.drain(..).map(Inline::Span));
             self.content.push(inline);
@@ -390,14 +436,15 @@ impl Walker {
     fn html_block(&mut self, html: &str) {
         let text = strip_tags(html);
         if !text.trim().is_empty() {
-            self.blocks.push(Block::Paragraph {
+            self.push_block(Block::Paragraph {
                 content: vec![Inline::Span(TextSpan::new(text))],
             });
         }
 
         // Only the tag is read, so an iframe becomes a card or a link, never a running page
-        self.blocks
-            .extend(iframes(html).into_iter().map(iframe_block));
+        for frame in iframes(html) {
+            self.push_block(iframe_block(frame));
+        }
     }
 
     fn push_span(&mut self, span: TextSpan) {
@@ -405,12 +452,8 @@ impl Walker {
             self.cell.push(span);
         } else if self.in_link {
             self.link_content.push(Inline::Span(span));
-        } else if self.in_blockquote && !self.in_paragraph {
-            self.blockquote.push(Inline::Span(span));
-        } else if let Some(item) = self.items.last_mut()
-            && !self.in_paragraph
-        {
-            item.content.push(Inline::Span(span));
+        } else if self.container().is_some() {
+            self.push_to_container(Inline::Span(span));
         } else {
             self.spans.push(span);
         }
@@ -787,5 +830,46 @@ after",
             blocks("[Docs](https://example.com)")[0],
             Block::Paragraph { .. }
         ));
+    }
+
+    fn text_of(content: &[Inline]) -> String {
+        paragraph_text(&Block::Paragraph {
+            content: content.to_vec(),
+        })
+    }
+
+    #[test]
+    fn a_code_block_stays_in_its_list_item() {
+        let parsed = blocks("1. run\n   ```\n   a\n   b\n   ```\n   then\n2. next");
+        assert_eq!(parsed.len(), 1);
+        let Block::List(list) = &parsed[0] else {
+            panic!("expected a list");
+        };
+        assert_eq!(text_of(&list.items[0].content), "run\na\nb\nthen");
+        assert!(
+            list.items[0]
+                .content
+                .iter()
+                .any(|inline| matches!(inline, Inline::Span(span) if span.code))
+        );
+        assert_eq!(text_of(&list.items[1].content), "next");
+    }
+
+    #[test]
+    fn a_table_in_a_list_comes_after_the_list_not_before() {
+        let parsed = blocks("- item\n\n  | a |\n  | - |\n  | 1 |\n\nafter");
+        assert!(matches!(parsed[0], Block::List(_)));
+        assert!(matches!(parsed[1], Block::Table { .. }));
+        assert_eq!(paragraph_text(&parsed[2]), "after");
+    }
+
+    #[test]
+    fn a_quote_in_a_list_item_stays_in_the_item() {
+        let parsed = blocks("- item\n\n  > quoted\n\n  after");
+        assert_eq!(parsed.len(), 1);
+        let Block::List(list) = &parsed[0] else {
+            panic!("expected a list");
+        };
+        assert_eq!(text_of(&list.items[0].content), "item\nquoted\nafter");
     }
 }

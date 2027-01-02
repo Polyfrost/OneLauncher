@@ -86,7 +86,9 @@ pub fn java_arguments(
 
 const ZGC_MIN_JAVA: u32 = 21;
 
-const COMPACT_HEADERS_MIN_JAVA: u32 = 24;
+const COMPACT_HEADERS_DEFAULT_JAVA: u32 = 27;
+
+const COMPACT_HEADERS_MIN_JAVA: u32 = 28;
 
 const ZGC_MIN_HEAP_MB: u32 = 8192;
 
@@ -118,11 +120,6 @@ pub fn performance_flags(
         && total_ram_mb / ZGC_RAM_PER_HEAP >= mem_max;
     let use_g1 = !collector_chosen && !use_zgc && java_major >= 8;
 
-    let compact_headers = java_major >= COMPACT_HEADERS_MIN_JAVA && is_64_bit(java_arch);
-    if compact_headers && java_major == 24 {
-        flags.push("-XX:+UnlockExperimentalVMOptions".to_string());
-    }
-
     if use_zgc {
         flags.push("-XX:+UseZGC".to_string());
         if java_major <= 22 {
@@ -143,8 +140,10 @@ pub fn performance_flags(
         flags.push("-XX:+ExplicitGCInvokesConcurrent".to_string());
     }
 
-    if compact_headers {
-        flags.push("-XX:+UseCompactObjectHeaders".to_string());
+    if (COMPACT_HEADERS_DEFAULT_JAVA..COMPACT_HEADERS_MIN_JAVA).contains(&java_major)
+        && is_64_bit(java_arch)
+    {
+        flags.push("-XX:-UseCompactObjectHeaders".to_string());
     }
 
     flags
@@ -178,7 +177,7 @@ fn drop_unsupported_flags(args: &mut Vec<String>, java_major: u32) {
     args.retain(|arg| {
         let supported = flag_supported(arg, java_major);
         if !supported {
-            tracing::warn!(arg = %arg, java_major, "dropping a JVM argument this Java does not recognise");
+            tracing::warn!(arg = %arg, java_major, "dropping a JVM argument that does not work on this Java");
         }
         supported
     });
@@ -806,10 +805,6 @@ mod tests {
                 !flags.iter().any(|f| f.contains("UseZGC")),
                 "{arch} must not select a collector it cannot load"
             );
-            assert!(
-                !flags.contains(&"-XX:+UseCompactObjectHeaders".to_string()),
-                "{arch} has no compact headers to enable"
-            );
             assert!(flags.contains(&"-XX:+UseG1GC".to_string()));
         }
     }
@@ -918,19 +913,6 @@ mod tests {
     }
 
     #[test]
-    fn a_custom_collector_keeps_compact_headers() {
-        for major in [24, 25] {
-            let flags = performance_flags(major, "amd64", 4096, 65536, 16, &custom("-XX:+UseG1GC"));
-            assert!(!flags.contains(&"-XX:+UseG1GC".to_string()));
-            assert!(flags.contains(&"-XX:+UseCompactObjectHeaders".to_string()));
-            assert_eq!(
-                flags.contains(&"-XX:+UnlockExperimentalVMOptions".to_string()),
-                major == 24
-            );
-        }
-    }
-
-    #[test]
     fn unrelated_custom_arguments_leave_the_collector_alone() {
         let flags = performance_flags(21, "amd64", 4096, 65536, 16, &custom("-Dfoo=bar -Xss1M"));
         assert!(flags.contains(&"-XX:+UseG1GC".to_string()));
@@ -945,66 +927,19 @@ mod tests {
     }
 
     #[test]
-    fn compact_headers_arrive_on_24_whichever_collector_is_chosen() {
-        for major in [21, 23] {
-            assert!(
-                !flags(major, "amd64", 16384).contains(&"-XX:+UseCompactObjectHeaders".to_string()),
-                "java {major} predates compact object headers"
-            );
-        }
-
-        for mem in [4096, 16384] {
-            let j24 = flags(24, "amd64", mem);
-            let unlock = j24
-                .iter()
-                .position(|f| f == "-XX:+UnlockExperimentalVMOptions")
-                .expect("24 needs the unlock flag");
-            let compact = j24
-                .iter()
-                .position(|f| f == "-XX:+UseCompactObjectHeaders")
-                .expect("24 supports compact headers");
-            assert!(
-                unlock < compact,
-                "the unlock flag must precede the option it unlocks"
-            );
-        }
-
-        let j25_zgc = flags(25, "amd64", 16384);
-        assert!(j25_zgc.contains(&"-XX:+UseCompactObjectHeaders".to_string()));
-        assert!(!j25_zgc.contains(&"-XX:+UnlockExperimentalVMOptions".to_string()));
-
-        assert!(flags(25, "amd64", 4096).contains(&"-XX:+UseCompactObjectHeaders".to_string()));
-    }
-
-    #[test]
-    fn every_experimental_option_sits_after_the_unlock() {
-        const EXPERIMENTAL: [&str; 1] = ["-XX:+UseCompactObjectHeaders"];
-
-        for major in [8, 17, 21, 24, 25] {
+    fn compact_headers_are_never_turned_on_for_the_player() {
+        for major in [21, 24, 25, 26, 27, 28] {
             for mem in [4096, 16384] {
                 let flags = flags(major, "amd64", mem);
-                let Some(unlock) = flags
-                    .iter()
-                    .position(|f| f == "-XX:+UnlockExperimentalVMOptions")
-                else {
-                    assert!(
-                        !flags
-                            .iter()
-                            .any(|f| EXPERIMENTAL.iter().any(|e| f.starts_with(e))
-                                && !(major >= 25 && f == "-XX:+UseCompactObjectHeaders")),
-                        "java {major} at {mem}M emits an experimental option with no unlock"
-                    );
-                    continue;
-                };
-
-                for (i, flag) in flags.iter().enumerate() {
-                    if EXPERIMENTAL.iter().any(|e| flag.starts_with(e)) {
-                        assert!(
-                            unlock < i,
-                            "java {major} at {mem}M puts {flag} before the unlock"
-                        );
-                    }
-                }
+                assert!(
+                    !flags.contains(&"-XX:+UseCompactObjectHeaders".to_string()),
+                    "java {major} at {mem}M"
+                );
+                assert_eq!(
+                    flags.contains(&"-XX:-UseCompactObjectHeaders".to_string()),
+                    major == 27,
+                    "only java 27 turns them on by default and corrupts arrays, java {major} at {mem}M"
+                );
             }
         }
     }
@@ -1023,12 +958,7 @@ mod tests {
     fn a_modern_runtime_gets_the_full_set() {
         assert_eq!(
             flags(25, "aarch64", 16384),
-            vec![
-                "-Xms512M",
-                "-XX:+UseZGC",
-                "-XX:SoftMaxHeapSize=8192M",
-                "-XX:+UseCompactObjectHeaders"
-            ]
+            vec!["-Xms512M", "-XX:+UseZGC", "-XX:SoftMaxHeapSize=8192M"]
         );
     }
 
@@ -1217,7 +1147,10 @@ mod tests {
     fn custom_flags_newer_than_the_java_are_dropped() {
         assert!(!flag_supported("-XX:+UseCompactObjectHeaders", 21));
         assert!(!flag_supported("-XX:-UseCompactObjectHeaders", 23));
-        assert!(flag_supported("-XX:+UseCompactObjectHeaders", 24));
+        for major in [24, 25, 26, 27] {
+            assert!(!flag_supported("-XX:+UseCompactObjectHeaders", major));
+        }
+        assert!(flag_supported("-XX:+UseCompactObjectHeaders", 28));
         assert!(!flag_supported("-XX:+ZGenerational", 17));
         assert!(flag_supported("-XX:+ZGenerational", 21));
         assert!(flag_supported("-XX:+ZGenerational", 25));

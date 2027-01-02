@@ -2,6 +2,7 @@ use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 
 use bytes::Bytes;
+use futures_util::TryStreamExt;
 use reqwest::Method;
 use tokio::sync::Mutex;
 
@@ -424,17 +425,17 @@ async fn download(net: &RequestClient, url: &str) -> LauncherResult<Bytes> {
     let parsed = ensure_fetchable(net, url)?;
 
     let request = reqwest::Request::new(Method::GET, parsed);
-    let mut res = net.send(request).await?;
+    let mut res = net.send_resumable(request).await?;
 
     if res
-        .content_length()
+        .content_length
         .is_some_and(|len| len > MAX_IMAGE_BYTES as u64)
     {
         return Err(refused(url, "declared body is too large"));
     }
 
     let mut bytes = Vec::new();
-    while let Some(chunk) = res.chunk().await.map_err(RequestError::from)? {
+    while let Some(chunk) = res.body.try_next().await? {
         if bytes.len() + chunk.len() > MAX_IMAGE_BYTES {
             return Err(refused(url, "body is too large"));
         }

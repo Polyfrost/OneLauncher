@@ -9,7 +9,7 @@ use tokio::io::AsyncWriteExt;
 
 use oneclient_auth::MinecraftAccount;
 
-use crate::api::{client, token_for};
+use crate::api::{client, send_download, token_for};
 use crate::{PlusError, REQUEST_TIMEOUT, base_url, plus_blocked};
 
 const TRANSFER_TIMEOUT: Duration = Duration::from_secs(60 * 60);
@@ -172,17 +172,17 @@ pub async fn upload_file(url: &str, path: &Path, size: u64) -> Result<(), PlusEr
 }
 
 pub async fn download_file(url: &str, dest: &Path, limit: u64) -> Result<(), PlusError> {
-    let response = client()?.get(url).timeout(TRANSFER_TIMEOUT).send().await?;
-    if !response.status().is_success() {
+    let response = send_download(url, TRANSFER_TIMEOUT).await?;
+    if !response.status.is_success() {
         return Err(PlusError::Api {
-            status: response.status().as_u16(),
-            body: response.text().await.unwrap_or_default(),
+            status: response.status.as_u16(),
+            body: String::from_utf8_lossy(&response.bytes().await.unwrap_or_default()).into_owned(),
         });
     }
 
     let mut file = tokio::fs::File::create(dest).await?;
     let mut written = 0u64;
-    let mut stream = response.bytes_stream();
+    let mut stream = response.body;
     while let Some(chunk) = stream.try_next().await? {
         written += chunk.len() as u64;
         if written > limit {

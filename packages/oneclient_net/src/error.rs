@@ -63,6 +63,9 @@ pub enum RequestError {
         actual: u64,
     },
 
+    #[error("{url} sent no response headers in time")]
+    HeadersStalled { url: String },
+
     #[error(
         "OneClient did not contact {url} because the Terms of Service and Privacy Policy were \
          declined. Accept them in Settings to turn Polyfrost services back on."
@@ -168,14 +171,17 @@ impl RequestError {
                     || classify_network_failure(source).is_tls_interception()
             }
             Self::IOError(source) => is_transient_io(source),
+            Self::HeadersStalled { .. } => true,
             _ => false,
         }
     }
 
     #[must_use]
     pub fn network_failure(&self) -> Option<NetworkFailure> {
-        let Self::ReqwestError(source) = self else {
-            return None;
+        let source = match self {
+            Self::ReqwestError(source) => source,
+            Self::HeadersStalled { .. } => return Some(NetworkFailure::Generic),
+            _ => return None,
         };
 
         let failure = classify_network_failure(source);

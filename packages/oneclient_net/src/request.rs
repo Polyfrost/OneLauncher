@@ -18,6 +18,11 @@ pub struct RequestOptions {
     pub use_semaphore: bool,
     pub max_retries: usize,
     pub own_connection: bool,
+    /// Never reuses a pooled connection
+    pub fresh_connection: bool,
+    /// Fails with [`crate::RequestError::HeadersStalled`] when the response
+    /// headers take longer, without retrying
+    pub header_timeout: Option<std::time::Duration>,
 }
 
 impl Default for RequestOptions {
@@ -26,6 +31,8 @@ impl Default for RequestOptions {
             use_semaphore: true,
             max_retries: 1,
             own_connection: false,
+            fresh_connection: false,
+            header_timeout: None,
         }
     }
 }
@@ -43,6 +50,11 @@ impl RequestOptions {
 
     pub fn own_connection(mut self, own: bool) -> Self {
         self.own_connection = own;
+        self
+    }
+
+    pub fn fresh_connection(mut self, fresh: bool) -> Self {
+        self.fresh_connection = fresh;
         self
     }
 }

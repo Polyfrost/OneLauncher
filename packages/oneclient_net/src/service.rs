@@ -1,9 +1,11 @@
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use arc_swap::ArcSwap;
-use bytes::Bytes;
+use bytes::{Bytes, BytesMut};
+use futures_util::stream::BoxStream;
+use futures_util::{StreamExt, TryStreamExt};
 use oneclient_events::EventBus;
-use reqwest::header::HeaderMap;
+use reqwest::header::{HeaderMap, RANGE};
 use reqwest::{ClientBuilder, Response, StatusCode};
 use serde::de::DeserializeOwned;
 use tokio::sync::Semaphore;
@@ -11,7 +13,14 @@ use tokio::sync::Semaphore;
 use crate::config::NetConfig;
 use crate::error::{RequestError, body_snippet};
 use crate::request::HttpRequest;
-use crate::response::{ResponseExt, ResponseOptions};
+use crate::response::{ResponseOptions, with_progress};
+use crate::resume::{PieceMemory, full_length, resumable_body, send_first};
+
+const READ_TIMEOUT: std::time::Duration = if cfg!(test) {
+    std::time::Duration::from_secs(4)
+} else {
+    std::time::Duration::from_secs(30)
+};
 
 const MAX_THROTTLE_RETRIES: u32 = 6;
 
@@ -80,10 +89,48 @@ fn apply_curseforge_auth(
     Ok(())
 }
 
+fn client_builder() -> ClientBuilder {
+    let builder = ClientBuilder::new()
+        .connect_timeout(std::time::Duration::from_secs(10))
+        .read_timeout(READ_TIMEOUT)
+        .timeout(std::time::Duration::from_mins(10))
+        .tls_backend_rustls()
+        .user_agent(format!(
+            "OneClient {} ({})",
+            env!("CARGO_PKG_VERSION"),
+            env!("CARGO_PKG_HOMEPAGE")
+        ))
+        .no_hickory_dns();
+    // Test servers use a self-signed certificate
+    #[cfg(test)]
+    let builder = builder.tls_danger_accept_invalid_certs(true);
+    builder
+}
+
+/// A response whose body carries on over a new connection when it stalls
+pub struct ResumableResponse {
+    /// Of the whole body, also when it started as a partial answer
+    pub status: StatusCode,
+    pub headers: HeaderMap,
+    pub url: String,
+    /// Of the whole body
+    pub content_length: Option<u64>,
+    pub body: BoxStream<'static, Result<Bytes, RequestError>>,
+}
+
+impl ResumableResponse {
+    pub async fn bytes(self) -> Result<Bytes, RequestError> {
+        read_all(self.body).await
+    }
+}
+
 #[derive(Clone)]
 pub struct RequestClient {
     client: reqwest::Client,
     http1: reqwest::Client,
+    /// Built on first use, as only a stalled connection needs it
+    unpooled: Arc<OnceLock<reqwest::Client>>,
+    pieces: PieceMemory,
     semaphore: Arc<Semaphore>,
     /// Shared across every clone so a settings save is visible to in-flight
     /// handles
@@ -107,26 +154,14 @@ impl RequestClient {
 
     pub fn new(config: NetConfig) -> Result<Self, RequestError> {
         crate::install_crypto_provider();
-        let builder = || {
-            ClientBuilder::new()
-                .connect_timeout(std::time::Duration::from_secs(10))
-                .read_timeout(std::time::Duration::from_secs(30))
-                .timeout(std::time::Duration::from_mins(10))
-                .tls_backend_rustls()
-                .user_agent(format!(
-                    "OneClient {} ({})",
-                    env!("CARGO_PKG_VERSION"),
-                    env!("CARGO_PKG_HOMEPAGE")
-                ))
-                .no_hickory_dns()
-        };
-
-        let client = builder().build()?;
-        let http1 = builder().http1_only().build()?;
+        let client = client_builder().build()?;
+        let http1 = client_builder().http1_only().build()?;
 
         Ok(Self {
             client,
             http1,
+            unpooled: Arc::default(),
+            pieces: PieceMemory::default(),
             semaphore: Arc::new(Semaphore::new(MAX_INFLIGHT_REQUESTS)),
             config: Arc::new(ArcSwap::from_pointee(config)),
         })
@@ -134,6 +169,21 @@ impl RequestClient {
 }
 
 impl RequestClient {
+    fn unpooled(&self) -> Result<&reqwest::Client, RequestError> {
+        if let Some(client) = self.unpooled.get() {
+            return Ok(client);
+        }
+        let client = client_builder()
+            .http1_only()
+            .pool_max_idle_per_host(0)
+            .build()?;
+        Ok(self.unpooled.get_or_init(|| client))
+    }
+
+    pub(crate) fn pieces(&self) -> &PieceMemory {
+        &self.pieces
+    }
+
     #[tracing::instrument(level = "debug", skip_all)]
     pub async fn send(&self, request: impl Into<HttpRequest>) -> Result<Response, RequestError> {
         let mut request: HttpRequest = request.into();
@@ -172,12 +222,24 @@ impl RequestClient {
                 None
             };
 
-            let http = if request.options.own_connection {
+            let http = if request.options.fresh_connection {
+                self.unpooled()?
+            } else if request.options.own_connection {
                 &self.http1
             } else {
                 &self.client
             };
-            match http.execute(active_request).await {
+            let sent = match request.options.header_timeout {
+                Some(limit) => {
+                    let url = active_request.url().to_string();
+                    match tokio::time::timeout(limit, http.execute(active_request)).await {
+                        Ok(sent) => sent,
+                        Err(_elapsed) => return Err(RequestError::HeadersStalled { url }),
+                    }
+                }
+                None => http.execute(active_request).await,
+            };
+            match sent {
                 Ok(response) => {
                     let status = response.status();
                     let retryable = status.as_u16() == 429 || status.is_server_error();
@@ -202,18 +264,21 @@ impl RequestClient {
                     break response;
                 }
                 Err(err) => {
-                    if request.options.own_connection
+                    if (request.options.own_connection || request.options.fresh_connection)
                         && cloneable
                         && err.is_connect()
                         && !err.is_timeout()
                     {
                         request.options.own_connection = false;
+                        request.options.fresh_connection = false;
                         active_request = cloned_backup.as_ref().unwrap().try_clone().unwrap();
                         continue;
                     }
 
                     if retries < max_retries {
                         retries += 1;
+                        // A pooled connection that went silent would swallow the retry too
+                        request.options.fresh_connection |= err.is_timeout() && !err.is_connect();
 
                         let current_backup = cloned_backup.as_ref().unwrap();
 
@@ -243,22 +308,21 @@ impl RequestClient {
         options: ResponseOptions,
         events: &EventBus,
     ) -> Result<(), RequestError> {
-        let res = self.send(request).await?;
+        let res = self.send_resumable(request).await?;
 
         // Without this an error body is written to disk under the requested file's name
-        let status = res.status();
-        if !status.is_success() {
-            let url = res.url().to_string();
-            let bytes = res.bytes().await?;
+        if !res.status.is_success() {
+            let bytes = read_all(res.body).await.unwrap_or_default();
             return Err(RequestError::HttpStatus {
-                status: status.as_u16(),
-                url,
+                status: res.status.as_u16(),
+                url: res.url,
                 snippet: body_snippet(&bytes),
             });
         }
 
-        let size_hint = res.content_length();
-        let http_stream = res.stream(options, events).await?;
+        let size_hint = res.content_length;
+        let total = size_hint.unwrap_or(0).max(1);
+        let http_stream = with_progress(res.body, total, options, events);
         let http_stream = std::pin::pin!(http_stream);
 
         polyio::write_stream(dest, http_stream, size_hint).await?;
@@ -271,7 +335,7 @@ impl RequestClient {
         &self,
         request: impl Into<HttpRequest>,
     ) -> Result<T, RequestError> {
-        let (status, _, url, bytes) = self.send_and_read(request.into()).await?;
+        let (status, _, url, bytes) = Box::pin(self.send_and_read(request.into())).await?;
 
         if !status.is_success() {
             return Err(RequestError::HttpStatus {
@@ -287,6 +351,47 @@ impl RequestClient {
             url,
             status: status.as_u16(),
             snippet: body_snippet(&bytes),
+        })
+    }
+
+    /// [`Self::send`] for a body that, on a GET, carries on from where it
+    /// stopped over a new connection when the network freezes. Only a body
+    /// whose `ETag` stays the same is continued
+    pub async fn send_resumable(
+        &self,
+        request: impl Into<HttpRequest>,
+    ) -> Result<ResumableResponse, RequestError> {
+        Box::pin(self.send_reading(request.into(), true)).await
+    }
+
+    async fn send_reading(
+        &self,
+        request: HttpRequest,
+        resume: bool,
+    ) -> Result<ResumableResponse, RequestError> {
+        let resume = resume
+            .then(|| request.request.try_clone())
+            .flatten()
+            .map(|retry| HttpRequest {
+                request: retry,
+                options: request.options.clone(),
+            });
+        let ranged = request.request.headers().contains_key(RANGE);
+        let res = match resume {
+            Some(_) => send_first(self, request, false).await?,
+            None => self.send(request).await?,
+        };
+        // A first piece from `send_first`, continued to the whole body below
+        let status = match res.status() {
+            StatusCode::PARTIAL_CONTENT if resume.is_some() && !ranged => StatusCode::OK,
+            status => status,
+        };
+        Ok(ResumableResponse {
+            status,
+            headers: res.headers().clone(),
+            url: res.url().to_string(),
+            content_length: full_length(&res),
+            body: resumable_body(self, resume, res, false).boxed(),
         })
     }
 
@@ -311,18 +416,16 @@ impl RequestClient {
                 None
             };
 
-            let res = self.send(request).await?;
-            let status = res.status();
-            let headers = res.headers().clone();
-            let url = res.url().to_string();
-            match res.bytes().await {
+            let res = self.send_reading(request, next.is_some()).await?;
+            let (status, headers, url) = (res.status, res.headers, res.url);
+            match read_all(res.body).await {
                 Ok(bytes) => return Ok((status, headers, url, bytes)),
                 Err(_) if !status.is_success() => {
                     return Ok((status, headers, url, Bytes::new()));
                 }
                 Err(err) => {
                     let Some(next) = next else {
-                        return Err(err.into());
+                        return Err(err);
                     };
                     tracing::warn!(attempt, %url, "response body cut off, retrying: {err}");
                     tokio::time::sleep(std::time::Duration::from_millis(500 * u64::from(attempt)))
@@ -361,6 +464,18 @@ impl RequestClient {
 
         self.send_as(request).await
     }
+}
+
+async fn read_all(
+    body: BoxStream<'static, Result<Bytes, RequestError>>,
+) -> Result<Bytes, RequestError> {
+    let body = body
+        .try_fold(BytesMut::new(), |mut body, chunk| async move {
+            body.extend_from_slice(&chunk);
+            Ok(body)
+        })
+        .await?;
+    Ok(body.freeze())
 }
 
 #[cfg(test)]

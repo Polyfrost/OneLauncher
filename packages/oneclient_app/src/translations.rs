@@ -208,13 +208,17 @@ async fn refresh(client: &RequestClient) -> anyhow::Result<()> {
 }
 
 async fn fetch(client: &RequestClient, url: &str) -> anyhow::Result<Vec<u8>> {
-    let response = client
+    let request = client
         .http()
         .get(url)
         .timeout(Duration::from_secs(30))
-        .send()
-        .await?
-        .error_for_status()?;
+        .build()?;
+    let response = client.send_resumable(request).await?;
+    anyhow::ensure!(
+        response.status.is_success(),
+        "{url} answered {}",
+        response.status
+    );
     Ok(response.bytes().await?.to_vec())
 }
 

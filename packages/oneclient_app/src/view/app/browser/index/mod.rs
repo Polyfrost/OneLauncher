@@ -8,7 +8,7 @@ use freya::router::RouterContext;
 use oneclient_common::domain::GameLoader;
 use oneclient_common::parse_mc_version;
 use oneclient_common::search::normalize_query;
-use oneclient_content::packages::types::{SearchSide, SearchSort};
+use oneclient_content::packages::types::{ProjectSummary, SearchSide, SearchSort};
 use oneclient_content::packages::{ContentType, ProviderId};
 use oneclient_core::VersionMetadata;
 use oneclient_core::clusters::Cluster;
@@ -116,9 +116,9 @@ fn label_probe(
 
 /// Every input that changes which results come back, so a change scrolls the list to the top
 /// even when the page number stays the same
-fn scroll_key(signature: &str, page: usize, grid: bool) -> u64 {
+fn scroll_key(search: &SearchKey, grid: bool) -> u64 {
     let mut hasher = DefaultHasher::new();
-    (signature, page, grid).hash(&mut hasher);
+    (search, grid).hash(&mut hasher);
     hasher.finish()
 }
 
@@ -297,6 +297,19 @@ impl Component for Browser {
     }
 }
 
+#[derive(Clone, PartialEq, Hash)]
+struct SearchKey {
+    filters: String,
+    text: String,
+    page: usize,
+}
+
+impl SearchKey {
+    fn keeps(&self, shown: &Self) -> bool {
+        shown.filters == self.filters && (shown.text != self.text || shown.page == self.page)
+    }
+}
+
 #[derive(PartialEq)]
 struct BrowserBody {
     cluster_id: i64,
@@ -426,11 +439,12 @@ impl Component for BrowserBody {
         let mut page_state = page;
         // Normalised like the search key so a query differing only by a space does not reset the page
         let sort_by = *sort.read();
-        let signature = format!(
-            "{provider_id:?}|{}|{compat}|{}|{sort_by:?}|{picked_loader:?}|{picked_side:?}|{overridden:?}",
-            normalize_query(&debounced_query.read()).to_lowercase(),
+        let text = normalize_query(&debounced_query.read()).to_lowercase();
+        let filters = format!(
+            "{provider_id:?}|{compat}|{}|{sort_by:?}|{picked_loader:?}|{picked_side:?}|{overridden:?}",
             cats.join(",")
         );
+        let signature = format!("{text}|{filters}");
         let mut last_signature = use_state(|| signature.clone());
         if *last_signature.peek() != signature {
             last_signature.set(signature);
@@ -439,6 +453,7 @@ impl Component for BrowserBody {
             }
         }
 
+        let filters = format!("{filters}|{game_versions:?}|{loaders:?}");
         let search = use_package_search(
             provider_id,
             content_type,
@@ -460,7 +475,7 @@ impl Component for BrowserBody {
             retry_ownership,
         ) = use_ownership(cluster_id, content_type);
 
-        let packages = search_items(&search);
+        let mut packages = Rc::new(search_items(&search));
         let total = search_total(&search);
         let pending = search_pending(&search);
         let failed = query_error(&search).is_some();
@@ -473,11 +488,23 @@ impl Component for BrowserBody {
         }
         let current_page = *page.read();
         let mode = *view_mode.read();
-        let results_key = scroll_key(
-            last_signature.peek().as_str(),
-            current_page,
-            mode == ViewLayout::Grid,
-        );
+        let mut search_key = SearchKey {
+            filters,
+            text,
+            page: current_page,
+        };
+        let mut shown = use_state(|| None::<(SearchKey, Rc<Vec<ProjectSummary>>)>);
+        if pending {
+            if let Some((key, items)) = &*shown.peek()
+                && search_key.keeps(key)
+            {
+                search_key = key.clone();
+                packages = items.clone();
+            }
+        } else {
+            shown.set((!packages.is_empty()).then(|| (search_key.clone(), packages.clone())));
+        }
+        let results_key = scroll_key(&search_key, mode == ViewLayout::Grid);
 
         // Run the reveal only when there are real rows. Keep loading placeholders and
         // the toolbar steady, and leave wheel scrolling to the virtual list.
@@ -1203,5 +1230,31 @@ impl Component for ClusterPicker {
             })
             .into(),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::SearchKey;
+
+    fn key(filters: &str, text: &str, page: usize) -> SearchKey {
+        SearchKey {
+            filters: filters.into(),
+            text: text.into(),
+            page,
+        }
+    }
+
+    #[test]
+    fn only_a_text_edit_keeps_the_last_results() {
+        let shown = key("modrinth", "sod", 2);
+
+        assert!(key("modrinth", "sodium", 0).keeps(&shown));
+        assert!(key("modrinth", "sodium", 2).keeps(&shown));
+        assert!(key("modrinth", "sod", 2).keeps(&shown));
+
+        assert!(!key("modrinth", "sod", 3).keeps(&shown));
+        assert!(!key("curseforge", "sod", 2).keeps(&shown));
+        assert!(!key("curseforge", "sodium", 0).keeps(&shown));
     }
 }

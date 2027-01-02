@@ -129,6 +129,7 @@ pub(super) fn grid_row(
             row.into_iter()
                 .zip(installed)
                 .map(move |(item, installed)| {
+                    let key = (item.provider, item.id.clone());
                     PackageCard::new(
                         item,
                         cluster_id,
@@ -138,6 +139,7 @@ pub(super) fn grid_row(
                         add_to_cluster,
                         search_override.clone(),
                     )
+                    .key(key)
                     .into_element()
                 }),
         )
@@ -183,6 +185,7 @@ struct PackageCard {
     ownership_ready: bool,
     add_to_cluster: bool,
     search_override: Option<SearchOverride>,
+    key: DiffKey,
 }
 
 impl PackageCard {
@@ -203,7 +206,14 @@ impl PackageCard {
             ownership_ready,
             add_to_cluster,
             search_override,
+            key: DiffKey::None,
         }
+    }
+}
+
+impl KeyExt for PackageCard {
+    fn key_mut(&mut self) -> &mut DiffKey {
+        &mut self.key
     }
 }
 
@@ -335,6 +345,10 @@ impl Component for PackageCard {
                     ),
             )
     }
+
+    fn render_key(&self) -> DiffKey {
+        self.key.clone().or(self.default_key())
+    }
 }
 
 /// The project's own colors behind the top of its card, taken from its icon and faded into the
@@ -427,6 +441,7 @@ pub(super) fn list_row(
     search_override: Option<SearchOverride>,
     compact: bool,
 ) -> impl IntoElement {
+    let key = (item.provider, item.id.clone());
     ListRow {
         installed: installed_for(installed, &item, cluster_id),
         ownership_ready,
@@ -436,7 +451,9 @@ pub(super) fn list_row(
         add_to_cluster,
         search_override,
         compact,
+        key: DiffKey::None,
     }
+    .key(key)
 }
 
 #[derive(PartialEq)]
@@ -450,6 +467,13 @@ struct ListRow {
     search_override: Option<SearchOverride>,
     /// Too narrow for the author beside the name and a downloads column of its own
     compact: bool,
+    key: DiffKey,
+}
+
+impl KeyExt for ListRow {
+    fn key_mut(&mut self) -> &mut DiffKey {
+        &mut self.key
+    }
 }
 
 impl Component for ListRow {
@@ -564,6 +588,10 @@ impl Component for ListRow {
                 self.search_override.clone(),
             ))
     }
+
+    fn render_key(&self) -> DiffKey {
+        self.key.clone().or(self.default_key())
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -577,6 +605,7 @@ pub(super) fn instance_row(
     search_override: Option<SearchOverride>,
     compact: bool,
 ) -> impl IntoElement {
+    let key = (item.provider, item.id.clone());
     InstanceRow {
         installed: installed_for(installed, &item, cluster_id),
         ownership_ready,
@@ -586,7 +615,9 @@ pub(super) fn instance_row(
         add_to_cluster,
         search_override,
         compact,
+        key: DiffKey::None,
     }
+    .key(key)
 }
 
 /// A result inside the instance pop-up, on the same row surface as the instance's content pages
@@ -601,6 +632,13 @@ struct InstanceRow {
     search_override: Option<SearchOverride>,
     /// Too narrow for the downloads count beside the install control
     compact: bool,
+    key: DiffKey,
+}
+
+impl KeyExt for InstanceRow {
+    fn key_mut(&mut self) -> &mut DiffKey {
+        &mut self.key
+    }
 }
 
 impl Component for InstanceRow {
@@ -676,6 +714,10 @@ impl Component for InstanceRow {
                 self.add_to_cluster,
                 self.search_override.clone(),
             ))
+    }
+
+    fn render_key(&self) -> DiffKey {
+        self.key.clone().or(self.default_key())
     }
 }
 

@@ -27,17 +27,17 @@ jobs:
       - name: Content, database and network tests
         run: cargo test --locked --no-fail-fast -p oneclient_content -p oneclient_db -p oneclient_net
 
-      - name: Core, sign-in, Minecraft and command line tests
+      - name: Core, sign-in and command line tests
         if: ${{ !cancelled() }}
-        run: cargo test --locked --no-fail-fast -p oneclient_core -p oneclient_auth -p oneclient_mc -p oneclient_cli
+        run: cargo test --locked --no-fail-fast -p oneclient_core -p oneclient_auth -p oneclient_cli
 
       - name: Discord status tests
         if: ${{ !cancelled() }}
         run: cargo test --locked --no-fail-fast -p oneclient_discord
 
-      - name: Java and file tests
+      - name: Launch argument, Java and file tests
         if: ${{ !cancelled() }}
-        run: cargo test --locked --no-fail-fast -p oneclient_java -p polyio
+        run: cargo test --locked --no-fail-fast -p oneclient_mc -p oneclient_java -p polyio
 
   app:
     runs-on: ubuntu-22.04

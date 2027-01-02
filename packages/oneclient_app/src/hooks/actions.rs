@@ -1409,7 +1409,7 @@ impl Actions {
 
     /// `syncing_bundles` gates every launch button so the readiness check must
     /// happen before the flag is raised not inside the task
-    /// Lets the signed-out bar show at startup instead of on the first launch
+    /// Picks up a rename and shows the signed-out bar before the next launch
     pub fn check_sessions() {
         let state = match launcher::state() {
             Ok(state) => state,
@@ -1420,8 +1420,8 @@ impl Actions {
         };
 
         spawn_global(async move {
-            let signed_out = off_ui(async move { state.auth.check_expired_sessions().await }).await;
-            if signed_out {
+            let changed = off_ui(async move { state.auth.check_sessions().await }).await;
+            if changed {
                 super::invalidate_auth_queries(None).await;
             }
         });
@@ -1572,9 +1572,19 @@ async fn launch(actions: &Actions, cluster_id: ClusterId, extra_jvm_arg: Option<
         }
     };
 
-    // The renewal may have just signed the account out or back in the accounts
-    // page and the status bar must pick that up while the game still starts
-    if account.needs_sign_in() != was_signed_out {
+    spawn_global({
+        let (auth, id) = (state.auth.clone(), account.id);
+        async move {
+            if off_ui(async move { auth.check_session(id).await }).await {
+                super::invalidate_auth_queries(None).await;
+            }
+        }
+    });
+
+    // The renewal may have just renamed the account or signed it out or back in
+    // the accounts page and the status bar must pick that up while the game
+    // still starts
+    if account.needs_sign_in() != was_signed_out || account.username != chosen.username {
         super::invalidate_auth_queries(None).await;
     }
 
